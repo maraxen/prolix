@@ -1,0 +1,287 @@
+"""Closed-loop kernel probe cycle and baseline ratchet helpers for Prolix."""
+
+import dataclasses
+import re
+from pathlib import Path
+from typing import Any
+
+import jax
+from xtrax.cli.loader import load_fn
+from xtrax.cli.profile_verb import _EXEMPT_DIFF_CONFIG_KEYS
+from xtrax.profiling.compare import (
+  DeltaVerdict,
+  ParityContract,
+  VerdictStatus,
+  compare_probe_pair,
+  update_baseline_pointer,
+)
+from xtrax.profiling.emitters import emit_probe_record
+from xtrax.profiling.kernel_probe import probe_kernel_dual_pass
+from xtrax.profiling.record import ProbeRecord
+from xtrax.profiling.triage import BottleneckFinding, triage_probe_bundle
+from xtrax.telemetry.profiling_events import (
+  PROVISIONAL_TRIAGE_CATEGORIES,
+  emit_compare_telemetry,
+  emit_dual_pass_telemetry,
+  emit_triage_shadow_label,
+  emit_triage_shadow_verdicts,
+  emit_triage_telemetry,
+  make_triage_subject_key,
+  profiling_telemetry_session,
+  resolve_triage_subject_key,
+)
+
+from prolix.profiling.parity import KernelParityEvaluation, evaluate_spec_parity
+from prolix.profiling.specs import SYSTEM_PRESETS, KernelProbeSpec, decode_scale
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class KernelCycleResult:
+  """Outputs and telemetry produced by one :func:`run_kernel_probe_cycle` execution."""
+
+  spec_name: str
+  scale: int
+  prod_record: ProbeRecord
+  prod_record_path: Path
+  diag_record: ProbeRecord | None
+  diag_record_path: Path | None
+  parity: KernelParityEvaluation
+  findings: tuple[BottleneckFinding, ...]
+  shadow_subject_key: str
+  ptx_capture_status: str
+  ptx_spill_source: str
+  diag_skipped_reason: str | None = None
+
+
+def _split_factory_output(produced: Any) -> tuple[tuple[Any, ...], dict[str, Any]]:
+  """Normalize a spec inputs factory return value into ``(args, kwargs)``."""
+  if (
+    isinstance(produced, tuple)
+    and len(produced) == 2
+    and isinstance(produced[0], tuple)
+    and isinstance(produced[1], dict)
+  ):
+    return produced[0], dict(produced[1])
+  if isinstance(produced, tuple):
+    return produced, {}
+  return (produced,), {}
+
+
+def _sanitize_probe_id(probe_id: str) -> str:
+  """Normalize ``probe_id`` into a filesystem-safe filename stem."""
+  return re.sub(r"[^A-Za-z0-9._-]+", "_", probe_id).strip("_") or "probe"
+
+
+def run_kernel_probe_cycle(
+  spec: KernelProbeSpec,
+  *,
+  scale: int,
+  out_dir: str | Path,
+  diag_dir: str | Path,
+  stage: int | None = None,
+  n_steady: int = 3,
+  n_wall: int = 5,
+  run_diag: bool = True,
+  capture_ptx: bool = True,
+  check_vjp: bool = False,
+  check_export: bool = True,
+  isolate_passes: bool = True,
+  extra_config: dict[str, str] | None = None,
+  repo_root: Path | None = None,
+  telemetry_log_dir: str | Path | None = None,
+) -> KernelCycleResult:
+  """Execute parity checks, dual-pass GPU/CPU probing, triage, and telemetry for one spec."""
+  cfg = decode_scale(scale)
+  factory = load_fn(spec.inputs_spec)
+  args, kwargs = _split_factory_output(factory(scale))
+  fn = load_fn(spec.fn_spec)
+  n_atoms = int(spec.n_atoms_fn(args, kwargs))
+  bucket_capacity = spec.bucket_capacity_fn(args, kwargs)
+
+  parity_eval = evaluate_spec_parity(
+    spec,
+    scale=scale,
+    check_vjp=check_vjp,
+    check_export=check_export,
+  )
+
+  eff_stage = stage if stage is not None else (2 if jax.default_backend() == "gpu" else 1)
+  system_name = SYSTEM_PRESETS[cfg.system_idx]
+  base_config = {
+    "kernel": spec.name,
+    "system": system_name,
+    "precision": cfg.precision,
+    "step_time_basis": "batch",
+    "scale": str(scale),
+    **(extra_config or {}),
+  }
+  probe_id = f"prolix.{spec.name}.{system_name}.B{cfg.num_replicas}.{cfg.precision}"
+
+  dual_res = probe_kernel_dual_pass(
+    fn,
+    args,
+    kwargs,
+    probe_id=probe_id,
+    n_atoms=n_atoms,
+    stage=eff_stage,
+    fn_spec=spec.fn_spec,
+    inputs_spec=spec.inputs_spec,
+    scale=scale,
+    extent_axis=spec.extent_axis,
+    n_steady=n_steady,
+    n_wall=n_wall,
+    known_labels=frozenset(spec.known_labels),
+    prod_path=None,
+    diag_dir=diag_dir,
+    config=base_config,
+    run_diag=run_diag,
+    capture_ptx=capture_ptx,
+    isolate_passes=isolate_passes,
+    repo_root=repo_root,
+  )
+
+  safe_id = _sanitize_probe_id(dual_res.prod_record.probe_id)
+  prod_record_path = Path(out_dir) / f"{safe_id}.prod.json"
+  prod_record = emit_probe_record(
+    path=prod_record_path,
+    probe_id=dual_res.prod_record.probe_id,
+    stage=eff_stage,
+    n_atoms=n_atoms,
+    platform=dual_res.prod_record.platform,
+    metrics=dict(dual_res.prod_record.metrics) | parity_eval.merged_metrics(),
+    config=dict(dual_res.prod_record.config) | parity_eval.merged_config(),
+    repo_root=repo_root,
+    num_replicas=cfg.num_replicas,
+    bucket_capacity=bucket_capacity,
+    git_sha=dual_res.prod_record.git_sha,
+    x64_enabled=dual_res.prod_record.x64_enabled,
+    device_kind=dual_res.prod_record.device_kind,
+    jax_version=dual_res.prod_record.jax_version,
+    jaxlib_version=dual_res.prod_record.jaxlib_version,
+    xla_flags=dual_res.prod_record.xla_flags,
+  )
+
+  findings = tuple(triage_probe_bundle(prod_record, diag=dual_res.diag_record))
+  subject_key = make_triage_subject_key(prod_record)
+
+  with profiling_telemetry_session(log_dir=telemetry_log_dir):
+    emit_dual_pass_telemetry(dual_res)
+    emit_triage_telemetry(prod_record, list(findings), diag=dual_res.diag_record)
+    emit_triage_shadow_verdicts(prod_record, list(findings))
+
+  return KernelCycleResult(
+    spec_name=spec.name,
+    scale=scale,
+    prod_record=prod_record,
+    prod_record_path=prod_record_path,
+    diag_record=dual_res.diag_record,
+    diag_record_path=dual_res.diag_record_path,
+    parity=parity_eval,
+    findings=findings,
+    shadow_subject_key=subject_key,
+    ptx_capture_status=dual_res.ptx_capture_status,
+    ptx_spill_source=dual_res.ptx_spill_source,
+    diag_skipped_reason=dual_res.diag_skipped_reason,
+  )
+
+
+def _resolve_triage_target(
+  from_triage_probe: str | Path | None,
+  triage_category: str | None,
+) -> tuple[str, str] | None:
+  """Validate and resolve optional triage feedback target for ratchet compare."""
+  if (from_triage_probe is None) != (triage_category is None):
+    raise ValueError("from_triage_probe and triage_category must be provided together")
+  if from_triage_probe is None or triage_category is None:
+    return None
+  norm_category = triage_category.strip().removeprefix("xtrax.triage.")
+  if norm_category not in PROVISIONAL_TRIAGE_CATEGORIES:
+    raise ValueError(
+      f"Unknown triage_category {triage_category!r}; "
+      f"expected one of {PROVISIONAL_TRIAGE_CATEGORIES}"
+    )
+  subject_key = resolve_triage_subject_key(from_triage_probe)
+  return subject_key, norm_category
+
+
+def run_ratchet_compare(
+  baseline_path: str | Path,
+  candidate_path: str | Path,
+  *,
+  ratchet_pointer: str | Path | None = None,
+  rejected_dir: str | Path | None = None,
+  from_triage_probe: str | Path | None = None,
+  triage_category: str | None = None,
+  parity: ParityContract | None = None,
+  primary_metric: str = "total_step_seconds",
+  min_speedup: float = 1.03,
+  allow_dirty: bool = False,
+  hold_fixed_config: tuple[str, ...] | None = None,
+  telemetry_log_dir: str | Path | None = None,
+) -> DeltaVerdict:
+  """Compare baseline and candidate ProbeRecords, update ratchet/sidecar, and emit telemetry."""
+  feedback = _resolve_triage_target(from_triage_probe, triage_category)
+  baseline = ProbeRecord.read(baseline_path)
+  candidate = ProbeRecord.read(candidate_path)
+
+  if hold_fixed_config is None:
+    shared_keys = set(baseline.config) | set(candidate.config)
+    eff_hold_fixed = tuple(sorted(shared_keys - _EXEMPT_DIFF_CONFIG_KEYS))
+  else:
+    eff_hold_fixed = hold_fixed_config
+
+  verdict = compare_probe_pair(
+    baseline,
+    candidate,
+    hold_fixed_config=eff_hold_fixed,
+    primary_metric=primary_metric,
+    parity=parity,
+    require_parity=True,
+    min_speedup=min_speedup,
+    allow_dirty=allow_dirty,
+  )
+
+  if verdict.promotable and ratchet_pointer is not None:
+    update_baseline_pointer(
+      ratchet_pointer,
+      verdict,
+      candidate_path,
+      rejected_dir=rejected_dir,
+    )
+  elif not verdict.promotable and rejected_dir is not None:
+    ptr = ratchet_pointer or (Path(rejected_dir) / "_unused.pointer.json")
+    update_baseline_pointer(
+      ptr,
+      verdict,
+      candidate_path,
+      rejected_dir=rejected_dir,
+    )
+
+  with profiling_telemetry_session(log_dir=telemetry_log_dir):
+    emit_compare_telemetry(
+      verdict,
+      bypass_parity=False,
+      bypass_corruption=(parity is not None and not parity.require_corruption_control),
+      bypass_hold_fixed=False,
+      allow_dirty=allow_dirty,
+    )
+    if feedback is not None and verdict.status not in (
+      VerdictStatus.REJECT_UNVERIFIABLE,
+      VerdictStatus.ADVISORY_ONLY,
+    ):
+      subject_key, norm_category = feedback
+      emit_triage_shadow_label(
+        subject_key,
+        norm_category,
+        verdict.status is VerdictStatus.KEEP,
+        label_source="at_work",
+      )
+
+  return verdict
+
+
+__all__ = [
+  "KernelCycleResult",
+  "run_kernel_probe_cycle",
+  "run_ratchet_compare",
+]

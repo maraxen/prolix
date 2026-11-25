@@ -1,0 +1,133 @@
+#!/bin/bash
+#SBATCH --job-name=prolix_kernel_opt_loop
+#SBATCH --partition=mit_preemptable
+#SBATCH --gres=gpu:h200:1
+#SBATCH --time=00:30:00
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=64G
+#SBATCH --output=outputs/logs/slurm/%j.kernel_opt_loop.out
+#SBATCH --error=outputs/logs/slurm/%j.kernel_opt_loop.err
+
+# Closed-loop GPU kernel optimization harness (controls / baseline / compare).
+# Submit via myxcel from the target checkout, e.g.:
+#   BTH_CAMPAIGN_ID="<campaign-id>" PROBE_MODE=baseline \
+#     myxcel submit engaging prolix scripts/slurm/run_kernel_opt_loop.slurm \
+#     --partition mit_preemptable --gres gpu:h200:1 --time 00:30:00
+
+set -euo pipefail
+
+_locate_root() {
+    local cand
+    for cand in \
+        "${PWD}" \
+        "${SLURM_SUBMIT_DIR:-}" \
+        "${HOME}/projects/prolix"
+    do
+        if [[ -n "${cand}" && -f "${cand}/scripts/slurm/_bth_env.sh" ]]; then
+            echo "${cand}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+_PROJ="$(_locate_root)" || {
+    echo "ERROR: cannot locate prolix root (PWD=${PWD} SUBMIT_DIR=${SLURM_SUBMIT_DIR:-unset})" >&2
+    exit 1
+}
+cd "${_PROJ}"
+
+# Sources _common_env.sh -> _uv_env.sh (prolix_uv_sync) and sets BTH_PROJECT_SLUG
+# without pinning BTH_CATALOG_DIR.
+source "scripts/slurm/_bth_env.sh"
+
+if [[ -z "${PROLIX_GIT_SHA:-}" && -f "${_PROJ}/.git_sha" ]]; then
+    PROLIX_GIT_SHA="$(head -1 "${_PROJ}/.git_sha" | tr -d '[:space:]')"
+    export PROLIX_GIT_SHA
+fi
+if [[ -z "${PROLIX_GIT_SHA:-}" ]]; then
+    PROLIX_GIT_SHA="$(git -C "${_PROJ}" rev-parse HEAD 2>/dev/null || true)"
+    export PROLIX_GIT_SHA
+fi
+export XTRAX_GIT_SHA="${PROLIX_GIT_SHA:-}"
+
+PROBE_MODE="${PROBE_MODE:-baseline}"
+OUT_JSON="${OUT_JSON:-outputs/profiling/summary_${PROBE_MODE}_${SLURM_JOB_ID:-local}.json}"
+OUT_DIR="${OUT_DIR:-outputs/profiling/baselines}"
+DIAG_DIR="${DIAG_DIR:-outputs/profiling/diagnostics}"
+REJECTED_DIR="${REJECTED_DIR:-outputs/profiling/rejected}"
+TELEMETRY_LOG_DIR="${TELEMETRY_LOG_DIR:-outputs/profiling/telemetry}"
+RATCHET_POINTER="${RATCHET_POINTER:-outputs/profiling/baselines/ratchet.pointer.json}"
+KERNELS="${KERNELS:-all}"
+PRECISIONS="${PRECISIONS:-single,mixed}"
+BATCH_SIZES="${BATCH_SIZES:-1,16}"
+N_STEADY="${N_STEADY:-3}"
+N_WALL="${N_WALL:-5}"
+GPU_TAG="${GPU_TAG:-auto}"
+
+mkdir -p \
+    "$(dirname "${OUT_JSON}")" \
+    "${OUT_DIR}" \
+    "${DIAG_DIR}" \
+    "${REJECTED_DIR}" \
+    "${TELEMETRY_LOG_DIR}" \
+    outputs/logs/slurm
+
+echo "=== Prolix kernel-opt-loop (${PROBE_MODE}) ==="
+echo "Host: $(hostname)  Job: ${SLURM_JOB_ID:-local}  CWD: ${_PROJ}"
+echo "PROLIX_GIT_SHA=${PROLIX_GIT_SHA:-unset}  XTRAX_GIT_SHA=${XTRAX_GIT_SHA:-unset}"
+echo "GPU: $(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>&1 | head -1)"
+echo "Date: $(date -Is)"
+
+CMD=(
+    uv run python scripts/benchmarks/run_kernel_opt_probe.py
+    --mode "${PROBE_MODE}"
+    --kernels "${KERNELS}"
+    --precisions "${PRECISIONS}"
+    --batch-sizes "${BATCH_SIZES}"
+    --n-steady "${N_STEADY}"
+    --n-wall "${N_WALL}"
+    --gpu-tag "${GPU_TAG}"
+    --out "${OUT_JSON}"
+    --out-dir "${OUT_DIR}"
+    --diag-dir "${DIAG_DIR}"
+    --rejected-dir "${REJECTED_DIR}"
+    --telemetry-log-dir "${TELEMETRY_LOG_DIR}"
+    --ratchet-pointer "${RATCHET_POINTER}"
+)
+
+if [[ -n "${SYSTEMS:-}" ]]; then
+    CMD+=(--systems "${SYSTEMS}")
+fi
+if [[ -n "${SMOKE_KERNEL:-}" ]]; then
+    CMD+=(--smoke-kernel "${SMOKE_KERNEL}")
+fi
+if [[ -n "${BASELINE_JSON:-}" ]]; then
+    CMD+=(--baseline "${BASELINE_JSON}")
+fi
+if [[ -n "${CANDIDATE_JSON:-}" ]]; then
+    CMD+=(--candidate "${CANDIDATE_JSON}")
+fi
+if [[ -n "${FROM_TRIAGE_PROBE:-}" ]]; then
+    CMD+=(--from-triage-probe "${FROM_TRIAGE_PROBE}")
+fi
+if [[ -n "${TRIAGE_CATEGORY:-}" ]]; then
+    CMD+=(--triage-category "${TRIAGE_CATEGORY}")
+fi
+if [[ "${ALLOW_DIRTY:-0}" == "1" ]]; then
+    CMD+=(--allow-dirty)
+fi
+if [[ "${CPU_SMOKE:-0}" == "1" ]]; then
+    CMD+=(--cpu-smoke)
+fi
+if [[ "$#" -gt 0 ]]; then
+    CMD+=("$@")
+fi
+
+bth run \
+    --tags "${BTH_TAGS:-kernel-opt-loop}" \
+    --campaign-id "${BTH_CAMPAIGN_ID:?BTH_CAMPAIGN_ID is required}" \
+    --output-paths "${OUT_JSON}" \
+    -- "${CMD[@]}"
