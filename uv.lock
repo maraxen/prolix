@@ -11,9 +11,6 @@ required-markers = [
     "platform_machine == 'x86_64' and sys_platform == 'linux'",
 ]
 
-[options]
-prerelease-mode = "allow"
-
 [[package]]
 name = "absl-py"
 version = "2.3.1"
@@ -2898,8 +2895,8 @@ requires-dist = [
     { name = "sphinx-design", marker = "extra == 'docs'" },
     { name = "sphinxext-rediraffe", marker = "extra == 'docs'" },
     { name = "ty", marker = "extra == 'dev'" },
-    { name = "xtrax", specifier = ">=0.4.1b2,<0.5" },
-    { name = "xtrax", extras = ["plugin"], marker = "extra == 'agent'", specifier = ">=0.4.1b10,<0.5" },
+    { name = "xtrax", specifier = ">=0.4.1b11,<0.5" },
+    { name = "xtrax", extras = ["plugin"], marker = "extra == 'agent'", specifier = ">=0.4.1b11,<0.5" },
 ]
 provides-extras = ["cuda", "agent", "tpu", "cpu", "dev", "openmm", "docs", "viz", "wasm"]
 
@@ -4306,7 +4303,7 @@ wheels = [
 
 [[package]]
 name = "xtrax"
-version = "0.4.1b10"
+version = "0.4.1b11"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "jax" },
@@ -4314,9 +4311,9 @@ dependencies = [
     { name = "jaxtyping" },
     { name = "numpy" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/28/0f/56ee12e1e3a8571a22db0d96b0922dbdd7c91ba3000898c90f9c74209b66/xtrax-0.4.1b10.tar.gz", hash = "sha256:8b3bf7b793bf576054e44ed997eb68dc97095cb9075cb70d188506bb7706c3f4", size = 4576820, upload-time = "2026-11-24T16:16:38.609Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/75/0d/859c7b91d4021e6c3e3feb6c25e77b8313f73d3badaa276834aa99ca0358/xtrax-0.4.1b11.tar.gz", hash = "sha256:f83c25a64776747cc87d86b58b28d4bd400507c7affd8ad425586b351062f5d9", size = 4705212, upload-time = "2026-11-24T23:23:35.352Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ee/d8/001573ecee0c90fe3cecabd8e9378c5b0c7a3fe9e1f1281c994c2df304ca/xtrax-0.4.1b10-py3-none-any.whl", hash = "sha256:c18d59cca69ee009f8703194a52358f3824ca74b43459e421c1608a1450618dd", size = 987665, upload-time = "2026-11-24T16:16:36.747Z" },
+    { url = "https://files.pythonhosted.org/packages/c4/ce/a4c7ffcbd4a7137e20ac6906ca4626c4147527c48dd375dd0cc64b4e06a0/xtrax-0.4.1b11-py3-none-any.whl", hash = "sha256:ec0c95c32fdaf5e2adbd05ee70cd8baa2a4d740a1c4578bfadfc3d3eab3948e2", size = 1049450, upload-time = "2026-11-24T23:23:33.641Z" },
 ]
 
 [package.optional-dependencies]

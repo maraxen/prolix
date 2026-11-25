@@ -29,7 +29,7 @@ dependencies = [
     "jaxopt",
     "h5py>=3.16.0",
     "rdkit>=2024.3.0",
-    "xtrax>=0.4.1b2,<0.5",
+    "xtrax>=0.4.1b11,<0.5",
     "parmed>=4.3.1",
     "openmmtools",
     "mpiplus",
@@ -59,8 +59,8 @@ where = ["src"]
 
 [project.optional-dependencies]
 cuda = ["jax[cuda12]"]
-# Agent CLI/MCP (prolix.agent). xtrax.agent ships in xtrax 0.4.1b10; the floor is the first release that has it.
-agent = ["xtrax[plugin]>=0.4.1b10,<0.5"]
+# Agent CLI/MCP (prolix.agent). xtrax.agent ships in xtrax 0.4.1b10; kernel-opt loop requires >=0.4.1b11.
+agent = ["xtrax[plugin]>=0.4.1b11,<0.5"]
 tpu = ["jax[tpu]"]
 cpu = ["jax"]
 dev = [
