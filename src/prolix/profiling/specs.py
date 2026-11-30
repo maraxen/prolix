@@ -832,6 +832,103 @@ def run_morton_tile_pairs(  # noqa: PLR0913
     return cast("tuple[jax.Array, jax.Array]", res)
 
 
+def _nonbonded_ref_energy_and_forces_per_replica(
+    pos_b: jax.Array,
+    q_b: jax.Array,
+    sig_b: jax.Array,
+    eps_b: jax.Array,
+    mask_b: jax.Array,
+    tile_pairs_b: jax.Array,
+    ef_b: jax.Array,
+    e14_b: jax.Array,
+    box6_b: jax.Array,
+    n_valid_b: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """Evaluate ``_nonbonded_tile_pairs_ragged_reference`` replica-by-replica to bound VRAM."""
+    B = int(pos_b.shape[0])
+    dtype = pos_b.dtype
+    lam_1 = jnp.ones((1,), dtype=dtype)
+    s14v_1 = jnp.full((1,), _SCALE_14_VDW, dtype=dtype)
+    s14e_1 = jnp.full((1,), _SCALE_14_ELEC, dtype=dtype)
+
+    def _slice_rep(arr: jax.Array, b_idx: jax.Array) -> jax.Array:
+        if arr.shape[0] == 1:
+            return arr[:1]
+        return jax.lax.dynamic_index_in_dim(arr, b_idx, axis=0, keepdims=True)
+
+    def _eval_one(
+        p_1: jax.Array,
+        q_1: jax.Array,
+        sig_1: jax.Array,
+        eps_1: jax.Array,
+        m_1: jax.Array,
+        tp_1: jax.Array,
+        ef_1: jax.Array,
+        e14_1: jax.Array,
+        bx_1: jax.Array,
+        nv_1: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        def _sum_e(p_in: jax.Array) -> tuple[jax.Array, jax.Array]:
+            ev = _nonbonded_tile_pairs_ragged_reference(
+                p_in,
+                q_1,
+                sig_1,
+                eps_1,
+                m_1,
+                tp_1,
+                ef_1,
+                e14_1,
+                bx_1,
+                lam_1,
+                s14v_1,
+                s14e_1,
+                has_box=True,
+                cutoff=_CUTOFF_A,
+                pme_alpha=_PME_ALPHA,
+                coulomb_constant=COULOMB_CONSTANT,
+                lj_switch_width=0.0,
+                softcore_alpha=0.5,
+                softcore_exponent=2,
+                include_pme_excl_erf=True,
+                n_valid_per_replica=nv_1,
+            )
+            return jnp.sum(ev), ev
+
+        (_, e_vec), g_pos = jax.value_and_grad(_sum_e, has_aux=True)(p_1)
+        return e_vec[0].astype(dtype), (-g_pos[0]).astype(dtype)
+
+    if B == 1:
+        e_0, f_0 = _eval_one(
+            pos_b,
+            q_b,
+            sig_b,
+            eps_b,
+            mask_b,
+            tile_pairs_b,
+            ef_b,
+            e14_b,
+            box6_b,
+            n_valid_b,
+        )
+        return e_0[None], f_0[None]
+
+    def _step(b_idx: jax.Array) -> tuple[jax.Array, jax.Array]:
+        return _eval_one(
+            _slice_rep(pos_b, b_idx),
+            _slice_rep(q_b, b_idx),
+            _slice_rep(sig_b, b_idx),
+            _slice_rep(eps_b, b_idx),
+            _slice_rep(mask_b, b_idx),
+            _slice_rep(tile_pairs_b, b_idx),
+            _slice_rep(ef_b, b_idx),
+            _slice_rep(e14_b, b_idx),
+            _slice_rep(box6_b, b_idx),
+            _slice_rep(n_valid_b, b_idx),
+        )
+
+    return jax.lax.map(_step, jnp.arange(B, dtype=jnp.int32))
+
+
 def _reference_morton_tile_pairs(*args: Any) -> tuple[jax.Array, jax.Array]:
     positions, _q, _sig, _eps, box, _atom_mask = args[:6]
     tp = _unpack_morton_tp_state(args)
@@ -840,38 +937,18 @@ def _reference_morton_tile_pairs(*args: Any) -> tuple[jax.Array, jax.Array]:
     box6 = _box_to_box6_batch(box, B, dtype)
     pos_m = jnp.take_along_axis(positions, tp.perm[:, :, None], axis=1)
     tile_pairs = jnp.stack([tp.pair_ti, tp.pair_tj], axis=-1)
-    lam_arr = jnp.ones((B,), dtype=dtype)
-    s14v = jnp.full((B,), _SCALE_14_VDW, dtype=dtype)
-    s14e = jnp.full((B,), _SCALE_14_ELEC, dtype=dtype)
-
-    def _sum_e(pm: jax.Array) -> tuple[jax.Array, jax.Array]:
-        ev = _nonbonded_tile_pairs_ragged_reference(
-            pm,
-            tp.q_m,
-            tp.sig_m,
-            tp.eps_m,
-            tp.mask_m,
-            tile_pairs,
-            tp.excl_full_bits,
-            tp.excl_14_bits,
-            box6,
-            lam_arr,
-            s14v,
-            s14e,
-            has_box=True,
-            cutoff=_CUTOFF_A,
-            pme_alpha=_PME_ALPHA,
-            coulomb_constant=COULOMB_CONSTANT,
-            lj_switch_width=0.0,
-            softcore_alpha=0.5,
-            softcore_exponent=2,
-            include_pme_excl_erf=True,
-            n_valid_per_replica=tp.n_valid_pairs,
-        )
-        return jnp.sum(ev), ev
-
-    (_, e_vec), g_m = jax.value_and_grad(_sum_e, has_aux=True)(pos_m)
-    f_m = -g_m
+    e_vec, f_m = _nonbonded_ref_energy_and_forces_per_replica(
+        pos_m,
+        tp.q_m,
+        tp.sig_m,
+        tp.eps_m,
+        tp.mask_m,
+        tile_pairs,
+        tp.excl_full_bits,
+        tp.excl_14_bits,
+        box6,
+        tp.n_valid_pairs,
+    )
     f_atom = jnp.take_along_axis(f_m, tp.inv_perm[:, :, None], axis=1)
     return e_vec.astype(dtype), f_atom.astype(dtype)
 
@@ -1490,38 +1567,18 @@ def _reference_ragged_tile_pairs(*args: Any) -> tuple[jax.Array, jax.Array]:
     B = int(pos_s.shape[0])
     dtype = pos_s.dtype
     box6 = _box_to_box6_batch(box, B, dtype)
-    lam_arr = jnp.ones((B,), dtype=dtype)
-    s14v = jnp.full((B,), _SCALE_14_VDW, dtype=dtype)
-    s14e = jnp.full((B,), _SCALE_14_ELEC, dtype=dtype)
-
-    def _sum_e(p_in: jax.Array) -> tuple[jax.Array, jax.Array]:
-        ev = _nonbonded_tile_pairs_ragged_reference(
-            p_in,
-            q_s,
-            sig_s,
-            eps_s,
-            m_s,
-            tp,
-            ef,
-            e14,
-            box6,
-            lam_arr,
-            s14v,
-            s14e,
-            has_box=True,
-            cutoff=_CUTOFF_A,
-            pme_alpha=_PME_ALPHA,
-            coulomb_constant=COULOMB_CONSTANT,
-            lj_switch_width=0.0,
-            softcore_alpha=0.5,
-            softcore_exponent=2,
-            include_pme_excl_erf=True,
-            n_valid_per_replica=n_real_per_rep,
-        )
-        return jnp.sum(ev), ev
-
-    (_, e_vec), g_pos = jax.value_and_grad(_sum_e, has_aux=True)(pos_s)
-    return e_vec.astype(dtype), (-g_pos).astype(dtype)
+    return _nonbonded_ref_energy_and_forces_per_replica(
+        pos_s,
+        q_s,
+        sig_s,
+        eps_s,
+        m_s,
+        tp,
+        ef,
+        e14,
+        box6,
+        n_real_per_rep,
+    )
 
 
 def _work_ragged_tile_pairs(
@@ -2285,34 +2342,19 @@ def _reference_e2e_explicit_step(*args: Any) -> tuple[jax.Array, jax.Array, jax.
     s14v = jnp.full((B,), _SCALE_14_VDW, dtype=jnp.float32)
     s14e = jnp.full((B,), _SCALE_14_ELEC, dtype=jnp.float32)
 
-    def _dir_e(pm: jax.Array) -> jax.Array:
-        return jnp.sum(
-            _nonbonded_tile_pairs_ragged_reference(
-                pm,
-                tp.q_m,
-                tp.sig_m,
-                tp.eps_m,
-                tp.mask_m,
-                tile_pairs,
-                tp.excl_full_bits,
-                tp.excl_14_bits,
-                box6,
-                lam_arr,
-                s14v,
-                s14e,
-                has_box=True,
-                cutoff=_CUTOFF_A,
-                pme_alpha=_PME_ALPHA,
-                coulomb_constant=COULOMB_CONSTANT,
-                lj_switch_width=0.0,
-                softcore_alpha=0.5,
-                softcore_exponent=2,
-                include_pme_excl_erf=True,
-                n_valid_per_replica=tp.n_valid_pairs,
-            )
-        )
-
-    f_dir = jnp.take_along_axis(-jax.grad(_dir_e)(pos_m), tp.inv_perm[:, :, None], axis=1)
+    _, f_dir_m = _nonbonded_ref_energy_and_forces_per_replica(
+        pos_m,
+        tp.q_m,
+        tp.sig_m,
+        tp.eps_m,
+        tp.mask_m,
+        tile_pairs,
+        tp.excl_full_bits,
+        tp.excl_14_bits,
+        box6,
+        tp.n_valid_pairs,
+    )
+    f_dir = jnp.take_along_axis(f_dir_m, tp.inv_perm[:, :, None], axis=1)
 
     z_i4 = jnp.zeros((0, 4), dtype=jnp.int32)
     z_p3 = jnp.zeros((0, 3), dtype=jnp.float32)
