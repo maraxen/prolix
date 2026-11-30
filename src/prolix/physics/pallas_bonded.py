@@ -4565,12 +4565,14 @@ def _pallas_bonded_all_fused_batch(
         two_pi = jnp.asarray(2.0 * jnp.pi, dtype=dtype)
         max_atom = max(N - 1, 0)
 
-        def _load_box_b():
-            base = b_id * s_box
-            return tuple(
-                _pl_load(box_ref, (base + jnp.full((1,), k, dtype=jnp.int32),))[0]
+        box_b: tuple[jax.Array, ...] = (
+            tuple(
+                _pl_load(box_ref, (b_id * s_box + jnp.full((1,), k, dtype=jnp.int32),))[0]
                 for k in range(box_len)
             )
+            if has_box
+            else ()
+        )
 
         def _do_bonds(p_val):
             offs = (p_val - o_b0) * _BLOCK_B + jnp.arange(_BLOCK_B, dtype=jnp.int32)
@@ -4587,7 +4589,7 @@ def _pallas_bonded_all_fused_batch(
                 sj = jnp.where(valid, jnp.clip(aj, 0, max_atom), 0)
                 ri = (_pl_load(px_ref, (pos_base + si,)), _pl_load(py_ref, (pos_base + si,)), _pl_load(pz_ref, (pos_base + si,)))
                 rj = (_pl_load(px_ref, (pos_base + sj,)), _pl_load(py_ref, (pos_base + sj,)), _pl_load(pz_ref, (pos_base + sj,)))
-                d_vec = _min_image3(_sub3(ri, rj), _load_box_b(), has_box)
+                d_vec = _min_image3(_sub3(ri, rj), box_b, has_box)
                 d_sq = _dot3(d_vec, d_vec)
                 if dist_eps > 0.0:
                     dist = jnp.sqrt(d_sq + jnp.asarray(dist_eps, dtype=dtype))
@@ -4639,9 +4641,8 @@ def _pallas_bonded_all_fused_batch(
                 ri = (_pl_load(px_ref, (pos_base + si,)), _pl_load(py_ref, (pos_base + si,)), _pl_load(pz_ref, (pos_base + si,)))
                 rj = (_pl_load(px_ref, (pos_base + sj,)), _pl_load(py_ref, (pos_base + sj,)), _pl_load(pz_ref, (pos_base + sj,)))
                 rk = (_pl_load(px_ref, (pos_base + sk,)), _pl_load(py_ref, (pos_base + sk,)), _pl_load(pz_ref, (pos_base + sk,)))
-                box_xyz = _load_box_b()
-                v_ji = _min_image3(_sub3(ri, rj), box_xyz, has_box)
-                v_jk = _min_image3(_sub3(rk, rj), box_xyz, has_box)
+                v_ji = _min_image3(_sub3(ri, rj), box_b, has_box)
+                v_jk = _min_image3(_sub3(rk, rj), box_b, has_box)
                 d_sq_ji = _dot3(v_ji, v_ji)
                 d_sq_jk = _dot3(v_jk, v_jk)
                 if dist_eps > 0.0:
@@ -4738,7 +4739,7 @@ def _pallas_bonded_all_fused_batch(
                 rk = (_pl_load(px_ref, (pos_base + sk,)), _pl_load(py_ref, (pos_base + sk,)), _pl_load(pz_ref, (pos_base + sk,)))
                 rl = (_pl_load(px_ref, (pos_base + sl,)), _pl_load(py_ref, (pos_base + sl,)), _pl_load(pz_ref, (pos_base + sl,)))
                 phi, dphi_dri, dphi_drj, dphi_drk, dphi_drl = _torsion_angle_and_atom_grads_vec3(
-                    ri, rj, rk, rl, valid, _load_box_b(), has_box, b0_is_ji
+                    ri, rj, rk, rl, valid, box_b, has_box, b0_is_ji
                 )
                 prm0 = _pl_load(d_p0_ref, (b_id * s_dp + offs,))
                 prm1 = _pl_load(d_p1_ref, (b_id * s_dp + offs,))
@@ -4792,7 +4793,7 @@ def _pallas_bonded_all_fused_batch(
                 rk = (_pl_load(px_ref, (pos_base + sk,)), _pl_load(py_ref, (pos_base + sk,)), _pl_load(pz_ref, (pos_base + sk,)))
                 rl = (_pl_load(px_ref, (pos_base + sl,)), _pl_load(py_ref, (pos_base + sl,)), _pl_load(pz_ref, (pos_base + sl,)))
                 phi, dphi_dri, dphi_drj, dphi_drk, dphi_drl = _torsion_angle_and_atom_grads_vec3(
-                    ri, rj, rk, rl, valid, _load_box_b(), has_box, b0_is_ji
+                    ri, rj, rk, rl, valid, box_b, has_box, b0_is_ji
                 )
                 k_h = _pl_load(h_kval_ref, (b_id * s_hp + offs,))
                 phi0_h = _pl_load(h_phi0_ref, (b_id * s_hp + offs,))
@@ -4830,7 +4831,7 @@ def _pallas_bonded_all_fused_batch(
                 ri = (_pl_load(px_ref, (pos_base + si,)), _pl_load(py_ref, (pos_base + si,)), _pl_load(pz_ref, (pos_base + si,)))
                 rj = (_pl_load(px_ref, (pos_base + sj,)), _pl_load(py_ref, (pos_base + sj,)), _pl_load(pz_ref, (pos_base + sj,)))
                 lam_v = _pl_load(lam_ref, (b_id * s_lam + jnp.zeros((1,), dtype=jnp.int32),))[0]
-                d_vec = _min_image3(_sub3(ri, rj), _load_box_b(), has_box)
+                d_vec = _min_image3(_sub3(ri, rj), box_b, has_box)
                 r_sq = _dot3(d_vec, d_vec) + jnp.asarray(1e-12, dtype=dtype)
                 dist = jnp.sqrt(r_sq)
                 sig_e = _pl_load(e_sig_ref, (b_id * s_es + offs,))
@@ -4907,12 +4908,11 @@ def _pallas_bonded_all_fused_batch(
                 r2 = (_pl_load(px_ref, (pos_base + s2,)), _pl_load(py_ref, (pos_base + s2,)), _pl_load(pz_ref, (pos_base + s2,)))
                 r3 = (_pl_load(px_ref, (pos_base + s3,)), _pl_load(py_ref, (pos_base + s3,)), _pl_load(pz_ref, (pos_base + s3,)))
                 r4 = (_pl_load(px_ref, (pos_base + s4,)), _pl_load(py_ref, (pos_base + s4,)), _pl_load(pz_ref, (pos_base + s4,)))
-                box_xyz = _load_box_b()
                 phi, dphi_0, dphi_1, dphi_2, dphi_3 = _torsion_angle_and_atom_grads_vec3(
-                    r0, r1, r2, r3, valid, box_xyz, has_box, False
+                    r0, r1, r2, r3, valid, box_b, has_box, False
                 )
                 psi, dpsi_1, dpsi_2, dpsi_3, dpsi_4 = _torsion_angle_and_atom_grads_vec3(
-                    r1, r2, r3, r4, valid, box_xyz, has_box, False
+                    r1, r2, r3, r4, valid, box_b, has_box, False
                 )
                 theta1, theta2 = (psi, phi) if cmap_first_is_psi else (phi, psi)
                 th1_shift = theta1 + two_pi
@@ -5619,11 +5619,20 @@ def _pallas_bonded_all_fused_bwd(
         B = positions.shape[0]
         base_ndims = (2, 2, 2, 1, 2, 2, 1, 2, 2, 1, 2, 2, 1, 2, 1, 1, 1, 1, 2, 1, 4, 1, 1, 0)
 
-        def _step(b):
-            step_in = [
-                a[b] if a.ndim > bn else a
-                for a, bn in zip(param_res, base_ndims, strict=True)
-            ]
+        def _bcast_or_axis(a: jax.Array, bn: int) -> tuple[jax.Array, int | None]:
+            if a.ndim > bn:
+                if int(a.shape[0]) == B:
+                    return a, 0
+                if int(a.shape[0]) == 1:
+                    return a[0], None
+            return a, None
+
+        step_pairs = [_bcast_or_axis(a, bn) for a, bn in zip(param_res, base_ndims, strict=True)]
+        step_args = [p[0] for p in step_pairs]
+        in_axes = tuple(p[1] for p in step_pairs)
+        g_in, g_axis = _bcast_or_axis(g, 0)
+
+        def _step(g_b, *step_in):
             gb_b, ga_b, gd_b, gh_b, ges_b, gee_b, geq_b, gc_b, glam_b = cast(
                 "Any", _bonded_all_fused_param_grads
             )(
@@ -5636,7 +5645,6 @@ def _pallas_bonded_all_fused_bwd(
                 softcore_exponent,
                 cmap_first_is_psi,
             )
-            g_b = g[b] if g.ndim > 0 else g
             return (
                 (g_b * gb_b).astype(bond_params.dtype),
                 (g_b * ga_b).astype(angle_params.dtype),
@@ -5649,18 +5657,27 @@ def _pallas_bonded_all_fused_bwd(
                 (g_b * glam_b).astype(lam.dtype),
             )
 
-        gb_all, ga_all, gd_all, gh_all, ges_all, gee_all, geq_all, gc_all, glam_all = jax.lax.map(
-            _step, jnp.arange(B)
-        )
-        grad_bp = gb_all if bond_params.ndim > 2 else jnp.sum(gb_all, axis=0)
-        grad_ap = ga_all if angle_params.ndim > 2 else jnp.sum(ga_all, axis=0)
-        grad_dp = gd_all if dih_params.ndim > 2 else jnp.sum(gd_all, axis=0)
-        grad_hp = gh_all if harm_imp_params.ndim > 2 else jnp.sum(gh_all, axis=0)
-        grad_es = ges_all if exc14_sigmas.ndim > 1 else jnp.sum(ges_all, axis=0)
-        grad_ee = gee_all if exc14_epsilons.ndim > 1 else jnp.sum(gee_all, axis=0)
-        grad_eq = geq_all if exc14_chargeprods.ndim > 1 else jnp.sum(geq_all, axis=0)
-        grad_cc = gc_all if cmap_coeffs.ndim > 4 else jnp.sum(gc_all, axis=0)
-        grad_lm = glam_all if lam.ndim > 0 else jnp.sum(glam_all, axis=0)
+        gb_all, ga_all, gd_all, gh_all, ges_all, gee_all, geq_all, gc_all, glam_all = jax.vmap(
+            _step, in_axes=(g_axis, *in_axes)
+        )(g_in, *step_args)
+
+        def _reduce_param_grad(g_all: jax.Array, orig: jax.Array, bn: int) -> jax.Array:
+            if orig.ndim > bn:
+                if int(orig.shape[0]) == B:
+                    return g_all
+                if int(orig.shape[0]) == 1:
+                    return jnp.sum(g_all, axis=0, keepdims=True)
+            return jnp.sum(g_all, axis=0)
+
+        grad_bp = _reduce_param_grad(gb_all, bond_params, 2)
+        grad_ap = _reduce_param_grad(ga_all, angle_params, 2)
+        grad_dp = _reduce_param_grad(gd_all, dih_params, 2)
+        grad_hp = _reduce_param_grad(gh_all, harm_imp_params, 2)
+        grad_es = _reduce_param_grad(ges_all, exc14_sigmas, 1)
+        grad_ee = _reduce_param_grad(gee_all, exc14_epsilons, 1)
+        grad_eq = _reduce_param_grad(geq_all, exc14_chargeprods, 1)
+        grad_cc = _reduce_param_grad(gc_all, cmap_coeffs, 4)
+        grad_lm = _reduce_param_grad(glam_all, lam, 0)
 
     def z(idx: int) -> jax.Array:
         return jnp.zeros(shapes_meta[idx].shape, dtype=shapes_meta[idx].dtype)
