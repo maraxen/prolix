@@ -29,5 +29,4 @@ def test_capture_git_sha_from_file(monkeypatch, tmp_path):
     monkeypatch.delenv("XTRAX_GIT_SHA", raising=False)
     sha_file = tmp_path / ".git_sha"
     sha_file.write_text("cafebabeface\n")
-    monkeypatch.setattr(rec, "_REPO_ROOT", tmp_path)
-    assert rec._capture_git_sha() == "cafebabeface"
+    assert rec._capture_git_sha(repo_root=tmp_path) == "cafebabeface"

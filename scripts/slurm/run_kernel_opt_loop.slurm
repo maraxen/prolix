@@ -43,6 +43,15 @@ cd "${_PROJ}"
 # without pinning BTH_CATALOG_DIR.
 source "scripts/slurm/_bth_env.sh"
 
+# Expose ptxas from nvidia-cuda-nvcc-cu12 (PEP 420 namespace package whose __file__ is None)
+if ! command -v ptxas >/dev/null 2>&1; then
+    _NVCC_BIN="$(uv run python -c 'import importlib.util, pathlib; spec = importlib.util.find_spec("nvidia.cuda_nvcc"); paths = list(spec.submodule_search_locations or []) if spec else []; hits = [str(pathlib.Path(p) / "bin") for p in paths if (pathlib.Path(p) / "bin" / "ptxas").is_file()]; print(hits[0] if hits else "")' 2>/dev/null || true)"
+    if [[ -n "${_NVCC_BIN}" ]]; then
+        export PATH="${_NVCC_BIN}:${PATH}"
+        export CUDA_HOME="${CUDA_HOME:-$(dirname "${_NVCC_BIN}")}"
+    fi
+fi
+
 if [[ -z "${PROLIX_GIT_SHA:-}" && -f "${_PROJ}/.git_sha" ]]; then
     PROLIX_GIT_SHA="$(head -1 "${_PROJ}/.git_sha" | tr -d '[:space:]')"
     export PROLIX_GIT_SHA
@@ -84,6 +93,7 @@ echo "=== Prolix kernel-opt-loop (${PROBE_MODE}) ==="
 echo "Host: $(hostname)  Job: ${SLURM_JOB_ID:-local}  CWD: ${_PROJ}"
 echo "PROLIX_GIT_SHA=${PROLIX_GIT_SHA:-unset}  XTRAX_GIT_SHA=${XTRAX_GIT_SHA:-unset}"
 echo "GPU: $(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>&1 | head -1)"
+echo "PTXAS: $(command -v ptxas || echo unset)"
 echo "Date: $(date -Is)"
 
 CMD=(
