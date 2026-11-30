@@ -270,21 +270,22 @@ def _pair_integral_param_derivs(
 
     inv_L = one / L_s
     inv_U = one / U_s
+    inv_r = one / r_s
     inv_L2 = inv_L * inv_L
     inv_U2 = inv_U * inv_U
     inv_L3 = inv_L2 * inv_L
     inv_U3 = inv_U2 * inv_U
     sr2_sq = sr_b * sr_b
-    r_minus_sr2_over_r = r - sr2_sq / r_s
+    r_minus_sr2_over_r = r - sr2_sq * inv_r
 
     dtotal_dLs = (
         (zero - half) * inv_L2
-        + quarter * inv_L / r_s
+        + quarter * inv_L * inv_r
         + quarter * r_minus_sr2_over_r * inv_L3
     )
     dtotal_dUs = (
         half * inv_U2
-        - quarter * inv_U / r_s
+        - quarter * inv_U * inv_r
         - quarter * r_minus_sr2_over_r * inv_U3
     )
     valid = U > or_a
@@ -297,7 +298,7 @@ def _pair_integral_param_derivs(
     sgn_d = jnp.where(r >= sr_b, one, neg_one)
     dLs_dsr = jnp.where((d_abs > or_a) & (L > eps), zero - sgn_d, zero)
     dUs_dsr = jnp.where(U > eps, one, zero)
-    dexp_dsr = (zero - quarter) * (sr_b / r_s) * (inv_U2 - inv_L2)
+    dexp_dsr = (zero - quarter) * (sr_b * inv_r) * (inv_U2 - inv_L2)
     dI_dsr_b = jnp.where(valid, dtotal_dLs * dLs_dsr + dtotal_dUs * dUs_dsr + dexp_dsr, zero)
     return dI_dor_a, dI_dsr_b
 
@@ -1337,14 +1338,6 @@ def _run_gbsa_tile_pallas_fwd(  # noqa: PLR0913
             pxj = _pl_load(px_r, (b_pos + oj,), mask=bj_ok, other=zero)
             pyj = _pl_load(py_r, (b_pos + oj,), mask=bj_ok, other=zero)
             pzj = _pl_load(pz_r, (b_pos + oj,), mask=bj_ok, other=zero)
-            safe_rad = jnp.asarray(1.5, dtype=dtype)
-            safe_sr = jnp.asarray(1.2, dtype=dtype)
-            ri_raw = jnp.where(mi, _pl_load(rad_r, (b_rad + oi,), mask=bi_ok, other=safe_rad), safe_rad)
-            rj_raw = jnp.where(mj, _pl_load(rad_r, (b_rad + oj,), mask=bj_ok, other=safe_rad), safe_rad)
-            ori = jnp.maximum(ri_raw - d_off, eps4)
-            orj = jnp.maximum(rj_raw - d_off, eps4)
-            sri = jnp.where(mi, _pl_load(sr_r, (b_sr + oi,), mask=bi_ok, other=safe_sr), safe_sr)
-            srj = jnp.where(mj, _pl_load(sr_r, (b_sr + oj,), mask=bj_ok, other=safe_sr), safe_sr)
 
             box6 = tuple(
                 _pl_load(box_r, (jnp.full((1,), b_box + k, dtype=jnp.int32),))[0] for k in range(6)
@@ -1355,20 +1348,38 @@ def _run_gbsa_tile_pallas_fwd(  # noqa: PLR0913
                 has_box,
             )
             dist = jnp.sqrt(dx * dx + dy * dy + dz * dz + eps12)
-            active = mi[:, None] & mj[None, :] & jnp.where(ti_s == tj_s, lane[:, None] < lane[None, :], True)
+            is_diag = ti_s == tj_s
+            active = mi[:, None] & mj[None, :] & jnp.where(is_diag, lane[:, None] < lane[None, :], True)
             if has_born_cut:
                 active = active & (dist < jnp.asarray(born_cut_val, dtype=dtype))
 
-            I_ij = jnp.where(active, compute_pair_integral(dist, ori[:, None], srj[None, :]), zero)
-            I_ji = jnp.where(active, compute_pair_integral(dist, orj[None, :], sri[:, None]), zero)
-            acc_i = jnp.sum(I_ij, axis=1)
-            acc_j = jnp.sum(I_ji, axis=0)
-            is_diag = ti_s == tj_s
-            _pl_atomic_add_1d(
-                i_out_r, b_pos + oi, jnp.where(is_diag, acc_i + acc_j, acc_i), mi, interpret
-            )
-            _pl_atomic_add_1d(
-                i_out_r, b_pos + oj, acc_j, mj & (~is_diag), interpret
+            def _do_active(z):
+                safe_rad = jnp.asarray(1.5, dtype=dtype)
+                safe_sr = jnp.asarray(1.2, dtype=dtype)
+                ri_raw = jnp.where(mi, _pl_load(rad_r, (b_rad + oi,), mask=bi_ok, other=safe_rad), safe_rad)
+                rj_raw = jnp.where(mj, _pl_load(rad_r, (b_rad + oj,), mask=bj_ok, other=safe_rad), safe_rad)
+                ori = jnp.maximum(ri_raw - d_off, eps4)
+                orj = jnp.maximum(rj_raw - d_off, eps4)
+                sri = jnp.where(mi, _pl_load(sr_r, (b_sr + oi,), mask=bi_ok, other=safe_sr), safe_sr)
+                srj = jnp.where(mj, _pl_load(sr_r, (b_sr + oj,), mask=bj_ok, other=safe_sr), safe_sr)
+
+                I_ij = jnp.where(active, compute_pair_integral(dist, ori[:, None], srj[None, :]), zero)
+                I_ji = jnp.where(active, compute_pair_integral(dist, orj[None, :], sri[:, None]), zero)
+                acc_i = jnp.sum(I_ij, axis=1)
+                acc_j = jnp.sum(I_ji, axis=0)
+                _pl_atomic_add_1d(
+                    i_out_r, b_pos + oi, jnp.where(is_diag, acc_i + acc_j, acc_i), mi, interpret
+                )
+                _pl_atomic_add_1d(
+                    i_out_r, b_pos + oj, acc_j, mj & (~is_diag), interpret
+                )
+                return z
+
+            _ = jax.lax.cond(
+                jnp.max(active.astype(jnp.int32)) > 0,
+                _do_active,
+                lambda z: z,
+                cta - cta,
             )
 
         any_spec = _any_block_spec()
@@ -1394,12 +1405,12 @@ def _run_gbsa_tile_pallas_fwd(  # noqa: PLR0913
     e_out = jnp.zeros((B,), dtype=dtype)
 
     if (include_gb or include_ace) and atom_q.total_blocks > 0:
-        def _pass1b_kernel(  # noqa: PLR0913
+        def _pass1b_kernel(
             i_sum_r, q_r, rad_r, msk_r, cta_rep_r, cta_blk_r,
-            b_in_r, db_in_r, dedb_in_r, gq_in_r, e_in_r,
+            b_in_r, db_in_r, dedb_in_r, gq_in_r,
             b_out_r, db_out_r, dedb_out_r, gq_out_r, e_out_r,
         ):
-            del b_in_r, db_in_r, dedb_in_r, gq_in_r, e_in_r
+            del b_in_r, db_in_r, dedb_in_r, gq_in_r
             cta = pl.program_id(0)
             b_id = _pl_load(cta_rep_r, (jnp.full((1,), cta, dtype=jnp.int32),))[0]
             blk = _pl_load(cta_blk_r, (jnp.full((1,), cta, dtype=jnp.int32),))[0]
@@ -1424,6 +1435,7 @@ def _run_gbsa_tile_pallas_fwd(  # noqa: PLR0913
             if include_gb:
                 ori = jnp.maximum(ri - jnp.asarray(float(dielectric_offset), dtype=dtype), eps4)
                 r_safe = jnp.maximum(ri, eps4)
+                inv_r = one / r_safe
                 psi = ii * ori
                 psi2 = psi * psi
                 a_c = jnp.asarray(float(obc_alpha), dtype=dtype)
@@ -1431,12 +1443,14 @@ def _run_gbsa_tile_pallas_fwd(  # noqa: PLR0913
                 g_c = jnp.asarray(float(obc_gamma), dtype=dtype)
                 arg = a_c * psi - b_c * psi2 + g_c * psi2 * psi
                 th = jnp.tanh(arg)
-                inv_R = one / ori - th / r_safe
+                inv_R = one / ori - th * inv_r
                 R_i = jnp.where(mi, one / jnp.maximum(inv_R, eps4), one)
+                inv_R_i = one / R_i
                 darg = a_c - jnp.asarray(2.0, dtype=dtype) * b_c * psi + jnp.asarray(3.0, dtype=dtype) * g_c * psi2
-                db_di = jnp.where(mi, R_i * R_i * (one - th * th) * darg * (ori / r_safe), zero)
+                db_di = jnp.where(mi, R_i * R_i * (one - th * th) * darg * (ori * inv_r), zero)
             else:
                 R_i = one
+                inv_R_i = one
                 db_di = zero
 
             coul_c = jnp.asarray(float(coulomb_constant), dtype=dtype)
@@ -1450,30 +1464,30 @@ def _run_gbsa_tile_pallas_fwd(  # noqa: PLR0913
             if include_gb:
                 exp_s = jnp.exp((zero - keff) * R_i)
                 tau_s = inv_ein - inv_eout * exp_s
-                e_self = (zero - half) * coul_c * qi * qi * tau_s / R_i
+                e_self = (zero - half) * coul_c * qi * qi * tau_s * inv_R_i
                 dedb_s = (
                     half
                     * coul_c
                     * qi
                     * qi
                     * (inv_ein - inv_eout * (one + keff * R_i) * exp_s)
-                    / (R_i * R_i)
+                    * (inv_R_i * inv_R_i)
                 )
-                gq_s = (zero - coul_c) * qi * tau_s / R_i
+                gq_s = (zero - coul_c) * qi * tau_s * inv_R_i
                 e_atom = e_atom + jnp.where(mi, e_self, zero)
                 dedb_atom = dedb_atom + jnp.where(mi, dedb_s, zero)
                 gq_atom = jnp.where(mi, gq_s, zero)
 
             if include_ace:
                 rp = ri + jnp.asarray(float(probe_radius), dtype=dtype)
-                _rr = ri / R_i
+                _rr = ri * inv_R_i
                 _rr2 = _rr * _rr
                 e_ace = (
                     jnp.asarray(4.0 * math.pi * float(surface_tension), dtype=dtype)
                     * (rp * rp)
                     * (_rr2 * _rr2 * _rr2)
                 )
-                dedb_ace = jnp.asarray(-6.0, dtype=dtype) * e_ace / R_i
+                dedb_ace = jnp.asarray(-6.0, dtype=dtype) * e_ace * inv_R_i
                 e_atom = e_atom + jnp.where(mi, e_ace, zero)
                 dedb_atom = dedb_atom + jnp.where(mi, dedb_ace, zero)
 
@@ -1481,31 +1495,34 @@ def _run_gbsa_tile_pallas_fwd(  # noqa: PLR0913
             _pl_store(db_out_r, (b_out + offs,), db_di, mask=in_b)
             _pl_store(dedb_out_r, (b_out + offs,), dedb_atom, mask=in_b)
             _pl_store(gq_out_r, (b_out + offs,), gq_atom, mask=in_b)
-            e_blk = jnp.full((1,), jnp.sum(e_atom), dtype=dtype)
-            _pl_atomic_add_1d(
-                e_out_r, jnp.full((1,), b_id, dtype=jnp.int32), e_blk, jnp.ones((1,), dtype=jnp.bool_), interpret
-            )
+            e_blk = jnp.sum(e_atom)
+            _pl_store(e_out_r, (cta + jnp.zeros((1,), dtype=jnp.int32),), e_blk[None])
 
         any_spec = _any_block_spec()
-        born_flat, db_di_flat, dedb_flat, gq_flat, e_out = pl.pallas_call(
+        born_flat, db_di_flat, dedb_flat, gq_flat, e_part_1b = pl.pallas_call(
             _pass1b_kernel,
             out_shape=(
                 jax.ShapeDtypeStruct(born_flat.shape, dtype),
                 jax.ShapeDtypeStruct(db_di_flat.shape, dtype),
                 jax.ShapeDtypeStruct(dedb_flat.shape, dtype),
                 jax.ShapeDtypeStruct(gq_flat.shape, dtype),
-                jax.ShapeDtypeStruct(e_out.shape, dtype),
+                jax.ShapeDtypeStruct((atom_q.total_blocks,), dtype),
             ),
-            in_specs=[any_spec] * 11,
+            in_specs=[any_spec] * 10,
             out_specs=(any_spec,) * 5,
             grid=(atom_q.total_blocks,),
-            input_output_aliases={6: 0, 7: 1, 8: 2, 9: 3, 10: 4},
+            input_output_aliases={6: 0, 7: 1, 8: 2, 9: 3},
             interpret=interpret,
             compiler_params=cparams if not interpret else None,
         )(
             i_sum_flat, q_flat, rad_flat, msk_flat,
             atom_q.cta_to_replica, atom_q.cta_to_local_block,
-            born_flat, db_di_flat, dedb_flat, gq_flat, e_out,
+            born_flat, db_di_flat, dedb_flat, gq_flat,
+        )
+        e_out = (
+            jnp.sum(e_part_1b)[None]
+            if B == 1
+            else jax.ops.segment_sum(e_part_1b, atom_q.cta_to_replica, num_segments=B)
         )
 
     return _run_gbsa_tile_pass2(
@@ -1606,10 +1623,10 @@ def _run_gbsa_tile_pass2(  # noqa: PLR0913
         def _pass2a_kernel(  # noqa: PLR0913
             px_r, py_r, pz_r, q_r, sig_r, eps_r, born_r, msk_r, box_r, lam_r,
             tp_r, ef_r, e14_r, cta_rep_r, cta_blk_r,
-            fx_in_r, fy_in_r, fz_in_r, dedb_in_r, gq_in_r, e_in_r,
+            fx_in_r, fy_in_r, fz_in_r, dedb_in_r, gq_in_r,
             fx_out_r, fy_out_r, fz_out_r, dedb_out_r, gq_out_r, e_out_r,
         ):
-            del fx_in_r, fy_in_r, fz_in_r, dedb_in_r, gq_in_r, e_in_r
+            del fx_in_r, fy_in_r, fz_in_r, dedb_in_r, gq_in_r
             cta = pl.program_id(0)
             b_id = _pl_load(cta_rep_r, (jnp.full((1,), cta, dtype=jnp.int32),))[0]
             p_local = _pl_load(cta_blk_r, (jnp.full((1,), cta, dtype=jnp.int32),))[0]
@@ -1652,8 +1669,6 @@ def _run_gbsa_tile_pass2(  # noqa: PLR0913
             pxj = _pl_load(px_r, (b_pos + oj,), mask=bj_ok, other=zero)
             pyj = _pl_load(py_r, (b_pos + oj,), mask=bj_ok, other=zero)
             pzj = _pl_load(pz_r, (b_pos + oj,), mask=bj_ok, other=zero)
-            qi = _pl_load(q_r, (b_q + oi,), mask=bi_ok, other=zero)
-            qj = _pl_load(q_r, (b_q + oj,), mask=bj_ok, other=zero)
 
             box6 = tuple(
                 _pl_load(box_r, (jnp.full((1,), b_box + k, dtype=jnp.int32),))[0] for k in range(6)
@@ -1666,141 +1681,164 @@ def _run_gbsa_tile_pass2(  # noqa: PLR0913
             r_sq = dx * dx + dy * dy + dz * dz + eps12
             dist = jnp.sqrt(r_sq)
             active = mi[:, None] & mj[None, :] & jnp.where(is_diag, lane[:, None] < lane[None, :], True)
-            qq = qi[:, None] * qj[None, :]
+            if include_gb and (include_coulomb or include_lj):
+                if has_born_cut and has_nb_cut:
+                    any_act = active & (dist < jnp.asarray(max(born_cut_val, nb_cut_val), dtype=dtype))
+                else:
+                    any_act = active
+            elif include_gb:
+                any_act = active & (dist < jnp.asarray(born_cut_val, dtype=dtype)) if has_born_cut else active
+            else:
+                any_act = active & (dist < jnp.asarray(nb_cut_val, dtype=dtype)) if has_nb_cut else active
 
-            coul_c = jnp.asarray(float(coulomb_constant), dtype=dtype)
-            e_tot = zero
-            f_tot = zero
-            gq_mat = zero
+            def _do_active(_):
+                qi = _pl_load(q_r, (b_q + oi,), mask=bi_ok, other=zero)
+                qj = _pl_load(q_r, (b_q + oj,), mask=bj_ok, other=zero)
+                qq = qi[:, None] * qj[None, :]
 
-            if include_gb:
-                Ri = _pl_load(born_r, (b_pos + oi,), mask=bi_ok, other=one)
-                Rj = _pl_load(born_r, (b_pos + oj,), mask=bj_ok, other=one)
-                gb_act = (
-                    active & (dist < jnp.asarray(born_cut_val, dtype=dtype)) if has_born_cut else active
-                )
-                p_ij = Ri[:, None] * Rj[None, :]
-                u_ij = r_sq / (four * p_ij)
-                e_ij = jnp.exp(zero - u_ij)
-                f_gb_sq = r_sq + p_ij * e_ij
-                f_gb = jnp.sqrt(f_gb_sq)
-                keff = jnp.asarray(float(kappa) * float(kappa_scale), dtype=dtype)
-                inv_ein = jnp.asarray(1.0 / float(solute_dielectric), dtype=dtype)
-                inv_eout = jnp.asarray(1.0 / float(solvent_dielectric), dtype=dtype)
-                exp_kf = jnp.exp((zero - keff) * f_gb)
-                h_f = (inv_ein - inv_eout * exp_kf) / f_gb
-                gf_f = (inv_ein - inv_eout * (one + keff * f_gb) * exp_kf) / f_gb_sq
+                coul_c = jnp.asarray(float(coulomb_constant), dtype=dtype)
+                e_tot = zero
+                f_tot = zero
+                gq_mat = zero
 
-                e_gb = jnp.where(gb_act, (zero - coul_c) * qq * h_f, zero)
-                f_gb_sc = jnp.where(
-                    gb_act, (zero - coul_c) * qq * gf_f * (one - quarter * e_ij) / f_gb, zero
-                )
-                dedb_c = jnp.where(
-                    gb_act, half * coul_c * qq * gf_f * e_ij * (one + u_ij) / f_gb, zero
-                )
-                gq_gb = jnp.where(gb_act, (zero - coul_c) * h_f, zero)
-
-                dedb_i = jnp.sum(dedb_c * Rj[None, :], axis=1)
-                dedb_j = jnp.sum(dedb_c * Ri[:, None], axis=0)
-                _pl_atomic_add_1d(
-                    dedb_out_r, b_pos + oi, jnp.where(is_diag, dedb_i + dedb_j, dedb_i), mi, interpret
-                )
-                _pl_atomic_add_1d(dedb_out_r, b_pos + oj, dedb_j, mj & (~is_diag), interpret)
-                e_tot = e_tot + e_gb
-                f_tot = f_tot + f_gb_sc
-                gq_mat = gq_mat + gq_gb
-
-            if include_coulomb or include_lj:
-                nb_act = active & (dist < jnp.asarray(nb_cut_val, dtype=dtype)) if has_nb_cut else active
-                m_base = pair_abs * _GB_TILE + lane
-                m_full = _pl_load(ef_r, (m_base,), mask=valid_tp, other=0)
-                m_14 = _pl_load(e14_r, (m_base,), mask=valid_tp, other=0)
-                bit_b = jnp.left_shift(jnp.uint32(1), lane.astype(jnp.uint32))[None, :]
-                is_full = (m_full.astype(jnp.uint32)[:, None] & bit_b) != jnp.uint32(0)
-                is_14 = (m_14.astype(jnp.uint32)[:, None] & bit_b) != jnp.uint32(0)
-
-                if include_coulomb:
-                    s14_e = jnp.asarray(float(scale_14_elec), dtype=dtype)
-                    w_e = jnp.where(is_full, zero, jnp.where(is_14, s14_e, one))
-                    valid_c = nb_act & (dist >= eps4)
-                    inv_d = jnp.where(valid_c, one / dist, zero)
-                    c_sc = coul_c * jnp.asarray(1.0 / float(coulomb_dielectric), dtype=dtype)
-                    e_c = jnp.where(valid_c, c_sc * qq * w_e * inv_d, zero)
-                    f_c = jnp.where(valid_c, c_sc * qq * w_e * inv_d * (inv_d * inv_d), zero)
-                    gq_c = jnp.where(valid_c, c_sc * w_e * inv_d, zero)
-                    e_tot = e_tot + e_c
-                    f_tot = f_tot + f_c
-                    gq_mat = gq_mat + gq_c
-
-                if include_lj:
-                    s14_v = jnp.asarray(float(scale_14_vdw), dtype=dtype)
-                    w_v = jnp.where(is_full, zero, jnp.where(is_14, s14_v, one))
-                    sigi = _pl_load(sig_r, (b_sig + oi,), mask=bi_ok, other=one)
-                    sigj = _pl_load(sig_r, (b_sig + oj,), mask=bj_ok, other=one)
-                    epsi = _pl_load(eps_r, (b_eps + oi,), mask=bi_ok, other=zero)
-                    epsj = _pl_load(eps_r, (b_eps + oj,), mask=bj_ok, other=zero)
-                    lam = _pl_load(lam_r, (jnp.full((1,), b_lam, dtype=jnp.int32),))[0]
-                    _oml_gb = jnp.maximum(one - lam, zero)
-                    _oml_gb_pow = one
-                    for _ in range(int(softcore_exponent)):
-                        _oml_gb_pow = _oml_gb_pow * _oml_gb
-                    soft_t = jnp.asarray(float(softcore_alpha), dtype=dtype) * _oml_gb_pow
-                    sig_ij = half * (sigi[:, None] + sigj[None, :])
-                    sig_s = jnp.where(nb_act, jnp.maximum(sig_ij, eps4), one)
-                    eps_p = jnp.maximum(epsi[:, None] * epsj[None, :], zero)
-                    eps_ij = jnp.where(eps_p > zero, jnp.sqrt(eps_p + jnp.asarray(1e-30, dtype=dtype)), zero)
-                    _u_gb = dist / sig_s
-                    _u2_gb = _u_gb * _u_gb
-                    u6 = _u2_gb * _u2_gb * _u2_gb
-                    x_inv6 = one / jnp.maximum(soft_t + u6, jnp.asarray(1e-6, dtype=dtype))
-                    e_lj_u = four * eps_ij * lam * (x_inv6 * x_inv6 - x_inv6)
-                    f_lj_u = (
-                        jnp.asarray(24.0, dtype=dtype)
-                        * eps_ij
-                        * lam
-                        * (two * x_inv6 - one)
-                        * (x_inv6 * x_inv6)
-                        * u6
-                        / r_sq
+                if include_gb:
+                    Ri = _pl_load(born_r, (b_pos + oi,), mask=bi_ok, other=one)
+                    Rj = _pl_load(born_r, (b_pos + oj,), mask=bj_ok, other=one)
+                    gb_act = (
+                        active & (dist < jnp.asarray(born_cut_val, dtype=dtype)) if has_born_cut else active
                     )
-                    if has_switch and cutoff is not None and switch_dist is not None:
-                        sw_w, dsw_dr = _lj_switch_weight_and_deriv(
-                            dist, float(cutoff), max(0.0, float(cutoff) - float(switch_dist))
+                    p_ij = Ri[:, None] * Rj[None, :]
+                    u_ij = r_sq / (four * p_ij)
+                    e_ij = jnp.exp(zero - u_ij)
+                    f_gb_sq = r_sq + p_ij * e_ij
+                    f_gb = jnp.sqrt(f_gb_sq)
+                    inv_f_gb = one / f_gb
+                    inv_f_gb_sq = inv_f_gb * inv_f_gb
+                    keff = jnp.asarray(float(kappa) * float(kappa_scale), dtype=dtype)
+                    inv_ein = jnp.asarray(1.0 / float(solute_dielectric), dtype=dtype)
+                    inv_eout = jnp.asarray(1.0 / float(solvent_dielectric), dtype=dtype)
+                    exp_kf = jnp.exp((zero - keff) * f_gb)
+                    h_f = (inv_ein - inv_eout * exp_kf) * inv_f_gb
+                    gf_f = (inv_ein - inv_eout * (one + keff * f_gb) * exp_kf) * inv_f_gb_sq
+
+                    e_gb = jnp.where(gb_act, (zero - coul_c) * qq * h_f, zero)
+                    f_gb_sc = jnp.where(
+                        gb_act, (zero - coul_c) * qq * gf_f * (one - quarter * e_ij) * inv_f_gb, zero
+                    )
+                    dedb_c = jnp.where(
+                        gb_act, half * coul_c * qq * gf_f * e_ij * (one + u_ij) * inv_f_gb, zero
+                    )
+                    gq_gb = jnp.where(gb_act, (zero - coul_c) * h_f, zero)
+
+                    dedb_i = jnp.sum(dedb_c * Rj[None, :], axis=1)
+                    dedb_j = jnp.sum(dedb_c * Ri[:, None], axis=0)
+                    _pl_atomic_add_1d(
+                        dedb_out_r, b_pos + oi, jnp.where(is_diag, dedb_i + dedb_j, dedb_i), mi, interpret
+                    )
+                    _pl_atomic_add_1d(dedb_out_r, b_pos + oj, dedb_j, mj & (~is_diag), interpret)
+                    e_tot = e_tot + e_gb
+                    f_tot = f_tot + f_gb_sc
+                    gq_mat = gq_mat + gq_gb
+
+                if include_coulomb or include_lj:
+                    nb_act = active & (dist < jnp.asarray(nb_cut_val, dtype=dtype)) if has_nb_cut else active
+                    m_base = pair_abs * _GB_TILE + lane
+                    m_full = _pl_load(ef_r, (m_base,), mask=valid_tp, other=0)
+                    m_14 = _pl_load(e14_r, (m_base,), mask=valid_tp, other=0)
+                    bit_b = jnp.left_shift(jnp.uint32(1), lane.astype(jnp.uint32))[None, :]
+                    is_full = (m_full.astype(jnp.uint32)[:, None] & bit_b) != jnp.uint32(0)
+                    is_14 = (m_14.astype(jnp.uint32)[:, None] & bit_b) != jnp.uint32(0)
+
+                    if include_coulomb:
+                        s14_e = jnp.asarray(float(scale_14_elec), dtype=dtype)
+                        w_e = jnp.where(is_full, zero, jnp.where(is_14, s14_e, one))
+                        valid_c = nb_act & (dist >= eps4)
+                        inv_d = jnp.where(valid_c, one / dist, zero)
+                        c_sc = coul_c * jnp.asarray(1.0 / float(coulomb_dielectric), dtype=dtype)
+                        e_c = jnp.where(valid_c, c_sc * qq * w_e * inv_d, zero)
+                        f_c = jnp.where(valid_c, c_sc * qq * w_e * inv_d * (inv_d * inv_d), zero)
+                        gq_c = jnp.where(valid_c, c_sc * w_e * inv_d, zero)
+                        e_tot = e_tot + e_c
+                        f_tot = f_tot + f_c
+                        gq_mat = gq_mat + gq_c
+
+                    if include_lj:
+                        s14_v = jnp.asarray(float(scale_14_vdw), dtype=dtype)
+                        w_v = jnp.where(is_full, zero, jnp.where(is_14, s14_v, one))
+                        sigi = _pl_load(sig_r, (b_sig + oi,), mask=bi_ok, other=one)
+                        sigj = _pl_load(sig_r, (b_sig + oj,), mask=bj_ok, other=one)
+                        epsi = _pl_load(eps_r, (b_eps + oi,), mask=bi_ok, other=zero)
+                        epsj = _pl_load(eps_r, (b_eps + oj,), mask=bj_ok, other=zero)
+                        lam = _pl_load(lam_r, (jnp.full((1,), b_lam, dtype=jnp.int32),))[0]
+                        _oml_gb = jnp.maximum(one - lam, zero)
+                        _oml_gb_pow = one
+                        for _ in range(int(softcore_exponent)):
+                            _oml_gb_pow = _oml_gb_pow * _oml_gb
+                        soft_t = jnp.asarray(float(softcore_alpha), dtype=dtype) * _oml_gb_pow
+                        sig_ij = half * (sigi[:, None] + sigj[None, :])
+                        sig_s = jnp.where(nb_act, jnp.maximum(sig_ij, eps4), one)
+                        eps_p = jnp.maximum(epsi[:, None] * epsj[None, :], zero)
+                        eps_ij = jnp.where(eps_p > zero, jnp.sqrt(eps_p + jnp.asarray(1e-30, dtype=dtype)), zero)
+                        _u_gb = dist / sig_s
+                        _u2_gb = _u_gb * _u_gb
+                        u6 = _u2_gb * _u2_gb * _u2_gb
+                        x_inv6 = one / jnp.maximum(soft_t + u6, jnp.asarray(1e-6, dtype=dtype))
+                        e_lj_u = four * eps_ij * lam * (x_inv6 * x_inv6 - x_inv6)
+                        f_lj_u = (
+                            jnp.asarray(24.0, dtype=dtype)
+                            * eps_ij
+                            * lam
+                            * (two * x_inv6 - one)
+                            * (x_inv6 * x_inv6)
+                            * u6
+                            / r_sq
                         )
-                        e_lj = jnp.where(nb_act, w_v * sw_w * e_lj_u, zero)
-                        f_lj = jnp.where(nb_act, w_v * (sw_w * f_lj_u - dsw_dr * e_lj_u / dist), zero)
-                    else:
-                        e_lj = jnp.where(nb_act, w_v * e_lj_u, zero)
-                        f_lj = jnp.where(nb_act, w_v * f_lj_u, zero)
-                    e_tot = e_tot + e_lj
-                    f_tot = f_tot + f_lj
+                        if has_switch and cutoff is not None and switch_dist is not None:
+                            sw_w, dsw_dr = _lj_switch_weight_and_deriv(
+                                dist, float(cutoff), max(0.0, float(cutoff) - float(switch_dist))
+                            )
+                            e_lj = jnp.where(nb_act, w_v * sw_w * e_lj_u, zero)
+                            f_lj = jnp.where(nb_act, w_v * (sw_w * f_lj_u - dsw_dr * e_lj_u / dist), zero)
+                        else:
+                            e_lj = jnp.where(nb_act, w_v * e_lj_u, zero)
+                            f_lj = jnp.where(nb_act, w_v * f_lj_u, zero)
+                        e_tot = e_tot + e_lj
+                        f_tot = f_tot + f_lj
 
-            e_blk = jnp.full((1,), jnp.sum(e_tot), dtype=dtype)
-            _pl_atomic_add_1d(
-                e_out_r, jnp.full((1,), b_id, dtype=jnp.int32), e_blk, valid_tp[None], interpret
+                e_blk_act = jnp.sum(e_tot)
+                gqi = jnp.sum(gq_mat * qj[None, :], axis=1)
+                gqj = jnp.sum(gq_mat * qi[:, None], axis=0)
+                _pl_atomic_add_1d(gq_out_r, b_pos + oi, jnp.where(is_diag, gqi + gqj, gqi), mi, interpret)
+                _pl_atomic_add_1d(gq_out_r, b_pos + oj, gqj, mj & (~is_diag), interpret)
+
+                if compute_forces:
+                    fmat_x = f_tot * dx
+                    fmat_y = f_tot * dy
+                    fmat_z = f_tot * dz
+                    fxi = jnp.sum(fmat_x, axis=1)
+                    fyi = jnp.sum(fmat_y, axis=1)
+                    fzi = jnp.sum(fmat_z, axis=1)
+                    fxj = zero - jnp.sum(fmat_x, axis=0)
+                    fyj = zero - jnp.sum(fmat_y, axis=0)
+                    fzj = zero - jnp.sum(fmat_z, axis=0)
+                    _pl_atomic_add_1d(fx_out_r, b_pos + oi, jnp.where(is_diag, fxi + fxj, fxi), mi, interpret)
+                    _pl_atomic_add_1d(fy_out_r, b_pos + oi, jnp.where(is_diag, fyi + fyj, fyi), mi, interpret)
+                    _pl_atomic_add_1d(fz_out_r, b_pos + oi, jnp.where(is_diag, fzi + fzj, fzi), mi, interpret)
+                    _pl_atomic_add_1d(fx_out_r, b_pos + oj, fxj, mj & (~is_diag), interpret)
+                    _pl_atomic_add_1d(fy_out_r, b_pos + oj, fyj, mj & (~is_diag), interpret)
+                    _pl_atomic_add_1d(fz_out_r, b_pos + oj, fzj, mj & (~is_diag), interpret)
+                return e_blk_act
+
+            e_blk = jax.lax.cond(
+                jnp.max(any_act.astype(jnp.int32)) > 0,
+                _do_active,
+                lambda z: z,
+                zero,
             )
-
-            gqi = jnp.sum(gq_mat * qj[None, :], axis=1)
-            gqj = jnp.sum(gq_mat * qi[:, None], axis=0)
-            _pl_atomic_add_1d(gq_out_r, b_pos + oi, jnp.where(is_diag, gqi + gqj, gqi), mi, interpret)
-            _pl_atomic_add_1d(gq_out_r, b_pos + oj, gqj, mj & (~is_diag), interpret)
-
-            if compute_forces:
-                fxi = jnp.sum(f_tot * dx, axis=1)
-                fyi = jnp.sum(f_tot * dy, axis=1)
-                fzi = jnp.sum(f_tot * dz, axis=1)
-                fxj = zero - jnp.sum(f_tot * dx, axis=0)
-                fyj = zero - jnp.sum(f_tot * dy, axis=0)
-                fzj = zero - jnp.sum(f_tot * dz, axis=0)
-                _pl_atomic_add_1d(fx_out_r, b_pos + oi, jnp.where(is_diag, fxi + fxj, fxi), mi, interpret)
-                _pl_atomic_add_1d(fy_out_r, b_pos + oi, jnp.where(is_diag, fyi + fyj, fyi), mi, interpret)
-                _pl_atomic_add_1d(fz_out_r, b_pos + oi, jnp.where(is_diag, fzi + fzj, fzi), mi, interpret)
-                _pl_atomic_add_1d(fx_out_r, b_pos + oj, fxj, mj & (~is_diag), interpret)
-                _pl_atomic_add_1d(fy_out_r, b_pos + oj, fyj, mj & (~is_diag), interpret)
-                _pl_atomic_add_1d(fz_out_r, b_pos + oj, fzj, mj & (~is_diag), interpret)
+            _pl_store(e_out_r, (cta + jnp.zeros((1,), dtype=jnp.int32),), e_blk[None])
 
         any_spec = _any_block_spec()
-        fx_flat, fy_flat, fz_flat, dedb_flat, gq_flat, e_out = pl.pallas_call(
+        fx_flat, fy_flat, fz_flat, dedb_flat, gq_flat, e_part_2a = pl.pallas_call(
             _pass2a_kernel,
             out_shape=(
                 jax.ShapeDtypeStruct(fx_flat.shape, dtype),
@@ -1808,20 +1846,26 @@ def _run_gbsa_tile_pass2(  # noqa: PLR0913
                 jax.ShapeDtypeStruct(fz_flat.shape, dtype),
                 jax.ShapeDtypeStruct(dedb_flat.shape, dtype),
                 jax.ShapeDtypeStruct(gq_flat.shape, dtype),
-                jax.ShapeDtypeStruct(e_out.shape, dtype),
+                jax.ShapeDtypeStruct((pair_q.total_blocks,), dtype),
             ),
-            in_specs=[any_spec] * 21,
+            in_specs=[any_spec] * 20,
             out_specs=(any_spec,) * 6,
             grid=(pair_q.total_blocks,),
-            input_output_aliases={15: 0, 16: 1, 17: 2, 18: 3, 19: 4, 20: 5},
+            input_output_aliases={15: 0, 16: 1, 17: 2, 18: 3, 19: 4},
             interpret=interpret,
             compiler_params=cparams if not interpret else None,
         )(
             px_flat, py_flat, pz_flat, q_flat, sig_flat, eps_flat, born_flat, msk_flat,
             box_flat, lam_flat, tp_flat, ef_flat, e14_flat,
             pair_q.cta_to_replica, pair_q.cta_to_local_block,
-            fx_flat, fy_flat, fz_flat, dedb_flat, gq_flat, e_out,
+            fx_flat, fy_flat, fz_flat, dedb_flat, gq_flat,
         )
+        e_2a = (
+            jnp.sum(e_part_2a)[None]
+            if B == 1
+            else jax.ops.segment_sum(e_part_2a, pair_q.cta_to_replica, num_segments=B)
+        )
+        e_out = e_out + e_2a
 
     # --- Pass 2b: Symmetric Tile-Pair Born Chain-Rule Forces (aliased in-place) ---
     if compute_forces and include_gb and pair_q.total_blocks > 0:
@@ -1867,16 +1911,6 @@ def _run_gbsa_tile_pass2(  # noqa: PLR0913
             pxj = _pl_load(px_r, (b_pos + oj,), mask=bj_ok, other=zero)
             pyj = _pl_load(py_r, (b_pos + oj,), mask=bj_ok, other=zero)
             pzj = _pl_load(pz_r, (b_pos + oj,), mask=bj_ok, other=zero)
-            safe_rad = jnp.asarray(1.5, dtype=dtype)
-            safe_sr = jnp.asarray(1.2, dtype=dtype)
-            ri_raw = jnp.where(mi, _pl_load(rad_r, (b_rad + oi,), mask=bi_ok, other=safe_rad), safe_rad)
-            rj_raw = jnp.where(mj, _pl_load(rad_r, (b_rad + oj,), mask=bj_ok, other=safe_rad), safe_rad)
-            ori = jnp.maximum(ri_raw - d_off, eps4)
-            orj = jnp.maximum(rj_raw - d_off, eps4)
-            sri = jnp.where(mi, _pl_load(sr_r, (b_sr + oi,), mask=bi_ok, other=safe_sr), safe_sr)
-            srj = jnp.where(mj, _pl_load(sr_r, (b_sr + oj,), mask=bj_ok, other=safe_sr), safe_sr)
-            wi = _pl_load(w_r, (b_pos + oi,), mask=bi_ok, other=zero)
-            wj = _pl_load(w_r, (b_pos + oj,), mask=bj_ok, other=zero)
 
             box6 = tuple(
                 _pl_load(box_r, (jnp.full((1,), b_box + k, dtype=jnp.int32),))[0] for k in range(6)
@@ -1891,22 +1925,45 @@ def _run_gbsa_tile_pass2(  # noqa: PLR0913
             if has_born_cut:
                 active = active & (dist < jnp.asarray(born_cut_val, dtype=dtype))
 
-            dI_ij = _pair_integral_deriv(dist, ori[:, None], srj[None, :])
-            dI_ji = _pair_integral_deriv(dist, orj[None, :], sri[:, None])
-            f_sc = jnp.where(active, (zero - (wi[:, None] * dI_ij + wj[None, :] * dI_ji)) / dist, zero)
+            def _do_active(z):
+                safe_rad = jnp.asarray(1.5, dtype=dtype)
+                safe_sr = jnp.asarray(1.2, dtype=dtype)
+                ri_raw = jnp.where(mi, _pl_load(rad_r, (b_rad + oi,), mask=bi_ok, other=safe_rad), safe_rad)
+                rj_raw = jnp.where(mj, _pl_load(rad_r, (b_rad + oj,), mask=bj_ok, other=safe_rad), safe_rad)
+                ori = jnp.maximum(ri_raw - d_off, eps4)
+                orj = jnp.maximum(rj_raw - d_off, eps4)
+                sri = jnp.where(mi, _pl_load(sr_r, (b_sr + oi,), mask=bi_ok, other=safe_sr), safe_sr)
+                srj = jnp.where(mj, _pl_load(sr_r, (b_sr + oj,), mask=bj_ok, other=safe_sr), safe_sr)
+                wi = _pl_load(w_r, (b_pos + oi,), mask=bi_ok, other=zero)
+                wj = _pl_load(w_r, (b_pos + oj,), mask=bj_ok, other=zero)
 
-            fxi = jnp.sum(f_sc * dx, axis=1)
-            fyi = jnp.sum(f_sc * dy, axis=1)
-            fzi = jnp.sum(f_sc * dz, axis=1)
-            fxj = zero - jnp.sum(f_sc * dx, axis=0)
-            fyj = zero - jnp.sum(f_sc * dy, axis=0)
-            fzj = zero - jnp.sum(f_sc * dz, axis=0)
-            _pl_atomic_add_1d(fx_out_r, b_pos + oi, jnp.where(is_diag, fxi + fxj, fxi), mi, interpret)
-            _pl_atomic_add_1d(fy_out_r, b_pos + oi, jnp.where(is_diag, fyi + fyj, fyi), mi, interpret)
-            _pl_atomic_add_1d(fz_out_r, b_pos + oi, jnp.where(is_diag, fzi + fzj, fzi), mi, interpret)
-            _pl_atomic_add_1d(fx_out_r, b_pos + oj, fxj, mj & (~is_diag), interpret)
-            _pl_atomic_add_1d(fy_out_r, b_pos + oj, fyj, mj & (~is_diag), interpret)
-            _pl_atomic_add_1d(fz_out_r, b_pos + oj, fzj, mj & (~is_diag), interpret)
+                dI_ij = _pair_integral_deriv(dist, ori[:, None], srj[None, :])
+                dI_ji = _pair_integral_deriv(dist, orj[None, :], sri[:, None])
+                f_sc = jnp.where(active, (zero - (wi[:, None] * dI_ij + wj[None, :] * dI_ji)) / dist, zero)
+
+                fmat_x = f_sc * dx
+                fmat_y = f_sc * dy
+                fmat_z = f_sc * dz
+                fxi = jnp.sum(fmat_x, axis=1)
+                fyi = jnp.sum(fmat_y, axis=1)
+                fzi = jnp.sum(fmat_z, axis=1)
+                fxj = zero - jnp.sum(fmat_x, axis=0)
+                fyj = zero - jnp.sum(fmat_y, axis=0)
+                fzj = zero - jnp.sum(fmat_z, axis=0)
+                _pl_atomic_add_1d(fx_out_r, b_pos + oi, jnp.where(is_diag, fxi + fxj, fxi), mi, interpret)
+                _pl_atomic_add_1d(fy_out_r, b_pos + oi, jnp.where(is_diag, fyi + fyj, fyi), mi, interpret)
+                _pl_atomic_add_1d(fz_out_r, b_pos + oi, jnp.where(is_diag, fzi + fzj, fzi), mi, interpret)
+                _pl_atomic_add_1d(fx_out_r, b_pos + oj, fxj, mj & (~is_diag), interpret)
+                _pl_atomic_add_1d(fy_out_r, b_pos + oj, fyj, mj & (~is_diag), interpret)
+                _pl_atomic_add_1d(fz_out_r, b_pos + oj, fzj, mj & (~is_diag), interpret)
+                return z
+
+            _ = jax.lax.cond(
+                jnp.max(active.astype(jnp.int32)) > 0,
+                _do_active,
+                lambda z: z,
+                cta - cta,
+            )
 
         any_spec = _any_block_spec()
         fx_flat, fy_flat, fz_flat = pl.pallas_call(
@@ -2195,105 +2252,123 @@ def _run_gbsa_tile_param_bwd_pallas(  # noqa: PLR0913
             )
             dist = jnp.sqrt(dx * dx + dy * dy + dz * dz + eps12)
             active = mi[:, None] & mj[None, :] & jnp.where(is_diag, lane[:, None] < lane[None, :], True)
+            if run_gb_bwd and run_lj_bwd:
+                if has_born_cut and has_nb_cut:
+                    any_act = active & (dist < jnp.asarray(max(born_cut_val, nb_cut_val), dtype=dtype))
+                else:
+                    any_act = active
+            elif run_gb_bwd:
+                any_act = active & (dist < jnp.asarray(born_cut_val, dtype=dtype)) if has_born_cut else active
+            else:
+                any_act = active & (dist < jnp.asarray(nb_cut_val, dtype=dtype)) if has_nb_cut else active
 
-            if run_gb_bwd:
-                d_off = jnp.asarray(float(dielectric_offset), dtype=dtype)
-                safe_rad = jnp.asarray(1.5, dtype=dtype)
-                safe_sr = jnp.asarray(1.2, dtype=dtype)
-                ri_raw = jnp.where(mi, _pl_load(rad_r, (b_rad + oi,), mask=bi_ok, other=safe_rad), safe_rad)
-                rj_raw = jnp.where(mj, _pl_load(rad_r, (b_rad + oj,), mask=bj_ok, other=safe_rad), safe_rad)
-                ori = jnp.maximum(ri_raw - d_off, eps4)
-                orj = jnp.maximum(rj_raw - d_off, eps4)
-                sri = jnp.where(mi, _pl_load(sr_r, (b_sr + oi,), mask=bi_ok, other=safe_sr), safe_sr)
-                srj = jnp.where(mj, _pl_load(sr_r, (b_sr + oj,), mask=bj_ok, other=safe_sr), safe_sr)
-                wi = _pl_load(w_r, (b_pos + oi,), mask=bi_ok, other=zero)
-                wj = _pl_load(w_r, (b_pos + oj,), mask=bj_ok, other=zero)
-                gb_act = (
-                    active & (dist < jnp.asarray(born_cut_val, dtype=dtype)) if has_born_cut else active
-                )
-                dI_ij_dor, dI_ij_dsr = _pair_integral_param_derivs(dist, ori[:, None], srj[None, :])
-                dI_ji_dor, dI_ji_dsr = _pair_integral_param_derivs(dist, orj[None, :], sri[:, None])
-                if need_rad:
-                    dor_i = jnp.where(ri_raw - d_off > eps4, one, zero)
-                    dor_j = jnp.where(rj_raw - d_off > eps4, one, zero)
-                    gri = dor_i * jnp.sum(jnp.where(gb_act, wi[:, None] * dI_ij_dor, zero), axis=1)
-                    grj = dor_j * jnp.sum(jnp.where(gb_act, wj[None, :] * dI_ji_dor, zero), axis=0)
-                    _pl_atomic_add_1d(gr_out, b_pos + oi, jnp.where(is_diag, gri + grj, gri), mi, interpret)
-                    _pl_atomic_add_1d(gr_out, b_pos + oj, grj, mj & (~is_diag), interpret)
-                if need_sr:
-                    gsri = jnp.sum(jnp.where(gb_act, wj[None, :] * dI_ji_dsr, zero), axis=1)
-                    gsrj = jnp.sum(jnp.where(gb_act, wi[:, None] * dI_ij_dsr, zero), axis=0)
-                    _pl_atomic_add_1d(gsr_out, b_pos + oi, jnp.where(is_diag, gsri + gsrj, gsri), mi, interpret)
-                    _pl_atomic_add_1d(gsr_out, b_pos + oj, gsrj, mj & (~is_diag), interpret)
+            def _do_active(z):
+                if run_gb_bwd:
+                    d_off = jnp.asarray(float(dielectric_offset), dtype=dtype)
+                    safe_rad = jnp.asarray(1.5, dtype=dtype)
+                    safe_sr = jnp.asarray(1.2, dtype=dtype)
+                    ri_raw = jnp.where(mi, _pl_load(rad_r, (b_rad + oi,), mask=bi_ok, other=safe_rad), safe_rad)
+                    rj_raw = jnp.where(mj, _pl_load(rad_r, (b_rad + oj,), mask=bj_ok, other=safe_rad), safe_rad)
+                    ori = jnp.maximum(ri_raw - d_off, eps4)
+                    orj = jnp.maximum(rj_raw - d_off, eps4)
+                    sri = jnp.where(mi, _pl_load(sr_r, (b_sr + oi,), mask=bi_ok, other=safe_sr), safe_sr)
+                    srj = jnp.where(mj, _pl_load(sr_r, (b_sr + oj,), mask=bj_ok, other=safe_sr), safe_sr)
+                    wi = _pl_load(w_r, (b_pos + oi,), mask=bi_ok, other=zero)
+                    wj = _pl_load(w_r, (b_pos + oj,), mask=bj_ok, other=zero)
+                    gb_act = (
+                        active & (dist < jnp.asarray(born_cut_val, dtype=dtype)) if has_born_cut else active
+                    )
+                    dI_ij_dor, dI_ij_dsr = _pair_integral_param_derivs(dist, ori[:, None], srj[None, :])
+                    dI_ji_dor, dI_ji_dsr = _pair_integral_param_derivs(dist, orj[None, :], sri[:, None])
+                    if need_rad:
+                        dor_i = jnp.where(ri_raw - d_off > eps4, one, zero)
+                        dor_j = jnp.where(rj_raw - d_off > eps4, one, zero)
+                        gri = dor_i * jnp.sum(jnp.where(gb_act, wi[:, None] * dI_ij_dor, zero), axis=1)
+                        grj = dor_j * jnp.sum(jnp.where(gb_act, wj[None, :] * dI_ji_dor, zero), axis=0)
+                        _pl_atomic_add_1d(gr_out, b_pos + oi, jnp.where(is_diag, gri + grj, gri), mi, interpret)
+                        _pl_atomic_add_1d(gr_out, b_pos + oj, grj, mj & (~is_diag), interpret)
+                    if need_sr:
+                        gsri = jnp.sum(jnp.where(gb_act, wj[None, :] * dI_ji_dsr, zero), axis=1)
+                        gsrj = jnp.sum(jnp.where(gb_act, wi[:, None] * dI_ij_dsr, zero), axis=0)
+                        _pl_atomic_add_1d(gsr_out, b_pos + oi, jnp.where(is_diag, gsri + gsrj, gsri), mi, interpret)
+                        _pl_atomic_add_1d(gsr_out, b_pos + oj, gsrj, mj & (~is_diag), interpret)
 
-            if run_lj_bwd:
-                nb_act = active & (dist < jnp.asarray(nb_cut_val, dtype=dtype)) if has_nb_cut else active
-                m_base = pair_abs * _GB_TILE + lane
-                m_full = _pl_load(ef_r, (m_base,), mask=valid_tp, other=0)
-                m_14 = _pl_load(e14_r, (m_base,), mask=valid_tp, other=0)
-                bit_b = jnp.left_shift(jnp.uint32(1), lane.astype(jnp.uint32))[None, :]
-                is_full = (m_full.astype(jnp.uint32)[:, None] & bit_b) != jnp.uint32(0)
-                is_14 = (m_14.astype(jnp.uint32)[:, None] & bit_b) != jnp.uint32(0)
-                w_v = jnp.where(
-                    is_full, zero, jnp.where(is_14, jnp.asarray(float(tile_list.scale_14_vdw), dtype=dtype), one)
-                )
-                sigi = _pl_load(sig_r, (b_sig + oi,), mask=bi_ok, other=one)
-                sigj = _pl_load(sig_r, (b_sig + oj,), mask=bj_ok, other=one)
-                epsi = _pl_load(eps_r, (b_eps + oi,), mask=bi_ok, other=zero)
-                epsj = _pl_load(eps_r, (b_eps + oj,), mask=bj_ok, other=zero)
-                lam = _pl_load(lam_r, (jnp.full((1,), b_lam, dtype=jnp.int32),))[0]
-                g_b = _pl_load(g_r, (jnp.full((1,), b_id, dtype=jnp.int32),))[0]
-                _oml_bwd = jnp.maximum(one - lam, zero)
-                _oml_bwd_pow = one
-                for _ in range(int(softcore_exponent)):
-                    _oml_bwd_pow = _oml_bwd_pow * _oml_bwd
-                soft_t = jnp.asarray(float(softcore_alpha), dtype=dtype) * _oml_bwd_pow
-                sig_ij = half * (sigi[:, None] + sigj[None, :])
-                sig_ok = sig_ij > eps4
-                sig_s = jnp.where(nb_act, jnp.maximum(sig_ij, eps4), one)
-                eps_p = jnp.maximum(epsi[:, None] * epsj[None, :], zero)
-                eps_pos = eps_p > zero
-                eps_ij = jnp.where(eps_pos, jnp.sqrt(eps_p + jnp.asarray(1e-30, dtype=dtype)), one)
-                _u_pb = dist / sig_s
-                _u2_pb = _u_pb * _u_pb
-                u6 = _u2_pb * _u2_pb * _u2_pb
-                x_inv6 = one / jnp.maximum(soft_t + u6, jnp.asarray(1e-6, dtype=dtype))
-                sw_w = (
-                    _lj_switch_weight_and_deriv(
-                        dist, float(cutoff), max(0.0, float(cutoff) - float(switch_dist))
-                    )[0]
-                    if (has_switch and cutoff is not None and switch_dist is not None)
-                    else one
-                )
-                if need_sig:
-                    dsig_mat = jnp.where(
-                        nb_act & sig_ok & eps_pos,
-                        g_b
-                        * jnp.asarray(12.0, dtype=dtype)
-                        * w_v
-                        * sw_w
-                        * eps_ij
-                        * lam
-                        * (two * x_inv6 - one)
-                        * (x_inv6 * x_inv6)
-                        * u6
-                        / sig_s,
-                        zero,
+                if run_lj_bwd:
+                    nb_act = active & (dist < jnp.asarray(nb_cut_val, dtype=dtype)) if has_nb_cut else active
+                    m_base = pair_abs * _GB_TILE + lane
+                    m_full = _pl_load(ef_r, (m_base,), mask=valid_tp, other=0)
+                    m_14 = _pl_load(e14_r, (m_base,), mask=valid_tp, other=0)
+                    bit_b = jnp.left_shift(jnp.uint32(1), lane.astype(jnp.uint32))[None, :]
+                    is_full = (m_full.astype(jnp.uint32)[:, None] & bit_b) != jnp.uint32(0)
+                    is_14 = (m_14.astype(jnp.uint32)[:, None] & bit_b) != jnp.uint32(0)
+                    w_v = jnp.where(
+                        is_full, zero, jnp.where(is_14, jnp.asarray(float(tile_list.scale_14_vdw), dtype=dtype), one)
                     )
-                    gsigi = jnp.sum(dsig_mat, axis=1)
-                    gsigj = jnp.sum(dsig_mat, axis=0)
-                    _pl_atomic_add_1d(gsig_out, b_pos + oi, jnp.where(is_diag, gsigi + gsigj, gsigi), mi, interpret)
-                    _pl_atomic_add_1d(gsig_out, b_pos + oj, gsigj, mj & (~is_diag), interpret)
-                if need_eps:
-                    deps_c = jnp.where(
-                        nb_act & eps_pos,
-                        g_b * two * w_v * sw_w * lam * (x_inv6 * x_inv6 - x_inv6) / eps_ij,
-                        zero,
+                    sigi = _pl_load(sig_r, (b_sig + oi,), mask=bi_ok, other=one)
+                    sigj = _pl_load(sig_r, (b_sig + oj,), mask=bj_ok, other=one)
+                    epsi = _pl_load(eps_r, (b_eps + oi,), mask=bi_ok, other=zero)
+                    epsj = _pl_load(eps_r, (b_eps + oj,), mask=bj_ok, other=zero)
+                    lam = _pl_load(lam_r, (jnp.full((1,), b_lam, dtype=jnp.int32),))[0]
+                    g_b = _pl_load(g_r, (jnp.full((1,), b_id, dtype=jnp.int32),))[0]
+                    _oml_bwd = jnp.maximum(one - lam, zero)
+                    _oml_bwd_pow = one
+                    for _ in range(int(softcore_exponent)):
+                        _oml_bwd_pow = _oml_bwd_pow * _oml_bwd
+                    soft_t = jnp.asarray(float(softcore_alpha), dtype=dtype) * _oml_bwd_pow
+                    sig_ij = half * (sigi[:, None] + sigj[None, :])
+                    sig_ok = sig_ij > eps4
+                    sig_s = jnp.where(nb_act, jnp.maximum(sig_ij, eps4), one)
+                    eps_p = jnp.maximum(epsi[:, None] * epsj[None, :], zero)
+                    eps_pos = eps_p > zero
+                    eps_ij = jnp.where(eps_pos, jnp.sqrt(eps_p + jnp.asarray(1e-30, dtype=dtype)), one)
+                    _u_pb = dist / sig_s
+                    _u2_pb = _u_pb * _u_pb
+                    u6 = _u2_pb * _u2_pb * _u2_pb
+                    x_inv6 = one / jnp.maximum(soft_t + u6, jnp.asarray(1e-6, dtype=dtype))
+                    sw_w = (
+                        _lj_switch_weight_and_deriv(
+                            dist, float(cutoff), max(0.0, float(cutoff) - float(switch_dist))
+                        )[0]
+                        if (has_switch and cutoff is not None and switch_dist is not None)
+                        else one
                     )
-                    gepsi = jnp.sum(deps_c * epsj[None, :], axis=1)
-                    gepsj = jnp.sum(deps_c * epsi[:, None], axis=0)
-                    _pl_atomic_add_1d(geps_out, b_pos + oi, jnp.where(is_diag, gepsi + gepsj, gepsi), mi, interpret)
-                    _pl_atomic_add_1d(geps_out, b_pos + oj, gepsj, mj & (~is_diag), interpret)
+                    if need_sig:
+                        dsig_mat = jnp.where(
+                            nb_act & sig_ok & eps_pos,
+                            g_b
+                            * jnp.asarray(12.0, dtype=dtype)
+                            * w_v
+                            * sw_w
+                            * eps_ij
+                            * lam
+                            * (two * x_inv6 - one)
+                            * (x_inv6 * x_inv6)
+                            * u6
+                            / sig_s,
+                            zero,
+                        )
+                        gsigi = jnp.sum(dsig_mat, axis=1)
+                        gsigj = jnp.sum(dsig_mat, axis=0)
+                        _pl_atomic_add_1d(gsig_out, b_pos + oi, jnp.where(is_diag, gsigi + gsigj, gsigi), mi, interpret)
+                        _pl_atomic_add_1d(gsig_out, b_pos + oj, gsigj, mj & (~is_diag), interpret)
+                    if need_eps:
+                        deps_c = jnp.where(
+                            nb_act & eps_pos,
+                            g_b * two * w_v * sw_w * lam * (x_inv6 * x_inv6 - x_inv6) / eps_ij,
+                            zero,
+                        )
+                        gepsi = jnp.sum(deps_c * epsj[None, :], axis=1)
+                        gepsj = jnp.sum(deps_c * epsi[:, None], axis=0)
+                        _pl_atomic_add_1d(geps_out, b_pos + oi, jnp.where(is_diag, gepsi + gepsj, gepsi), mi, interpret)
+                        _pl_atomic_add_1d(geps_out, b_pos + oj, gepsj, mj & (~is_diag), interpret)
+                return z
+
+            _ = jax.lax.cond(
+                jnp.max(any_act.astype(jnp.int32)) > 0,
+                _do_active,
+                lambda z: z,
+                cta - cta,
+            )
 
         any_spec = _any_block_spec()
         grad_r_flat, grad_sr_flat, grad_sig_flat, grad_eps_flat = pl.pallas_call(

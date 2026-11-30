@@ -304,12 +304,13 @@ def compute_pair_integral(distance: Array, radius_i: Array, radius_j: Array) -> 
   # OpenMM formula: 0.5*(1/L-1/U+0.25*(r-sr2^2/r)*(1/(U^2)-1/(L^2))+0.5*log(L/U)/r)
   inv_L = 1.0 / L_safe
   inv_U = 1.0 / U_safe
+  inv_r = 1.0 / r_safe
 
   term1 = 0.5 * (inv_L - inv_U)
-  term2 = 0.25 * jnp.log(L_safe / U_safe) / r_safe
+  term2 = 0.25 * jnp.log(L_safe * inv_U) * inv_r
 
   sr2_sq = radius_j * radius_j
-  term3 = 0.125 * (distance - sr2_sq / r_safe) * (inv_U * inv_U - inv_L * inv_L)
+  term3 = 0.125 * (distance - sr2_sq * inv_r) * (inv_U * inv_U - inv_L * inv_L)
 
   total = term1 + term2 + term3
 
