@@ -8,6 +8,12 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import pytest
+from xtrax.profiling.record import ProbeRecord
+from xtrax.profiling.triage import triage_probe_bundle
+from xtrax.testing.kernel_parity import compare_outputs
+
+from prolix.profiling import specs as specs_mod
+from prolix.profiling.loop import sanitize_probe_id
 from prolix.profiling.parity import (
     KernelParityEvaluation,
     check_stablehlo_export_guardrail,
@@ -23,9 +29,6 @@ from prolix.profiling.specs import (
     get_kernel_probe_spec,
     list_kernel_probe_specs,
 )
-from xtrax.testing.kernel_parity import compare_outputs
-
-from prolix.profiling import specs as specs_mod
 
 pytestmark = pytest.mark.fast
 
@@ -170,3 +173,110 @@ def test_spec_inputs_parity_export_and_corruption_control(spec_name: str) -> Non
     )
     corr_res = compare_outputs(corrupt_out, ref_out, rel=spec.default_max_rel_err)
     assert not corr_res.ok, f"{spec_name}: corrupt_fn unexpectedly passed parity"
+
+
+def test_check_stablehlo_export_guardrail_flags_custom_call() -> None:
+    def leaked_fn(x: jax.Array) -> jax.Array:
+        return jax.pure_callback(
+            lambda v: v,
+            jax.ShapeDtypeStruct(x.shape, x.dtype),
+            x,
+        )
+
+    status, metrics = check_stablehlo_export_guardrail(
+        leaked_fn,
+        (jnp.ones((4,), dtype=jnp.float32),),
+    )
+    assert status == "fail"
+    assert metrics["export_custom_call_count"] >= 1.0
+
+
+def test_corrupt_scalar_or_vec_rejects_large_dhfr_scale_energy() -> None:
+    ref_large = jnp.array([396942.88], dtype=jnp.float32)
+
+    def _large_fn(x: jax.Array) -> jax.Array:
+        return x
+
+    corrupt_large = specs_mod._corrupt_scalar_or_vec(_large_fn)(ref_large)
+    res = compare_outputs(corrupt_large, ref_large, rel=1e-4)
+    assert not res.ok, "Fixed +1.0 would have passed at 4e5; scale-relative corruption must fail"
+
+
+def test_bonded_all_fused_vjp_and_x64_restoration() -> None:
+    spec = get_kernel_probe_spec("bonded_all_fused")
+    jax.config.update("jax_enable_x64", False)
+
+    eval_single = evaluate_spec_parity(spec, scale=spec.default_scale, check_vjp=True, check_export=True)
+    assert eval_single.merged_config()["vjp_parity_status"] == "pass"
+    assert eval_single.merged_config()["corruption_control_status"] == "pass"
+    assert bool(jax.config.read("jax_enable_x64")) is False
+
+    mixed_scale = encode_scale(system_idx=0, num_replicas=1, precision="mixed")
+    eval_mixed = evaluate_spec_parity(spec, scale=mixed_scale, check_vjp=False, check_export=False)
+    assert eval_mixed.merged_config()["non_degeneracy_status"] == "pass"
+    assert bool(jax.config.read("jax_enable_x64")) is False
+
+
+def test_ragged_tile_pairs_n_atoms_invariant_across_batch_sizes() -> None:
+    spec = get_kernel_probe_spec("ragged_tile_pairs")
+    s1 = encode_scale(system_idx=4, num_replicas=1, precision="single")
+    s4 = encode_scale(system_idx=4, num_replicas=4, precision="single")
+    a1, kw1 = specs_mod.inputs_ragged_tile_pairs(s1)
+    a4, kw4 = specs_mod.inputs_ragged_tile_pairs(s4)
+
+    n1 = int(spec.n_atoms_fn(a1, kw1))
+    n4 = int(spec.n_atoms_fn(a4, kw4))
+    assert n1 == n4 == 3000
+
+    base = {
+        "n_executions": 10.0,
+        "n_compilations": 0.0,
+        "output_l2_norm": 4.2,
+        "parity_rel_err": 1e-6,
+        "corruption_rel_err": 0.5,
+        "work_active_count": 100.0,
+        "active_work_ratio": 0.8,
+    }
+    cfg = {
+        "kernel": "ragged_tile_pairs",
+        "system": "triclinic_water",
+        "precision": "single",
+        "step_time_basis": "batch",
+        "non_degeneracy_status": "pass",
+        "corruption_control_status": "pass",
+    }
+    r1 = ProbeRecord(
+        probe_id="prolix.ragged_tile_pairs.triclinic_water.B1.single",
+        stage=2,
+        n_atoms=n1,
+        num_replicas=1,
+        bucket_capacity=3072,
+        platform="gpu",
+        device_kind="NVIDIA L40S",
+        x64_enabled=False,
+        jax_version="0.10.2",
+        jaxlib_version="0.10.2",
+        xla_flags="",
+        git_sha="a" * 40,
+        metrics={**base, "total_step_seconds": 1.0},
+        config=cfg,
+    )
+    r4 = ProbeRecord(
+        probe_id="prolix.ragged_tile_pairs.triclinic_water.B4.single",
+        stage=2,
+        n_atoms=n4,
+        num_replicas=4,
+        bucket_capacity=3072,
+        platform="gpu",
+        device_kind="NVIDIA L40S",
+        x64_enabled=False,
+        jax_version="0.10.2",
+        jaxlib_version="0.10.2",
+        xla_flags="",
+        git_sha="a" * 40,
+        metrics={**base, "total_step_seconds": 10.0},
+        config=cfg,
+    )
+    findings = triage_probe_bundle(r4, batch_scaling_pair=(r1, r4))
+    assert any(f.category.value == "atomic_contention" for f in findings)
+    assert sanitize_probe_id("prolix.a/b") == "prolix.a_b"

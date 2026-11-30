@@ -8,7 +8,10 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 import pytest
 from xtrax.profiling.compare import VerdictStatus, compare_probe_pair
@@ -46,10 +49,10 @@ def _rec(
     platform: str = "gpu",
     device_kind: str | None = "l40s",
     git_sha: str = SHA_A,
-    metrics: dict[str, float] | None = None,
+    metrics: Mapping[str, float] | None = None,
     config: dict[str, str] | None = None,
 ) -> ProbeRecord:
-    base_metrics: dict[str, float] = {
+    base_metrics: dict[str, int | float | str] = {
         "n_executions": 10.0,
         "n_compilations": 0.0,
         "n_jit_traces": 10.0,

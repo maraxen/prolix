@@ -9,7 +9,10 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 import pytest
 from xtrax.profiling.claims import ClaimValidityError
@@ -49,14 +52,14 @@ def _synthetic_record(
     device_kind: str | None = "NVIDIA L40S",
     x64_enabled: bool = False,
     git_sha: str = SHA_A,
-    metrics: dict[str, float] | None = None,
+    metrics: Mapping[str, float] | None = None,
     config: dict[str, str] | None = None,
     scopes: dict[str, tuple[float, int] | None] | None = None,
     attribution_method: dict[str, str] | None = None,
     num_replicas: int = 1,
     bucket_capacity: int | None = 1024,
 ) -> ProbeRecord:
-    base_metrics: dict[str, float] = {
+    base_metrics: dict[str, int | float | str] = {
         "n_executions": 10.0,
         "n_compilations": 0.0,
         "n_jit_traces": 10.0,
@@ -106,21 +109,12 @@ def _invoke_cycle(
     tmp_path: Path,
     *,
     run_diag: bool,
+    isolate_passes: bool = False,
 ) -> KernelCycleResult:
     """Invoke ``run_kernel_probe_cycle`` across minor keyword-name variations."""
     spec = get_kernel_probe_spec(spec_name)
     sig = inspect.signature(run_kernel_probe_cycle)
     params = sig.parameters
-    param_names = list(params.keys())
-
-    first_name = param_names[0]
-    first_ann = str(params[first_name].annotation)
-    if "KernelProbeSpec" in first_ann and "str" not in first_ann:
-        first_val: Any = spec
-    elif first_name == "spec":
-        first_val = spec
-    else:
-        first_val = spec_name
 
     kwargs: dict[str, Any] = {"run_diag": run_diag}
     if "scale" in params:
@@ -134,7 +128,7 @@ def _invoke_cycle(
     if "capture_ptx" in params:
         kwargs["capture_ptx"] = False
     if "isolate_passes" in params:
-        kwargs["isolate_passes"] = False
+        kwargs["isolate_passes"] = isolate_passes
 
     for dir_key in ("out_dir", "output_dir", "artifacts_dir", "probe_dir", "prod_dir"):
         if dir_key in params:
@@ -147,7 +141,7 @@ def _invoke_cycle(
     if "telemetry_log_dir" in params:
         kwargs["telemetry_log_dir"] = tmp_path / "telemetry"
 
-    return run_kernel_probe_cycle(first_val, **kwargs)
+    return run_kernel_probe_cycle(spec, **kwargs)
 
 
 def _extract_prod_record(result: KernelCycleResult, tmp_path: Path) -> ProbeRecord:
@@ -243,13 +237,14 @@ def test_run_kernel_probe_cycle_prod_only(tmp_path: Path) -> None:
         assert rec.config["step_time_basis"] == "batch"
         assert rec.config["non_degeneracy_status"] == "pass"
         assert rec.config["corruption_control_status"] == "pass"
-        assert rec.metrics["work_active_count"] > 0.0
-        assert 0.0 < rec.metrics["active_work_ratio"] <= 1.0
+        assert float(rec.metrics["work_active_count"]) > 0.0
+        assert 0.0 < float(rec.metrics["active_work_ratio"]) <= 1.0
 
     # ProbeRecord is frozen/immutable.
     assert dataclasses.is_dataclass(disk_prod)
+    field_name = "probe_id"
     with pytest.raises((dataclasses.FrozenInstanceError, AttributeError)):
-        disk_prod.probe_id = "mutated"  # type: ignore[misc]
+        setattr(disk_prod, field_name, "mutated")
 
 
 def test_run_kernel_probe_cycle_with_diag_subprocess(tmp_path: Path) -> None:
@@ -607,6 +602,8 @@ def test_run_kernel_opt_probe_cli_cpu_smoke(tmp_path: Path) -> None:
     assert base_payload["cpu_smoke"] is True
     assert base_payload["controls_held"] is True
     assert base_payload["work_drop_rejected"] is True
+    assert base_payload["parity_all_passed"] is True
+    assert base_payload["self_noise_ok"] is True
     assert base_payload["n_kernels_probed"] >= 1
     assert len(base_payload["cycles"]) >= 1
 
@@ -616,5 +613,86 @@ def test_run_kernel_opt_probe_cli_cpu_smoke(tmp_path: Path) -> None:
     assert rec.probe_id
     assert rec.config["non_degeneracy_status"] == "pass"
     assert rec.config["corruption_control_status"] == "pass"
-    assert rec.metrics["work_active_count"] > 0.0
-    assert 0.0 < rec.metrics["active_work_ratio"] <= 1.0
+    assert float(rec.metrics["work_active_count"]) > 0.0
+    assert 0.0 < float(rec.metrics["active_work_ratio"]) <= 1.0
+
+
+def test_run_kernel_probe_cycle_isolate_passes_uses_parity_worker(tmp_path: Path) -> None:
+    result = _invoke_cycle(
+        "bonded_all_fused",
+        tmp_path,
+        run_diag=False,
+        isolate_passes=True,
+    )
+    assert result.parity.merged_config()["non_degeneracy_status"] == "pass"
+    assert result.parity.merged_config()["corruption_control_status"] == "pass"
+    assert result.parity.export_status == "pass"
+    assert result.prod_record.x64_enabled is False
+
+
+def test_run_ratchet_compare_direct_initialize_and_advance(tmp_path: Path) -> None:
+    p_base = tmp_path / "base.prod.json"
+    p_cand = tmp_path / "cand.prod.json"
+    ptr = tmp_path / "ratchet.pointer.json"
+    rej = tmp_path / "rejected"
+    rej.mkdir()
+
+    _synthetic_record(
+        probe_id="k1",
+        git_sha=SHA_A,
+        metrics={"total_step_seconds": 1.0},
+    ).write(p_base)
+    _synthetic_record(
+        probe_id="k1",
+        git_sha=SHA_B,
+        metrics={"total_step_seconds": 0.5},
+    ).write(p_cand)
+
+    verdict = run_ratchet_compare(
+        p_base,
+        p_cand,
+        ratchet_pointer=ptr,
+        rejected_dir=rej,
+        hold_fixed_config=("fn", "precision"),
+        initialize=True,
+    )
+    assert verdict.status is VerdictStatus.KEEP
+    assert json.loads(ptr.read_text(encoding="utf-8"))["git_sha"] == SHA_B
+
+
+def test_baseline_cli_fails_when_cycle_fails_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts.benchmarks import run_kernel_opt_probe as cli_mod
+
+    monkeypatch.setattr(cli_mod, "_cycle_parity_ok", lambda _res: False)
+    out_json = tmp_path / "failed_baseline.json"
+    rc = cli_mod.main(
+        [
+            "--mode",
+            "baseline",
+            "--cpu-smoke",
+            "--kernels",
+            "bonded_all_fused",
+            "--precisions",
+            "single",
+            "--batch-sizes",
+            "1",
+            "--no-diag",
+            "--out",
+            str(out_json),
+            "--out-dir",
+            str(tmp_path / "baselines"),
+            "--diag-dir",
+            str(tmp_path / "diagnostics"),
+            "--rejected-dir",
+            str(tmp_path / "rejected"),
+            "--telemetry-log-dir",
+            str(tmp_path / "telemetry"),
+        ]
+    )
+    assert rc == 1
+    payload = json.loads(out_json.read_text(encoding="utf-8"))
+    assert payload["parity_all_passed"] is False
+    assert payload["cycles"][0]["parity_passed"] is False

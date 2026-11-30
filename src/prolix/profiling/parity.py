@@ -66,6 +66,20 @@ class KernelParityEvaluation:
         return merged
 
 
+def split_factory_output(produced: Any) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    """Normalize a spec inputs factory return value into ``(args, kwargs)``."""
+    if (
+        isinstance(produced, tuple)
+        and len(produced) == 2
+        and isinstance(produced[0], tuple)
+        and isinstance(produced[1], dict)
+    ):
+        return produced[0], dict(produced[1])
+    if isinstance(produced, tuple):
+        return produced, {}
+    return (produced,), {}
+
+
 def _load_symbol(import_path: str) -> Any:
     """Resolve ``module.path:symbol`` dynamically."""
     if ":" not in import_path:
@@ -118,61 +132,65 @@ def evaluate_spec_parity(
     rel: float | None = None,
 ) -> KernelParityEvaluation:
     """Run forward, negative-control corruption, work-metric, VJP, and export checks."""
-    fn = _load_symbol(spec.fn_spec)
-    inputs_fn = _load_symbol(spec.inputs_spec)
-    args, kwargs = inputs_fn(scale)
+    prev_x64 = bool(jax.config.read("jax_enable_x64"))
+    try:
+        fn = _load_symbol(spec.fn_spec)
+        inputs_fn = _load_symbol(spec.inputs_spec)
+        args, kwargs = inputs_fn(scale)
 
-    def _call_with_kw(base_fn: Callable[..., Any]) -> Callable[..., Any]:
-        if not kwargs:
-            return base_fn
-        return lambda *a: base_fn(*a, **kwargs)
+        def _call_with_kw(base_fn: Callable[..., Any]) -> Callable[..., Any]:
+            if not kwargs:
+                return base_fn
+            return lambda *a: base_fn(*a, **kwargs)
 
-    kernel_fn = _call_with_kw(fn)
-    ref_fn = _call_with_kw(spec.reference_fn)
+        kernel_fn = _call_with_kw(fn)
+        ref_fn = _call_with_kw(spec.reference_fn)
 
-    captured_outputs: list[Any] = []
+        captured_outputs: list[Any] = []
 
-    def _capturing_kernel(*a: Any) -> Any:
-        out = kernel_fn(*a)
-        if not captured_outputs:
-            captured_outputs.append(out)
-        return out
+        def _capturing_kernel(*a: Any) -> Any:
+            out = kernel_fn(*a)
+            if not captured_outputs:
+                captured_outputs.append(out)
+            return out
 
-    eff_rel = spec.default_max_rel_err if rel is None else float(rel)
-    vjp_kernel = None
-    vjp_key = None
-    if check_vjp and spec.vjp_kernel_builder is not None:
-        vjp_kernel = spec.vjp_kernel_builder(args, kwargs)
-        vjp_key = jax.random.PRNGKey(0)
+        eff_rel = spec.default_max_rel_err if rel is None else float(rel)
+        vjp_kernel = None
+        vjp_key = None
+        if check_vjp and spec.vjp_kernel_builder is not None:
+            vjp_kernel = spec.vjp_kernel_builder(args, kwargs)
+            vjp_key = jax.random.PRNGKey(0)
 
-    payload = evaluate_kernel_parity_for_probe(
-        _capturing_kernel,
-        ref_fn,
-        args,
-        spec.corrupt_fn,
-        rel=eff_rel,
-        vjp_kernel=vjp_kernel,
-        vjp_key=vjp_key,
-    )
-    output = captured_outputs[0] if captured_outputs else kernel_fn(*args)
-    work_metrics = dict(spec.work_metrics_fn(args, kwargs, output))
+        payload = evaluate_kernel_parity_for_probe(
+            _capturing_kernel,
+            ref_fn,
+            args,
+            spec.corrupt_fn,
+            rel=eff_rel,
+            vjp_kernel=vjp_kernel,
+            vjp_key=vjp_key,
+        )
+        output = captured_outputs[0] if captured_outputs else kernel_fn(*args)
+        work_metrics = dict(spec.work_metrics_fn(args, kwargs, output))
 
-    if check_export:
-        if spec.export_check_fn is not None:
-            exp_fn, exp_args = spec.export_check_fn(args, kwargs)
+        if check_export:
+            if spec.export_check_fn is not None:
+                exp_fn, exp_args = spec.export_check_fn(args, kwargs)
+            else:
+                exp_fn, exp_args = kernel_fn, args
+            export_status, export_metrics = check_stablehlo_export_guardrail(exp_fn, exp_args)
         else:
-            exp_fn, exp_args = kernel_fn, args
-        export_status, export_metrics = check_stablehlo_export_guardrail(exp_fn, exp_args)
-    else:
-        export_status = "not_measured"
-        export_metrics = {}
+            export_status = "not_measured"
+            export_metrics = {}
 
-    return KernelParityEvaluation(
-        payload=payload,
-        work_metrics=work_metrics,
-        export_metrics=export_metrics,
-        export_status=export_status,
-    )
+        return KernelParityEvaluation(
+            payload=payload,
+            work_metrics=work_metrics,
+            export_metrics=export_metrics,
+            export_status=export_status,
+        )
+    finally:
+        jax.config.update("jax_enable_x64", prev_x64)
 
 
 __all__ = [
@@ -180,4 +198,5 @@ __all__ = [
     "KernelParityEvaluation",
     "check_stablehlo_export_guardrail",
     "evaluate_spec_parity",
+    "split_factory_output",
 ]

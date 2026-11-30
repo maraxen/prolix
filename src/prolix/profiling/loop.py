@@ -1,7 +1,12 @@
 """Closed-loop kernel probe cycle and baseline ratchet helpers for Prolix."""
 
 import dataclasses
+import json
+import os
 import re
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -30,8 +35,13 @@ from xtrax.telemetry.profiling_events import (
   profiling_telemetry_session,
   resolve_triage_subject_key,
 )
+from xtrax.testing.kernel_parity import ProbeParityPayload
 
-from prolix.profiling.parity import KernelParityEvaluation, evaluate_spec_parity
+from prolix.profiling.parity import (
+  KernelParityEvaluation,
+  evaluate_spec_parity,
+  split_factory_output,
+)
 from prolix.profiling.specs import SYSTEM_PRESETS, KernelProbeSpec, decode_scale
 
 
@@ -53,23 +63,78 @@ class KernelCycleResult:
   diag_skipped_reason: str | None = None
 
 
-def _split_factory_output(produced: Any) -> tuple[tuple[Any, ...], dict[str, Any]]:
-  """Normalize a spec inputs factory return value into ``(args, kwargs)``."""
-  if (
-    isinstance(produced, tuple)
-    and len(produced) == 2
-    and isinstance(produced[0], tuple)
-    and isinstance(produced[1], dict)
-  ):
-    return produced[0], dict(produced[1])
-  if isinstance(produced, tuple):
-    return produced, {}
-  return (produced,), {}
+def _noop_isolated_fn(*_args: Any, **_kwargs: Any) -> None:
+  """Placeholder target passed to ``probe_kernel_dual_pass`` when subprocess isolation is enabled."""
 
 
-def _sanitize_probe_id(probe_id: str) -> str:
+def _run_parity_subprocess(
+  spec: KernelProbeSpec,
+  *,
+  scale: int,
+  check_vjp: bool,
+  check_export: bool,
+  repo_root: Path | None,
+) -> tuple[int, int | None, str, KernelParityEvaluation]:
+  """Execute parity/export checks in a clean subprocess so the parent holds zero GPU state."""
+  with tempfile.TemporaryDirectory(prefix="prolix_parity_") as tmp_dir:
+    out_json = Path(tmp_dir) / "parity.json"
+    cmd = [
+      sys.executable,
+      "-m",
+      "prolix.profiling._parity_worker",
+      "--spec",
+      spec.name,
+      "--scale",
+      str(scale),
+      "--out-json",
+      str(out_json),
+    ]
+    if check_vjp:
+      cmd.append("--check-vjp")
+    if not check_export:
+      cmd.append("--no-export")
+    env = dict(os.environ)
+    env.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+    if repo_root is not None:
+      src_dir = str(repo_root / "src")
+      existing = env.get("PYTHONPATH", "")
+      env["PYTHONPATH"] = os.pathsep.join([src_dir, existing]).strip(os.pathsep)
+    proc = subprocess.run(  # noqa: S603
+      cmd,
+      env=env,
+      capture_output=True,
+      text=True,
+      check=False,
+    )
+    if proc.returncode != 0 or not out_json.is_file():
+      raise RuntimeError(
+        f"Parity worker failed for {spec.name} (exit {proc.returncode}): {proc.stderr.strip()}"
+      )
+    raw = json.loads(out_json.read_text(encoding="utf-8"))
+
+  evaluation = KernelParityEvaluation(
+    payload=ProbeParityPayload(
+      metrics={str(k): float(v) for k, v in raw["metrics"].items()},
+      config_statuses={str(k): str(v) for k, v in raw["config_statuses"].items()},
+    ),
+    work_metrics={str(k): float(v) for k, v in raw["work_metrics"].items()},
+    export_metrics={str(k): float(v) for k, v in raw["export_metrics"].items()},
+    export_status=str(raw["export_status"]),
+  )
+  return (
+    int(raw["n_atoms"]),
+    None if raw["bucket_capacity"] is None else int(raw["bucket_capacity"]),
+    str(raw["default_backend"]),
+    evaluation,
+  )
+
+
+def sanitize_probe_id(probe_id: str) -> str:
   """Normalize ``probe_id`` into a filesystem-safe filename stem."""
   return re.sub(r"[^A-Za-z0-9._-]+", "_", probe_id).strip("_") or "probe"
+
+
+_sanitize_probe_id = sanitize_probe_id
 
 
 def run_kernel_probe_cycle(
@@ -92,20 +157,32 @@ def run_kernel_probe_cycle(
 ) -> KernelCycleResult:
   """Execute parity checks, dual-pass GPU/CPU probing, triage, and telemetry for one spec."""
   cfg = decode_scale(scale)
-  factory = load_fn(spec.inputs_spec)
-  args, kwargs = _split_factory_output(factory(scale))
-  fn = load_fn(spec.fn_spec)
-  n_atoms = int(spec.n_atoms_fn(args, kwargs))
-  bucket_capacity = spec.bucket_capacity_fn(args, kwargs)
+  if isolate_passes:
+    n_atoms, bucket_capacity, default_backend, parity_eval = _run_parity_subprocess(
+      spec,
+      scale=scale,
+      check_vjp=check_vjp,
+      check_export=check_export,
+      repo_root=repo_root,
+    )
+    fn: Any = _noop_isolated_fn
+    args: tuple[Any, ...] = ()
+    kwargs: dict[str, Any] = {}
+  else:
+    factory = load_fn(spec.inputs_spec)
+    args, kwargs = split_factory_output(factory(scale))
+    fn = load_fn(spec.fn_spec)
+    n_atoms = int(spec.n_atoms_fn(args, kwargs))
+    bucket_capacity = spec.bucket_capacity_fn(args, kwargs)
+    default_backend = jax.default_backend()
+    parity_eval = evaluate_spec_parity(
+      spec,
+      scale=scale,
+      check_vjp=check_vjp,
+      check_export=check_export,
+    )
 
-  parity_eval = evaluate_spec_parity(
-    spec,
-    scale=scale,
-    check_vjp=check_vjp,
-    check_export=check_export,
-  )
-
-  eff_stage = stage if stage is not None else (2 if jax.default_backend() == "gpu" else 1)
+  eff_stage = stage if stage is not None else (2 if default_backend == "gpu" else 1)
   system_name = SYSTEM_PRESETS[cfg.system_idx]
   base_config = {
     "kernel": spec.name,
@@ -218,6 +295,7 @@ def run_ratchet_compare(
   allow_dirty: bool = False,
   hold_fixed_config: tuple[str, ...] | None = None,
   telemetry_log_dir: str | Path | None = None,
+  initialize: bool = False,
 ) -> DeltaVerdict:
   """Compare baseline and candidate ProbeRecords, update ratchet/sidecar, and emit telemetry."""
   feedback = _resolve_triage_target(from_triage_probe, triage_category)
@@ -246,6 +324,7 @@ def run_ratchet_compare(
       ratchet_pointer,
       verdict,
       candidate_path,
+      initialize=initialize,
       rejected_dir=rejected_dir,
     )
   elif not verdict.promotable and rejected_dir is not None:
@@ -284,4 +363,5 @@ __all__ = [
   "KernelCycleResult",
   "run_kernel_probe_cycle",
   "run_ratchet_compare",
+  "sanitize_probe_id",
 ]

@@ -5,10 +5,12 @@ kernel optimization (``morton_tile_pairs``, ``spme_spread_gather``,
 ``bonded_all_fused``, ``gbsa_tile``, ``ragged_tile_pairs``, ``baoab_interstep``,
 and ``e2e_explicit_step``) alongside deterministic, 100% offline system presets.
 
-Every ``inputs_<name>(scale)`` enables ``jax_enable_x64=True`` and returns
-``(args_tuple, {})`` containing ONLY plain ``jax.Array`` objects so
-``xtrax.profiling._diag_worker``, ``probe_unit``, ``jax.vjp``, and
-``jax.export`` operate directly without custom PyTree or tracer issues.
+Every ``inputs_<name>(scale)`` enables ``jax_enable_x64=True`` only for
+``precision="mixed"`` (leaving ``jax_enable_x64=False`` untouched for
+``precision="single"``) and returns ``(args_tuple, {})`` containing ONLY plain
+``jax.Array`` objects so ``xtrax.profiling._diag_worker``, ``probe_unit``,
+``jax.vjp``, and ``jax.export`` operate directly without custom PyTree or
+tracer issues.
 """
 
 from __future__ import annotations
@@ -262,9 +264,10 @@ def _preset_for(system_idx: int) -> _PresetDims:
 
 
 def _make_rhombic_dodecahedron_box(edge_a: float) -> np.ndarray:
+    tri_dtype = jnp.float64 if bool(jax.config.read("jax_enable_x64")) else jnp.float32
     return np.asarray(
         triclinic_box_from_lengths_angles(
-            edge_a, edge_a, edge_a, 60.0, 60.0, 60.0, reduce=True, dtype=jnp.float64
+            edge_a, edge_a, edge_a, 60.0, 60.0, 60.0, reduce=True, dtype=tri_dtype
         ),
         dtype=np.float64,
     )
@@ -488,7 +491,8 @@ def _build_offline_system(
     seed: int = 2026,
 ) -> dict[str, Any]:
     """Deterministically build an offline MD-realistic single/multi-replica system."""
-    _enable_x64()
+    if cfg.precision == "mixed":
+        _enable_x64()
     preset = _preset_for(cfg.system_idx)
     rng = np.random.default_rng(seed + cfg.system_idx)
     B = cfg.num_replicas
@@ -1172,7 +1176,7 @@ _reference_bonded_all_fused = functools.partial(
 def _corrupt_scalar_or_vec(fn: Callable[..., Any]) -> Callable[..., Any]:
     def broken(*args: Any) -> jax.Array:
         out = fn(*args)
-        return out + jnp.asarray(1.0, dtype=out.dtype)
+        return out * jnp.asarray(1.01, dtype=out.dtype) + jnp.asarray(1.0, dtype=out.dtype)
 
     return broken
 
@@ -1756,17 +1760,18 @@ def _pure_jax_baoab_post_force_1(
     is_tri: bool,
 ) -> jax.Array:
     out_dtype = pos.dtype
-    pos64 = pos.astype(jnp.float64)
-    mom64 = mom.astype(jnp.float64)
-    f64 = force.astype(jnp.float32).astype(jnp.float64)
-    m64 = mass.astype(jnp.float64)
-    bx64 = box.astype(jnp.float64)
-    dt64 = dt.astype(jnp.float64)
+    acc_dtype = jnp.float64 if pos.dtype == jnp.float64 else jnp.float32
+    pos64 = pos.astype(acc_dtype)
+    mom64 = mom.astype(acc_dtype)
+    f64 = force.astype(jnp.float32).astype(acc_dtype)
+    m64 = mass.astype(acc_dtype)
+    bx64 = box.astype(acc_dtype)
+    dt64 = dt.astype(acc_dtype)
     dt_arg = cast("Any", dt64)
     m_col = m64[:, None]
 
     mom_b = _langevin_step_b(mom64, f64, dt_arg)
-    mom_b = jnp.where(atom_mask[:, None], mom_b, jnp.asarray(0.0, dtype=jnp.float64))
+    mom_b = jnp.where(atom_mask[:, None], mom_b, jnp.asarray(0.0, dtype=acc_dtype))
     mom_b = _rattle_vel_ab0_pure(
         mom_b, pos64, m64, constraint_pairs, constraint_mask, bx64, is_tri=is_tri
     )
@@ -1784,7 +1789,7 @@ def _pure_jax_baoab_post_force_1(
             water_mask=water_mask,
             atom_mask=atom_mask,
         )
-    return jnp.where(atom_mask[:, None], mom_b, jnp.asarray(0.0, dtype=jnp.float64)).astype(out_dtype)
+    return jnp.where(atom_mask[:, None], mom_b, jnp.asarray(0.0, dtype=acc_dtype)).astype(out_dtype)
 
 
 def _pure_jax_baoab_pre_force_1(
@@ -1804,16 +1809,17 @@ def _pure_jax_baoab_pre_force_1(
     is_tri: bool,
 ) -> tuple[jax.Array, jax.Array]:
     out_dtype = pos.dtype
-    pos64 = pos.astype(jnp.float64)
-    mom64 = mom.astype(jnp.float64)
-    f64 = force.astype(jnp.float32).astype(jnp.float64)
-    m64 = mass.astype(jnp.float64)
-    bx64 = box.astype(jnp.float64)
-    dt64 = dt.astype(jnp.float64)
+    acc_dtype = jnp.float64 if pos.dtype == jnp.float64 else jnp.float32
+    pos64 = pos.astype(acc_dtype)
+    mom64 = mom.astype(acc_dtype)
+    f64 = force.astype(jnp.float32).astype(acc_dtype)
+    m64 = mass.astype(acc_dtype)
+    bx64 = box.astype(acc_dtype)
+    dt64 = dt.astype(acc_dtype)
     dt_arg = cast("Any", dt64)
-    cl64 = constraint_lengths.astype(jnp.float64)
+    cl64 = constraint_lengths.astype(acc_dtype)
     m_col = m64[:, None]
-    half_dt = jnp.asarray(0.5, dtype=jnp.float64) * dt64
+    half_dt = jnp.asarray(0.5, dtype=acc_dtype) * dt64
     shift_fn = lambda r, dr: _wrap_box_pure(r + dr, bx64, is_tri)  # noqa: E731
 
     def _r_half(p_cur: jax.Array, m_cur: jax.Array) -> tuple[jax.Array, jax.Array]:
@@ -1852,16 +1858,16 @@ def _pure_jax_baoab_pre_force_1(
                 water_mask=water_mask,
             )
         x_con = jnp.where(atom_mask[:, None], x_con, p_cur)
-        m_next = jnp.where(atom_mask[:, None], m_next, jnp.asarray(0.0, dtype=jnp.float64))
+        m_next = jnp.where(atom_mask[:, None], m_next, jnp.asarray(0.0, dtype=acc_dtype))
         return x_con, m_next
 
     # B(dt/2)
     mom1 = _langevin_step_b(mom64, f64, dt_arg)
-    mom1 = jnp.where(atom_mask[:, None], mom1, jnp.asarray(0.0, dtype=jnp.float64))
+    mom1 = jnp.where(atom_mask[:, None], mom1, jnp.asarray(0.0, dtype=acc_dtype))
     # R1
     pos1, mom1 = _r_half(pos64, mom1)
     # O(dt) deterministic damping (kT == 0)
-    c1 = jnp.exp(-jnp.asarray(_GAMMA_AKMA, dtype=jnp.float64) * dt64)
+    c1 = jnp.exp(-jnp.asarray(_GAMMA_AKMA, dtype=acc_dtype) * dt64)
     if water_indices.shape[0] > 0:
         mom1 = project_tip3p_waters_momentum_rigid(
             mom1, pos1, m_col, water_indices, water_mask=water_mask
@@ -2423,6 +2429,18 @@ def _n_atoms_mask_at(idx: int) -> Callable[[tuple[Any, ...], dict[str, Any]], in
     return _fn
 
 
+def _n_atoms_max_mask_at(idx: int) -> Callable[[tuple[Any, ...], dict[str, Any]], int]:
+    """Return max active-atom count across replicas (system capacity benchmark invariance)."""
+
+    def _fn(args: tuple[Any, ...], _kwargs: dict[str, Any]) -> int:
+        m = args[idx]
+        if m.ndim >= 2:
+            return max(1, int(jnp.max(jnp.sum(m > 0, axis=-1))))
+        return max(1, int(jnp.sum(m > 0)))
+
+    return _fn
+
+
 def _bucket_cap_pos0(args: tuple[Any, ...], _kwargs: dict[str, Any]) -> int:
     return int(args[0].shape[1])
 
@@ -2517,7 +2535,7 @@ KERNEL_PROBE_SPECS: dict[str, KernelProbeSpec] = {
         known_labels=frozenset({"nonbonded_tile_pairs_ragged", "pallas_nonbonded_tile_pairs_ragged"}),
         supports_mixed=False,
         supports_batch_scaling=True,
-        n_atoms_fn=_n_atoms_mask_at(4),
+        n_atoms_fn=_n_atoms_max_mask_at(4),
         bucket_capacity_fn=_bucket_cap_pos0,
         vjp_kernel_builder=None,
         export_check_fn=None,

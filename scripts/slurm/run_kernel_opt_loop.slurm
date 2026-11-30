@@ -2,7 +2,7 @@
 #SBATCH --job-name=prolix_kernel_opt_loop
 #SBATCH --partition=mit_preemptable
 #SBATCH --gres=gpu:h200:1
-#SBATCH --time=00:30:00
+#SBATCH --time=01:30:00
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=16
@@ -13,8 +13,8 @@
 # Closed-loop GPU kernel optimization harness (controls / baseline / compare).
 # Submit via myxcel from the target checkout, e.g.:
 #   BTH_CAMPAIGN_ID="<campaign-id>" PROBE_MODE=baseline \
-#     myxcel submit engaging prolix scripts/slurm/run_kernel_opt_loop.slurm \
-#     --partition mit_preemptable --gres gpu:h200:1 --time 00:30:00
+#     myxcel submit-job engaging prolix gpu \
+#     "PROBE_MODE=baseline bash scripts/slurm/run_kernel_opt_loop.slurm"
 
 set -euo pipefail
 
@@ -47,11 +47,16 @@ if [[ -z "${PROLIX_GIT_SHA:-}" && -f "${_PROJ}/.git_sha" ]]; then
     PROLIX_GIT_SHA="$(head -1 "${_PROJ}/.git_sha" | tr -d '[:space:]')"
     export PROLIX_GIT_SHA
 fi
-if [[ -z "${PROLIX_GIT_SHA:-}" ]]; then
-    PROLIX_GIT_SHA="$(git -C "${_PROJ}" rev-parse HEAD 2>/dev/null || true)"
-    export PROLIX_GIT_SHA
+if [[ -n "${PROLIX_GIT_SHA:-}" ]]; then
+    export XTRAX_GIT_SHA="${PROLIX_GIT_SHA}"
+elif git -C "${_PROJ}" rev-parse HEAD >/dev/null 2>&1; then
+    _SHA="$(git -C "${_PROJ}" rev-parse HEAD)"
+    if [[ -n "$(git -C "${_PROJ}" status --porcelain 2>/dev/null || true)" ]]; then
+        _SHA="${_SHA}-dirty"
+    fi
+    export PROLIX_GIT_SHA="${_SHA}"
+    export XTRAX_GIT_SHA="${_SHA}"
 fi
-export XTRAX_GIT_SHA="${PROLIX_GIT_SHA:-}"
 
 PROBE_MODE="${PROBE_MODE:-baseline}"
 OUT_JSON="${OUT_JSON:-outputs/profiling/summary_${PROBE_MODE}_${SLURM_JOB_ID:-local}.json}"
@@ -59,7 +64,7 @@ OUT_DIR="${OUT_DIR:-outputs/profiling/baselines}"
 DIAG_DIR="${DIAG_DIR:-outputs/profiling/diagnostics}"
 REJECTED_DIR="${REJECTED_DIR:-outputs/profiling/rejected}"
 TELEMETRY_LOG_DIR="${TELEMETRY_LOG_DIR:-outputs/profiling/telemetry}"
-RATCHET_POINTER="${RATCHET_POINTER:-outputs/profiling/baselines/ratchet.pointer.json}"
+RATCHET_POINTER="${RATCHET_POINTER:-}"
 KERNELS="${KERNELS:-all}"
 PRECISIONS="${PRECISIONS:-single,mixed}"
 BATCH_SIZES="${BATCH_SIZES:-1,16}"
@@ -95,8 +100,11 @@ CMD=(
     --diag-dir "${DIAG_DIR}"
     --rejected-dir "${REJECTED_DIR}"
     --telemetry-log-dir "${TELEMETRY_LOG_DIR}"
-    --ratchet-pointer "${RATCHET_POINTER}"
 )
+
+if [[ -n "${RATCHET_POINTER}" ]]; then
+    CMD+=(--ratchet-pointer "${RATCHET_POINTER}")
+fi
 
 if [[ -n "${SYSTEMS:-}" ]]; then
     CMD+=(--systems "${SYSTEMS}")

@@ -37,7 +37,12 @@ from xtrax.telemetry.profiling_events import (
   read_telemetry_events,
 )
 
-from prolix.profiling.loop import KernelCycleResult, run_kernel_probe_cycle, run_ratchet_compare
+from prolix.profiling.loop import (
+  KernelCycleResult,
+  run_kernel_probe_cycle,
+  run_ratchet_compare,
+  sanitize_probe_id,
+)
 from prolix.profiling.specs import (
   KERNEL_PROBE_SPECS,
   SYSTEM_PRESETS,
@@ -299,6 +304,16 @@ def _expand_baseline_cells(
   return cells
 
 
+def _cycle_parity_ok(res: KernelCycleResult) -> bool:
+  cfg = res.prod_record.config
+  return (
+    cfg.get("non_degeneracy_status") == "pass"
+    and cfg.get("corruption_control_status") == "pass"
+    and cfg.get("vjp_parity_status") != "fail"
+    and cfg.get("export_guardrail_status") != "fail"
+  )
+
+
 def _cycle_summary(res: KernelCycleResult) -> dict[str, Any]:
   return {
     "spec_name": res.spec_name,
@@ -307,6 +322,7 @@ def _cycle_summary(res: KernelCycleResult) -> dict[str, Any]:
     "prod_record_path": str(res.prod_record_path),
     "diag_record_path": str(res.diag_record_path) if res.diag_record_path is not None else None,
     "shadow_subject_key": res.shadow_subject_key,
+    "parity_passed": _cycle_parity_ok(res),
     "ptx_capture_status": res.ptx_capture_status,
     "ptx_spill_source": res.ptx_spill_source,
     "diag_skipped_reason": res.diag_skipped_reason,
@@ -324,6 +340,8 @@ def _base_payload(
   cpu_smoke: bool,
   controls_held: bool,
   work_drop_rejected: bool,
+  parity_all_passed: bool,
+  self_noise_ok: bool,
   n_kernels_probed: int,
   n_findings: int,
   signals: Sequence[AlgedonicSignal],
@@ -341,6 +359,8 @@ def _base_payload(
     "cpu_smoke": bool(cpu_smoke),
     "controls_held": bool(controls_held),
     "work_drop_rejected": bool(work_drop_rejected),
+    "parity_all_passed": bool(parity_all_passed),
+    "self_noise_ok": bool(self_noise_ok),
     "n_kernels_probed": int(n_kernels_probed),
     "n_findings": int(n_findings),
     "n_algedonic_signals": len(signals),
@@ -365,6 +385,7 @@ def _run_controls_mode(args: argparse.Namespace, t_start: float) -> tuple[dict[s
   smoke_summary: dict[str, Any] | None = None
   smoke_findings = 0
   n_probed = 0
+  parity_all_passed = True
   if args.smoke_kernel is not None:
     spec_map = _spec_lookup()
     if args.smoke_kernel not in spec_map:
@@ -384,11 +405,13 @@ def _run_controls_mode(args: argparse.Namespace, t_start: float) -> tuple[dict[s
       capture_ptx=(False if args.cpu_smoke else not args.no_ptx),
       check_vjp=not args.no_vjp,
       check_export=not args.no_export,
+      isolate_passes=(not args.cpu_smoke),
       repo_root=ROOT,
       telemetry_log_dir=args.telemetry_log_dir,
     )
     n_probed = 1
     smoke_findings = len(cycle_res.findings)
+    parity_all_passed = _cycle_parity_ok(cycle_res)
     smoke_summary = _cycle_summary(cycle_res)
 
   signals = _collect_algedonic_signals(args.telemetry_log_dir, args.rejected_dir)
@@ -402,6 +425,8 @@ def _run_controls_mode(args: argparse.Namespace, t_start: float) -> tuple[dict[s
     cpu_smoke=args.cpu_smoke,
     controls_held=controls_held,
     work_drop_rejected=work_drop_rejected,
+    parity_all_passed=parity_all_passed,
+    self_noise_ok=True,
     n_kernels_probed=n_probed,
     n_findings=smoke_findings,
     signals=signals,
@@ -429,7 +454,7 @@ def _run_controls_mode(args: argparse.Namespace, t_start: float) -> tuple[dict[s
       "smoke_kernel_result": smoke_summary,
     }
   )
-  ok = controls_held and work_drop_rejected and len(signals) == 0
+  ok = controls_held and work_drop_rejected and parity_all_passed and len(signals) == 0
   return payload, (0 if ok else 1)
 
 
@@ -519,10 +544,11 @@ def _run_live_compare_self_check(
     "self_status": self_v.status.value,
     "self_noise_ok": self_v.status is VerdictStatus.REVERT_NOISE,
   }
-  if "work_active_count" in rec.metrics and rec.metrics["work_active_count"] > 0.0:
+  work_active_val = rec.metrics.get("work_active_count")
+  if isinstance(work_active_val, (int, float)) and float(work_active_val) > 0.0:
     dropped = dataclasses.replace(
       rec,
-      metrics={**rec.metrics, "work_active_count": 0.5 * float(rec.metrics["work_active_count"])},
+      metrics={**rec.metrics, "work_active_count": 0.5 * float(work_active_val)},
     )
     drop_v = compare_probe_pair(rec, dropped, hold_fixed_config=hold_fixed, allow_dirty=allow_dirty)
     out["live_work_drop_status"] = drop_v.status.value
@@ -545,6 +571,7 @@ def _run_baseline_mode(args: argparse.Namespace, t_start: float) -> tuple[dict[s
 
   neg_report = run_negative_controls(batch_sizes=(4, 16))
   work_drop = _verify_work_drop_control()
+  corruption = _verify_silent_corruption_control()
 
   results: list[KernelCycleResult] = []
   by_cell: dict[tuple[str, str, str, int], KernelCycleResult] = {}
@@ -578,8 +605,12 @@ def _run_baseline_mode(args: argparse.Namespace, t_start: float) -> tuple[dict[s
 
   n_cycle_findings = sum(len(r.findings) for r in results)
   n_findings = n_cycle_findings + paired_findings
-  controls_held = bool(neg_report.held)
-  work_drop_rejected = bool(work_drop["rejected"])
+  controls_held = bool(neg_report.held and corruption["rejected"])
+  work_drop_rejected = bool(
+    work_drop["rejected"] and live_checks.get("live_work_drop_ok", False)
+  )
+  parity_all_passed = bool(results) and all(_cycle_parity_ok(r) for r in results)
+  self_noise_ok = bool(live_checks.get("self_noise_ok", False))
 
   payload = _base_payload(
     mode="baseline",
@@ -588,6 +619,8 @@ def _run_baseline_mode(args: argparse.Namespace, t_start: float) -> tuple[dict[s
     cpu_smoke=args.cpu_smoke,
     controls_held=controls_held,
     work_drop_rejected=work_drop_rejected,
+    parity_all_passed=parity_all_passed,
+    self_noise_ok=self_noise_ok,
     n_kernels_probed=len(results),
     n_findings=n_findings,
     signals=signals,
@@ -597,6 +630,7 @@ def _run_baseline_mode(args: argparse.Namespace, t_start: float) -> tuple[dict[s
     {
       "negative_controls": {"held": neg_report.held, "reasons": list(neg_report.reasons)},
       "work_drop_control": work_drop,
+      "silent_corruption_control": corruption,
       "live_compare_checks": live_checks,
       "cycles": [_cycle_summary(r) for r in results],
       "precision_pairs": precision_pairs,
@@ -606,7 +640,8 @@ def _run_baseline_mode(args: argparse.Namespace, t_start: float) -> tuple[dict[s
   ok = (
     controls_held
     and work_drop_rejected
-    and bool(live_checks.get("self_noise_ok"))
+    and parity_all_passed
+    and self_noise_ok
     and len(results) >= 1
     and len(signals) == 0
   )
@@ -643,6 +678,8 @@ def _run_compare_mode(args: argparse.Namespace, t_start: float) -> tuple[dict[st
       cpu_smoke=args.cpu_smoke,
       controls_held=False,
       work_drop_rejected=False,
+      parity_all_passed=False,
+      self_noise_ok=False,
       n_kernels_probed=0,
       n_findings=0,
       signals=signals,
@@ -654,15 +691,20 @@ def _run_compare_mode(args: argparse.Namespace, t_start: float) -> tuple[dict[st
     return payload, 2
 
   try:
+    ratchet_pointer = args.ratchet_pointer
+    if ratchet_pointer is None:
+      baseline_probe_id = ProbeRecord.read(args.baseline).probe_id
+      ratchet_pointer = args.out_dir / f"{sanitize_probe_id(baseline_probe_id)}.pointer.json"
     verdict = run_ratchet_compare(
       args.baseline,
       args.candidate,
-      ratchet_pointer=args.ratchet_pointer,
+      ratchet_pointer=ratchet_pointer,
       rejected_dir=args.rejected_dir,
       from_triage_probe=args.from_triage_probe,
       triage_category=args.triage_category,
       allow_dirty=args.allow_dirty,
       telemetry_log_dir=args.telemetry_log_dir,
+      initialize=args.initialize_ratchet,
     )
   except (ClaimValidityError, ValueError, OSError) as exc:
     signals = _collect_algedonic_signals(args.telemetry_log_dir, args.rejected_dir)
@@ -673,6 +715,8 @@ def _run_compare_mode(args: argparse.Namespace, t_start: float) -> tuple[dict[st
       cpu_smoke=args.cpu_smoke,
       controls_held=False,
       work_drop_rejected=False,
+      parity_all_passed=False,
+      self_noise_ok=False,
       n_kernels_probed=0,
       n_findings=0,
       signals=signals,
@@ -691,6 +735,8 @@ def _run_compare_mode(args: argparse.Namespace, t_start: float) -> tuple[dict[st
     cpu_smoke=args.cpu_smoke,
     controls_held=False,
     work_drop_rejected=False,
+    parity_all_passed=(verdict.status is not VerdictStatus.REJECT_PARITY),
+    self_noise_ok=(verdict.status is not VerdictStatus.REVERT_NOISE),
     n_kernels_probed=2,
     n_findings=0,
     signals=signals,
@@ -738,8 +784,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
   parser.add_argument(
     "--ratchet-pointer",
     type=Path,
-    default=Path("outputs/profiling/baselines/ratchet.pointer.json"),
+    default=None,
   )
+  parser.add_argument("--initialize-ratchet", action="store_true")
   parser.add_argument("--baseline", type=Path, default=None)
   parser.add_argument("--candidate", type=Path, default=None)
   parser.add_argument("--from-triage-probe", default=None)

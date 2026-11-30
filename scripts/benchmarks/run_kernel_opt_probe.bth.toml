@@ -8,15 +8,16 @@ advances baseline ratchets only on clean KEEP verdicts without algedonic halts.
 """
 
 [outcomes.gpu_controls_passed]
-condition = "schema_version = 'prolix_kernel_opt_probe_v1' AND mode = 'controls' AND cpu_smoke = false AND controls_held = true AND work_drop_rejected = true AND n_algedonic_signals = 0 AND total_wall_s > 0"
+condition = "schema_version = 'prolix_kernel_opt_probe_v1' AND mode = 'controls' AND cpu_smoke = false AND controls_held = true AND work_drop_rejected = true AND parity_all_passed = true AND n_algedonic_signals = 0 AND total_wall_s > 0"
 decision = "GPU negative controls and optional smoke kernel passed; proceed to GPU baseline capture."
 reasoning = """
 Negative controls (host_loop vs vmapped_twin), 0.5x BUG-TRITON-ATOM1 work-drop rejection,
-and silent-corruption control held on target GPU hardware with zero algedonic signals.
+silent-corruption control, and any requested smoke kernel parity/export held on target GPU
+hardware with zero algedonic signals.
 """
 
 [outcomes.gpu_baseline_complete]
-condition = "schema_version = 'prolix_kernel_opt_probe_v1' AND mode = 'baseline' AND cpu_smoke = false AND controls_held = true AND work_drop_rejected = true AND n_kernels_probed >= 1 AND n_algedonic_signals = 0 AND total_wall_s > 0"
+condition = "schema_version = 'prolix_kernel_opt_probe_v1' AND mode = 'baseline' AND cpu_smoke = false AND controls_held = true AND work_drop_rejected = true AND parity_all_passed = true AND self_noise_ok = true AND n_kernels_probed >= 1 AND n_algedonic_signals = 0 AND total_wall_s > 0"
 decision = "GPU kernel optimization baseline matrix completed cleanly; inspect ranked triage findings and preregister next optimization target."
 reasoning = """
 Dual-pass production + cmdbuf=off + PTX/ptxas records, precision-ratio and batch-scaling
@@ -40,7 +41,7 @@ or VRAM gate; rejected sidecar persisted without advancing ratchet pointer.
 """
 
 [outcomes.cpu_smoke_complete]
-condition = "schema_version = 'prolix_kernel_opt_probe_v1' AND cpu_smoke = true AND ((mode != 'compare' AND controls_held = true AND work_drop_rejected = true) OR (mode = 'compare' AND verdict_status != '' AND verdict_status != 'reject_unverifiable')) AND n_algedonic_signals = 0 AND total_wall_s > 0"
+condition = "schema_version = 'prolix_kernel_opt_probe_v1' AND cpu_smoke = true AND ((mode = 'controls' AND controls_held = true AND work_drop_rejected = true AND parity_all_passed = true) OR (mode = 'baseline' AND controls_held = true AND work_drop_rejected = true AND parity_all_passed = true AND self_noise_ok = true AND n_kernels_probed >= 1) OR (mode = 'compare' AND verdict_status != '' AND verdict_status != 'reject_unverifiable')) AND n_algedonic_signals = 0 AND total_wall_s > 0"
 decision = "Deterministic CPU smoke verification passed; submit Slurm job on GPU nodes for Stage-2 CUDA/Triton measurements."
 reasoning = """
 CPU smoke mode confirmed negative controls, work-drop parity rejection, probe schema, and
@@ -48,11 +49,11 @@ telemetry pipeline without GPU hardware.
 """
 
 [outcomes.failed_or_algedonic_halt]
-condition = "schema_version != 'prolix_kernel_opt_probe_v1' OR total_wall_s IS NULL OR total_wall_s <= 0 OR n_algedonic_signals > 0 OR (mode != 'compare' AND (controls_held = false OR work_drop_rejected = false)) OR (mode = 'baseline' AND cpu_smoke = false AND n_kernels_probed < 1) OR (mode = 'compare' AND (verdict_status = '' OR verdict_status = 'reject_unverifiable'))"
+condition = "schema_version != 'prolix_kernel_opt_probe_v1' OR total_wall_s IS NULL OR total_wall_s <= 0 OR n_algedonic_signals > 0 OR (mode = 'controls' AND (controls_held = false OR work_drop_rejected = false OR parity_all_passed = false)) OR (mode = 'baseline' AND (controls_held = false OR work_drop_rejected = false OR parity_all_passed = false OR self_noise_ok = false OR n_kernels_probed < 1)) OR (mode = 'compare' AND (verdict_status = '' OR verdict_status = 'reject_unverifiable'))"
 decision = "Halt optimization loop via algedonic-escalation; inspect logs, rejected verdicts, and telemetry events before continuing."
 reasoning = """
-Run failed to produce valid schema/timing, failed negative controls or work-drop gate, hit an
-unverifiable comparison state, or triggered >= 1 algedonic signal.
+Run failed to produce valid schema/timing, failed negative controls, parity, or work-drop gate,
+hit an unverifiable comparison state, or triggered >= 1 algedonic signal.
 """
 is_residual = true
 
@@ -66,6 +67,8 @@ xtrax_version = "str"
 cpu_smoke = "bool"
 controls_held = "bool"
 work_drop_rejected = "bool"
+parity_all_passed = "bool"
+self_noise_ok = "bool"
 n_kernels_probed = "int"
 n_findings = "int"
 n_algedonic_signals = "int"
