@@ -1833,7 +1833,7 @@ def _run_gbsa_tile_pass2(  # noqa: PLR0913
                 jnp.max(any_act.astype(jnp.int32)) > 0,
                 _do_active,
                 lambda z: z,
-                zero,
+                (cta - cta).astype(dtype),
             )
             _pl_store(e_out_r, (cta + jnp.zeros((1,), dtype=jnp.int32),), e_blk[None])
 
