@@ -154,7 +154,7 @@ def evaluate_spec_parity(
                 captured_outputs.append(out)
             return out
 
-        eff_rel = spec.default_max_rel_err if rel is None else float(rel)
+        eff_rel = spec.max_rel_err_for_scale(scale) if rel is None else float(rel)
         vjp_kernel = None
         vjp_key = None
         if check_vjp and spec.vjp_kernel_builder is not None:

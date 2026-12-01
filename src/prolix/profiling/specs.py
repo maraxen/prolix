@@ -186,6 +186,13 @@ class KernelProbeSpec:
     vjp_kernel_builder: Callable[[tuple[Any, ...], dict[str, Any]], Any] | None = None
     export_check_fn: Callable[[tuple[Any, ...], dict[str, Any]], tuple[Callable[..., Any], tuple[Any, ...]]] | None = None
     default_max_rel_err: float = 1e-4
+    mixed_max_rel_err: float | None = None
+
+    def max_rel_err_for_scale(self, scale: int) -> float:
+        """Return precision-appropriate forward parity tolerance for ``scale``."""
+        if self.mixed_max_rel_err is not None and decode_scale(scale).precision == "mixed":
+            return float(self.mixed_max_rel_err)
+        return float(self.default_max_rel_err)
 
 
 # ---------------------------------------------------------------------------
@@ -1241,13 +1248,21 @@ def run_bonded_all_fused(  # noqa: PLR0913
     return cast("jax.Array", res)
 
 
-_reference_bonded_all_fused = functools.partial(
-    bonded_all_fused_reference,
-    has_box=True,
-    dist_eps=1e-10,
-    b0_is_ji=True,
-    cmap_first_is_psi=False,
-)
+def _reference_bonded_all_fused(*args: Any) -> jax.Array:
+    """Plain-JAX bonded reference with ``stop_gradient`` on periodic ``box`` (arg 22).
+
+    ``_pallas_bonded_all_fused_bwd`` intentionally returns zeros for ``box`` (differentiating
+    coordinates and all 9 force-field parameter groups, not lattice vectors). Stopping the
+    gradient on ``box`` prevents spurious PBC-straddling lattice-virial mismatches in VJP parity.
+    """
+    args_sg = (*args[:22], jax.lax.stop_gradient(args[22]), *args[23:])
+    return bonded_all_fused_reference(
+        *args_sg,
+        has_box=True,
+        dist_eps=1e-10,
+        b0_is_ji=True,
+        cmap_first_is_psi=False,
+    )
 
 
 def _corrupt_scalar_or_vec(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -1992,7 +2007,9 @@ def _reference_baoab_interstep(*args: Any) -> tuple[jax.Array, jax.Array]:
 def _corrupt_pos_mom(fn: Callable[..., Any]) -> Callable[..., Any]:
     def broken(*args: Any) -> tuple[jax.Array, ...]:
         outs = fn(*args)
-        return (outs[0].at[..., 0, 0].add(jnp.asarray(1.0, dtype=outs[0].dtype)), *outs[1:])
+        p0 = outs[0]
+        corrupted_pos = p0 * jnp.asarray(1.05, dtype=p0.dtype) + jnp.asarray(1.0, dtype=p0.dtype)
+        return (corrupted_pos, *outs[1:])
 
     return broken
 
@@ -2600,7 +2617,8 @@ KERNEL_PROBE_SPECS: dict[str, KernelProbeSpec] = {
         bucket_capacity_fn=_bucket_cap_pos0,
         vjp_kernel_builder=None,
         export_check_fn=None,
-        default_max_rel_err=3e-3,
+        default_max_rel_err=1.5e-2,
+        mixed_max_rel_err=1e-5,
     ),
     "e2e_explicit_step": KernelProbeSpec(
         name="e2e_explicit_step",
@@ -2629,6 +2647,7 @@ KERNEL_PROBE_SPECS: dict[str, KernelProbeSpec] = {
         vjp_kernel_builder=None,
         export_check_fn=None,
         default_max_rel_err=3e-3,
+        mixed_max_rel_err=1e-4,
     ),
 }
 

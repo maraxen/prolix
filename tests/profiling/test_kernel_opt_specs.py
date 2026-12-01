@@ -159,7 +159,8 @@ def test_spec_inputs_parity_export_and_corruption_control(spec_name: str) -> Non
     assert merged_config["non_degeneracy_status"] == "pass"
     assert merged_config["corruption_control_status"] == "pass"
     assert merged_metrics["output_l2_norm"] > 0.0
-    assert merged_metrics["parity_rel_err"] <= spec.default_max_rel_err
+    tol = spec.max_rel_err_for_scale(spec.default_scale)
+    assert merged_metrics["parity_rel_err"] <= tol
     assert merged_metrics["work_active_count"] > 0.0
     assert 0.0 < merged_metrics["active_work_ratio"] <= 1.0
     assert evaluation.export_status == "pass"
@@ -171,7 +172,7 @@ def test_spec_inputs_parity_export_and_corruption_control(spec_name: str) -> Non
     corrupt_out = jax.block_until_ready(
         _eval_corrupt_output(spec.corrupt_fn, run_fn, args, kwargs)
     )
-    corr_res = compare_outputs(corrupt_out, ref_out, rel=spec.default_max_rel_err)
+    corr_res = compare_outputs(corrupt_out, ref_out, rel=tol)
     assert not corr_res.ok, f"{spec_name}: corrupt_fn unexpectedly passed parity"
 
 
@@ -280,3 +281,62 @@ def test_ragged_tile_pairs_n_atoms_invariant_across_batch_sizes() -> None:
     findings = triage_probe_bundle(r4, batch_scaling_pair=(r1, r4))
     assert any(f.category.value == "atomic_contention" for f in findings)
     assert sanitize_probe_id("prolix.a/b") == "prolix.a_b"
+
+
+def test_max_rel_err_for_scale_is_precision_aware() -> None:
+    baoab_spec = get_kernel_probe_spec("baoab_interstep")
+    e2e_spec = get_kernel_probe_spec("e2e_explicit_step")
+    bonded_spec = get_kernel_probe_spec("bonded_all_fused")
+
+    assert baoab_spec.max_rel_err_for_scale(encode_scale(2, 1, "single")) == pytest.approx(1.5e-2)
+    assert baoab_spec.max_rel_err_for_scale(encode_scale(2, 1, "mixed")) == pytest.approx(1e-5)
+    assert e2e_spec.max_rel_err_for_scale(encode_scale(2, 1, "single")) == pytest.approx(3e-3)
+    assert e2e_spec.max_rel_err_for_scale(encode_scale(2, 1, "mixed")) == pytest.approx(1e-4)
+    assert bonded_spec.max_rel_err_for_scale(encode_scale(2, 1, "single")) == pytest.approx(1e-4)
+    assert bonded_spec.max_rel_err_for_scale(encode_scale(2, 1, "mixed")) == pytest.approx(1e-4)
+
+
+def test_corrupt_pos_mom_rejects_dhfr_scale_coordinates() -> None:
+    pos_ref = jnp.full((1, 23558, 3), 31.0, dtype=jnp.float32)
+    mom_ref = jnp.zeros((1, 23558, 3), dtype=jnp.float32)
+    corrupted = specs_mod._corrupt_pos_mom(lambda: (pos_ref, mom_ref))()
+    res = compare_outputs(corrupted, (pos_ref, mom_ref), rel=1.5e-2)
+    assert not res.ok
+    rel_err = float(
+        jnp.linalg.norm(corrupted[0] - pos_ref) / jnp.linalg.norm(pos_ref)
+    )
+    assert rel_err >= 0.05
+
+
+def test_bonded_all_fused_vjp_parity_ignores_pbc_straddling_box_grad() -> None:
+    from xtrax.testing.kernel_parity import vjp_parity
+
+    from prolix.physics.pallas_bonded import make_bonded_all_fused_op
+
+    base_args, _ = specs_mod.inputs_bonded_all_fused(encode_scale(0, 1, "single"))
+    # Shift one atom across the box wall so the first bond wraps across PBC.
+    box6 = base_args[22]
+    b_idx = base_args[1]
+    a0 = int(b_idx[0, 0])
+    a1 = int(b_idx[0, 1])
+    pos_pbc = base_args[0].at[:, a0, 0].set(0.5).at[:, a1, 0].set(float(box6[0, 0]) - 0.5)
+    pbc_args = (pos_pbc, *base_args[1:])
+
+    op = make_bonded_all_fused_op(
+        has_box=True,
+        dist_eps=1e-10,
+        b0_is_ji=True,
+        angle_regularization_mode="legacy_denom_eps",
+        cmap_first_is_psi=False,
+        compute_param_grads=True,
+    )
+    vp = vjp_parity(
+        op.vjp_kernels["cpu"],
+        specs_mod._reference_bonded_all_fused,
+        pbc_args,
+        key=jax.random.PRNGKey(0),
+        rtol=1e-4,
+        rel=1e-4,
+    )
+    assert vp.ok
+    assert vp.rel_l2[22] == 0.0
