@@ -10,23 +10,13 @@ from collections.abc import Callable
 from typing import Any
 
 from xtrax.tiling.dispatch import DispatchRejected, make_axis_dispatch
-from xtrax.tiling.strategy import Bucket, DedupGather, Scan, Vmap
-
-try:
-    from xtrax.tiling.strategy import ChunkedMap
-except ImportError:
-    from xtrax.tiling.strategy import SafeMap as ChunkedMap
-try:
-    from xtrax.tiling.strategy import SafeMap
-except ImportError:
-    SafeMap = ChunkedMap
+from xtrax.tiling.strategy import Bucket, ChunkedMap, DedupGather, Scan, Vmap
 
 from prolix.tiling.axes import N_WATERS
 from prolix.tiling.plan_types import BatchPlan
 
 __all__ = [
     "ChunkedMap",
-    "SafeMap",
     "dispatch_n_waters",
     "n_waters_strategy",
 ]
@@ -66,19 +56,9 @@ def dispatch_n_waters(
             f"{N_WATERS.name} dispatch rejects {type(strategy).__name__}; "
             "only Vmap/ChunkedMap are supported."
         )
-    if not isinstance(strategy, (Vmap, SafeMap, ChunkedMap)):
+    if not isinstance(strategy, (Vmap, ChunkedMap)):
         raise TypeError(
             f"{N_WATERS.name} dispatch unsupported strategy type: {type(strategy)!r}"
         )
     iterator = make_axis_dispatch(strategy, axis=N_WATERS.name)
-    if (
-        isinstance(strategy, SafeMap)
-        and type(strategy).__name__ == "SafeMap"
-        and n_waters % strategy.batch_size != 0
-    ):
-        raise ValueError(
-            f"N_WATERS {type(strategy).__name__} requires n_waters % batch_size == 0, "
-            f"got n_waters={n_waters} batch_size={strategy.batch_size}. "
-            "Pad water_indices to a multiple of the tile or keep plan=None (Vmap)."
-        )
     return iterator(fn, stacked_waters, in_axes=0)
