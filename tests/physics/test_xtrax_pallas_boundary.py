@@ -21,11 +21,10 @@ from prolix.tiling.planner import AxisDecision, AxisSpec, BatchPlan
 
 
 def test_chunked_map_compatibility_in_xtrax_adapter():
-    """Verify ChunkedMap and SafeMap are both imported and handled in xtrax_adapter."""
+    """Verify ChunkedMap is exported/handled and legacy SafeMap fallback alias is removed."""
     assert hasattr(xtrax_adapter, "ChunkedMap")
-    assert hasattr(xtrax_adapter, "SafeMap")
+    assert not hasattr(xtrax_adapter, "SafeMap")
 
-    # Test _strategy_to_batch_size with both SafeMap and a synthetic ChunkedMap-like subclass
     class CustomChunked(xtrax_adapter.ChunkedMap):
         pass
 
@@ -37,9 +36,9 @@ def test_chunked_map_compatibility_in_xtrax_adapter():
             self.batch_size = batch_size
             self.reasoning = reasoning
 
-    dec_safe = DummyDecision(xtrax_adapter.SafeMap(batch_size=4))
-    res_safe = xtrax_adapter.xtrax_decision_to_prolix(dec_safe, ax)
-    assert res_safe.batch_size == 4
+    dec_base = DummyDecision(xtrax_adapter.ChunkedMap(batch_size=4))
+    res_base = xtrax_adapter.xtrax_decision_to_prolix(dec_base, ax)
+    assert res_base.batch_size == 4
 
     dec_chunked = DummyDecision(CustomChunked(batch_size=6))
     res_chunked = xtrax_adapter.xtrax_decision_to_prolix(dec_chunked, ax)
@@ -47,14 +46,11 @@ def test_chunked_map_compatibility_in_xtrax_adapter():
 
 
 def test_axis_dispatch_chunked_map_and_non_multiple_waters(monkeypatch):
-    """Verify axis_dispatch accepts ChunkedMap and allows non-multiple n_waters when strategy is ChunkedMap."""
+    """Verify axis_dispatch exports ChunkedMap only and allows non-multiple n_waters."""
     assert hasattr(axis_dispatch, "ChunkedMap")
-    assert hasattr(axis_dispatch, "SafeMap")
+    assert not hasattr(axis_dispatch, "SafeMap")
 
-    class SafeMap(axis_dispatch.ChunkedMap):
-        pass
-
-    class ChunkedMap(axis_dispatch.SafeMap):
+    class CustomChunked(axis_dispatch.ChunkedMap):
         pass
 
     plan = BatchPlan(
@@ -66,43 +62,33 @@ def test_axis_dispatch_chunked_map_and_non_multiple_waters(monkeypatch):
         budget_exceeded=False,
     )
 
-    # With legacy SafeMap (type name == "SafeMap"), non-multiple n_waters=6 % 4 != 0 raises ValueError
-    monkeypatch.setattr(axis_dispatch, "SafeMap", SafeMap)
-    monkeypatch.setattr(axis_dispatch, "n_waters_strategy", lambda p, n: SafeMap(batch_size=4))
-    waters = jnp.arange(6 * 3, dtype=jnp.float32).reshape(6, 3)
-    with pytest.raises(ValueError, match="N_WATERS SafeMap requires n_waters % batch_size == 0"):
-        axis_dispatch.dispatch_n_waters(plan, 6, lambda w: w * 2.0, waters)
-
-    # When strategy is ChunkedMap (type name == "ChunkedMap") and iterator supports remainder chunks,
-    # dispatch_n_waters does not raise the SafeMap modulo ValueError.
-    monkeypatch.setattr(axis_dispatch, "ChunkedMap", ChunkedMap)
-    monkeypatch.setattr(axis_dispatch, "n_waters_strategy", lambda p, n: ChunkedMap(batch_size=4))
+    monkeypatch.setattr(axis_dispatch, "n_waters_strategy", lambda _p, _n: CustomChunked(batch_size=4))
     monkeypatch.setattr(
         axis_dispatch,
         "make_axis_dispatch",
-        lambda strat, axis: (lambda fn, xs, in_axes=0: jax.vmap(fn, in_axes=in_axes)(xs)),
+        lambda _strat, axis: (lambda fn, xs, in_axes=0: jax.vmap(fn, in_axes=in_axes)(xs)),
     )
+    waters = jnp.arange(6 * 3, dtype=jnp.float32).reshape(6, 3)
     out = axis_dispatch.dispatch_n_waters(plan, 6, lambda w: w * 2.0, waters)
     np.testing.assert_allclose(out, waters * 2.0)
 
 
 def test_ensemble_dispatch_chunked_map(monkeypatch):
-    """Verify ensemble_dispatch accepts ChunkedMap in dispatch_vmap_safemap, dispatch_n_mols, dispatch_n_atoms."""
+    """Verify ensemble_dispatch exports ChunkedMap only and handles ChunkedMap dispatch."""
     assert hasattr(ensemble_dispatch, "ChunkedMap")
-    assert hasattr(ensemble_dispatch, "SafeMap")
+    assert not hasattr(ensemble_dispatch, "SafeMap")
 
-    class ChunkedMap(ensemble_dispatch.SafeMap):
+    class CustomChunked(ensemble_dispatch.ChunkedMap):
         pass
 
-    monkeypatch.setattr(ensemble_dispatch, "ChunkedMap", ChunkedMap)
     monkeypatch.setattr(
         ensemble_dispatch,
         "make_axis_dispatch",
-        lambda strat, axis: (lambda fn, xs, in_axes=0: jax.vmap(fn, in_axes=in_axes)(xs)),
+        lambda _strat, axis: (lambda fn, xs, in_axes=0: jax.vmap(fn, in_axes=in_axes)(xs)),
     )
 
     xs = jnp.arange(5, dtype=jnp.float32)
-    out = ensemble_dispatch.dispatch_vmap_safemap("test_axis", ChunkedMap(batch_size=2), lambda x: x + 1.0, xs)
+    out = ensemble_dispatch.dispatch_vmap_safemap("test_axis", CustomChunked(batch_size=2), lambda x: x + 1.0, xs)
     np.testing.assert_allclose(out, xs + 1.0)
 
 
