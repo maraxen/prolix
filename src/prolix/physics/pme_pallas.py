@@ -23,21 +23,23 @@ from prolix.physics.pallas_bonded import _triton_gpu_available
 from prolix.physics.pbc import invert_box_lower_triangular
 
 BLOCK_N = 32
+_SPME_BLOCK_N = 16
 
 
 def _pme_compiler_params(grid_blocks: int) -> plt.CompilerParams:
-    """MK-72: Optimal BLOCK_N=32 Pallas SPME Triton launch parameters.
+    """MK-72: Optimal Pallas SPME Triton launch parameters.
 
-    Uses ``num_warps=2, num_stages=1`` by default on Ada/Hopper/Blackwell to avoid
-    Hopper ``sm_90`` pointer-loop register doubling from ``num_stages=2`` while
-    honoring explicit ``PROLIX_PALLAS_NUM_WARPS`` / ``PROLIX_PALLAS_NUM_STAGES``
-    environment overrides.
+    Uses ``num_warps=4, num_stages=1`` by default on Ada/Hopper/Blackwell to avoid
+    Hopper/Blackwell pointer-loop register doubling from ``num_stages=2`` and halve
+    per-thread register pressure across ``(_SPME_BLOCK_N, 64)`` / ``(_SPME_BLOCK_N, 16)``
+    stencils while honoring explicit ``PROLIX_PALLAS_NUM_WARPS`` /
+    ``PROLIX_PALLAS_NUM_STAGES`` environment overrides.
     """
     env_w = os.environ.get("PROLIX_PALLAS_NUM_WARPS", "").strip()
     env_s = os.environ.get("PROLIX_PALLAS_NUM_STAGES", "").strip()
     if env_w or env_s:
         return resolve_pallas_compiler_params("pme", grid_blocks=grid_blocks)
-    return plt.CompilerParams(num_warps=2, num_stages=1)
+    return plt.CompilerParams(num_warps=4, num_stages=1)
 
 
 def _bspline4_vec(u: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
@@ -78,13 +80,21 @@ def _select_stencil(
     w_tuple: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
     offset: jax.Array,
 ) -> jax.Array:
-    """Select B-spline weight per stencil offset ``(1, 64)`` -> ``(BLOCK_N, 64)`` without ``jnp.stack``."""
+    """Select B-spline weight per stencil offset without ``jnp.stack``."""
     w0, w1, w2, w3 = w_tuple
-    return (
-        w0[:, None] * (offset == 0)
-        + w1[:, None] * (offset == 1)
-        + w2[:, None] * (offset == 2)
-        + w3[:, None] * (offset == 3)
+    zero = jnp.asarray(0.0, dtype=w0.dtype)
+    return jnp.where(
+        offset == 0,
+        w0[:, None],
+        jnp.where(
+            offset == 1,
+            w1[:, None],
+            jnp.where(
+                offset == 2,
+                w2[:, None],
+                jnp.where(offset == 3, w3[:, None], zero),
+            ),
+        ),
     )
 
 
@@ -281,7 +291,7 @@ def _spread_charges_pallas_soa(
     eff_b_box = bool(b_box) and int(box_flat.size) >= B * box_stride
     Kx, Ky, Kz = (int(grid_dims[0]), int(grid_dims[1]), int(grid_dims[2]))
     mesh_stride = Kx * Ky * Kz
-    n_blocks = max(1, (n_act + BLOCK_N - 1) // BLOCK_N)
+    n_blocks = max(1, (n_act + _SPME_BLOCK_N - 1) // _SPME_BLOCK_N)
     dtype = pos_x.dtype
     mesh0_flat = jnp.zeros((B * mesh_stride,), dtype=dtype)
     use_brick = (not interpret) and (Kx >= 8) and (Ky >= 8) and (Kz >= 8) and (
@@ -292,8 +302,8 @@ def _spread_charges_pallas_soa(
         del mesh_in_ref
         b_id = pl.program_id(0)
         pid = pl.program_id(1)
-        local_idx = jnp.arange(BLOCK_N, dtype=jnp.int32)
-        offs = pid * BLOCK_N + local_idx
+        local_idx = jnp.arange(_SPME_BLOCK_N, dtype=jnp.int32)
+        offs = pid * _SPME_BLOCK_N + local_idx
 
         pos_base = (b_id if b_pos else 0) * n_stride
         q_base = (b_id if b_q else 0) * n_stride
@@ -361,10 +371,10 @@ def _spread_charges_pallas_soa(
             ky_kz = Ky * Kz
 
             def _scatter_fallback(_):
-                # MK-49 / MK-53: Separable (BLOCK_N=32, 16) YZ-plane stencil reused across 4 X-planes
+                # MK-49 / MK-53: Separable (_SPME_BLOCK_N=16, 16) YZ-plane stencil streamed via fori_loop
                 s_yz = jnp.arange(16, dtype=jnp.int32)
-                oy = (s_yz // 4)[None, :]
-                oz = (s_yz % 4)[None, :]
+                oy = (s_yz >> 2)[None, :]
+                oz = (s_yz & 3)[None, :]
 
                 iy_16 = _wrap_grid_idx(gyi[:, None] + oy - 1, Ky)
                 iz_16 = _wrap_grid_idx(gzi[:, None] + oz - 1, Kz)
@@ -373,24 +383,37 @@ def _spread_charges_pallas_soa(
                 wy_16 = _select_stencil(wy, oy)
                 wz_16 = _select_stencil(wz, oz)
                 q_wyz_16 = jnp.where(active_q[:, None], qi[:, None] * (wy_16 * wz_16), zero)
-                mask_16 = jnp.broadcast_to(active_q[:, None], (BLOCK_N, 16)).reshape(BLOCK_N * 16)
+                mask_16 = jnp.broadcast_to(active_q[:, None], (_SPME_BLOCK_N, 16)).reshape(
+                    _SPME_BLOCK_N * 16
+                )
 
-                for ox_i in range(4):
-                    ix_plane = _wrap_grid_idx(gxi + (ox_i - 1), Kx)[:, None] * ky_kz
-                    flat_idx_16 = (ix_plane + iyz_16).reshape(BLOCK_N * 16)
-                    w_16 = (wx[ox_i][:, None] * q_wyz_16).astype(dtype).reshape(BLOCK_N * 16)
+                def _ox_step(ox_i, _):
+                    ix_plane = _wrap_grid_idx(gxi + (ox_i - jnp.int32(1)), Kx)[:, None] * jnp.int32(
+                        ky_kz
+                    )
+                    flat_idx_16 = (ix_plane + iyz_16).reshape(_SPME_BLOCK_N * 16)
+                    wx_i = jnp.where(
+                        ox_i == 0,
+                        wx[0],
+                        jnp.where(ox_i == 1, wx[1], jnp.where(ox_i == 2, wx[2], wx[3])),
+                    )
+                    w_16 = (wx_i[:, None] * q_wyz_16).astype(dtype).reshape(_SPME_BLOCK_N * 16)
                     if interpret:
                         def _serial_atomic(k, _, idx_vec=flat_idx_16, w_vec=w_16):
                             plt.atomic_add(mesh_out_ref, (idx_vec[k],), w_vec[k])
 
-                        jax.lax.fori_loop(0, BLOCK_N * 16, _serial_atomic, None)
+                        jax.lax.fori_loop(0, _SPME_BLOCK_N * 16, _serial_atomic, None)
                     else:
                         plt.atomic_add(mesh_out_ref, (flat_idx_16,), w_16, mask=mask_16)
 
+                jax.lax.fori_loop(0, 4, _ox_step, None)
+
             if use_brick:
-                # MK-70: Coalesced 8x8x8 local register brick when all 32 Morton-sorted atoms'
+                # MK-70: Coalesced 8x8x8 local register brick when all 16 Morton-sorted atoms'
                 # 4x4x4 stencils lie within an 8x8x8 sub-brick (span <= 4 cells per axis).
-                first_lane = jnp.min(jnp.where(active_q, local_idx, jnp.int32(BLOCK_N))).astype(jnp.int32)
+                first_lane = jnp.min(
+                    jnp.where(active_q, local_idx, jnp.int32(_SPME_BLOCK_N))
+                ).astype(jnp.int32)
                 is_first = local_idx == first_lane
                 g0_x = jnp.sum(jnp.where(is_first, gxi, jnp.int32(0)), dtype=jnp.int32).astype(jnp.int32)
                 g0_y = jnp.sum(jnp.where(is_first, gyi, jnp.int32(0)), dtype=jnp.int32).astype(jnp.int32)
@@ -433,7 +456,6 @@ def _spread_charges_pallas_soa(
 
                     wy_8 = jnp.where(active_q[:, None], _select_stencil(wy, u8 - dy[:, None]), zero)
                     wz_8 = jnp.where(active_q[:, None], _select_stencil(wz, u8 - dz[:, None]), zero)
-                    wyz_64 = (wy_8[:, :, None] * wz_8[:, None, :]).reshape(BLOCK_N, 64)
 
                     u8_1d = jnp.arange(8, dtype=jnp.int32)
                     iy_8 = _wrap_grid_idx(g0_y + min_ry - jnp.int32(1) + u8_1d, Ky)
@@ -442,39 +464,41 @@ def _spread_charges_pallas_soa(
                         mesh_base + (iy_8[:, None] * jnp.int32(Kz) + iz_8[None, :]).reshape(64)
                     ).astype(jnp.int32)
 
-                    for ux_i in range(8):
-                        off_x = (jnp.int32(ux_i) - dx).astype(jnp.int32)
-                        wx_u = (
-                            wx[0] * (off_x == 0)
-                            + wx[1] * (off_x == 1)
-                            + wx[2] * (off_x == 2)
-                            + wx[3] * (off_x == 3)
+                    def _ux_step(ux_i, _):
+                        off_x = (ux_i - dx).astype(jnp.int32)
+                        wx_u = jnp.where(
+                            off_x == 0,
+                            wx[0],
+                            jnp.where(
+                                off_x == 1,
+                                wx[1],
+                                jnp.where(
+                                    off_x == 2,
+                                    wx[2],
+                                    jnp.where(off_x == 3, wx[3], zero),
+                                ),
+                            ),
                         )
                         q_wx_u = jnp.where(active_q, qi * wx_u, zero)
+                        q_wxy_8 = q_wx_u[:, None] * wy_8
                         brick_plane = jnp.sum(
-                            q_wx_u[:, None] * wyz_64, axis=0
+                            (q_wxy_8[:, :, None] * wz_8[:, None, :]).reshape(_SPME_BLOCK_N, 64),
+                            axis=0,
                         ).astype(dtype)
-                        nz_mask = jnp.abs(brick_plane) > zero
-
-                        def _emit_plane(_, ux=ux_i, bp=brick_plane, nzm=nz_mask):
-                            ix_u = _wrap_grid_idx(
-                                g0_x + min_rx - jnp.int32(1) + jnp.int32(ux), Kx
-                            )
-                            flat_idx_64 = (ix_u * jnp.int32(ky_kz) + iyz_64).astype(jnp.int32)
-                            if interpret:
-                                def _serial_b(k, _, idx_v=flat_idx_64, p_v=bp):
-                                    plt.atomic_add(mesh_out_ref, (idx_v[k],), p_v[k])
-
-                                jax.lax.fori_loop(0, 64, _serial_b, None)
-                            else:
-                                plt.atomic_add(mesh_out_ref, (flat_idx_64,), bp, mask=nzm)
-
-                        jax.lax.cond(
-                            jnp.max(nz_mask.astype(jnp.int32)) > 0,
-                            _emit_plane,
-                            lambda _: None,
-                            None,
+                        ix_u = _wrap_grid_idx(
+                            g0_x + min_rx - jnp.int32(1) + ux_i, Kx
                         )
+                        flat_idx_64 = (ix_u * jnp.int32(ky_kz) + iyz_64).astype(jnp.int32)
+                        nz_mask = jnp.abs(brick_plane) > zero
+                        if interpret:
+                            def _serial_b(k, _, idx_v=flat_idx_64, p_v=brick_plane):
+                                plt.atomic_add(mesh_out_ref, (idx_v[k],), p_v[k])
+
+                            jax.lax.fori_loop(0, 64, _serial_b, None)
+                        else:
+                            plt.atomic_add(mesh_out_ref, (flat_idx_64,), brick_plane, mask=nz_mask)
+
+                    jax.lax.fori_loop(0, 8, _ux_step, None)
 
                 jax.lax.cond(fits_brick, _brick_spread, _scatter_fallback, None)
             else:
@@ -630,8 +654,8 @@ def _spread_charges_pallas_batch(
     b_pos, b_q, b_m, b_box = in_batched
     n_atoms = int(positions.shape[1] if b_pos else positions.shape[0])
     n_act = _resolve_pme_active_atoms(n_active_atoms, n_atoms, atom_mask)
-    n_blocks = max(1, (n_act + BLOCK_N - 1) // BLOCK_N)
-    n_pad = n_blocks * BLOCK_N
+    n_blocks = max(1, (n_act + _SPME_BLOCK_N - 1) // _SPME_BLOCK_N)
+    n_pad = n_blocks * _SPME_BLOCK_N
     pad = n_pad - n_act
 
     orig_dtype = positions.dtype
@@ -865,6 +889,8 @@ def _gather_pallas_soa(  # noqa: PLR0913
     mesh_stride = Kx * Ky * Kz
     dtype = pos_x.dtype
     has_accum = force_accum is not None
+    del n_blocks_out
+    eff_n_blocks_out = max(1, (n_stride + _SPME_BLOCK_N - 1) // _SPME_BLOCK_N)
 
     def _gather_kernel(*refs):
         px_ref, py_ref, pz_ref, charges_ref, mask_ref, box_ref, theta_flat_ref = refs[:7]
@@ -879,7 +905,7 @@ def _gather_pallas_soa(  # noqa: PLR0913
 
         b_id = pl.program_id(0)
         pid = pl.program_id(1)
-        offs = pid * BLOCK_N + jnp.arange(BLOCK_N, dtype=jnp.int32)
+        offs = pid * _SPME_BLOCK_N + jnp.arange(_SPME_BLOCK_N, dtype=jnp.int32)
 
         pos_base = (b_id if b_pos else 0) * n_stride
         q_base = (b_id if b_q else 0) * n_stride
@@ -956,21 +982,23 @@ def _gather_pallas_soa(  # noqa: PLR0913
             gyi = gy.astype(jnp.int32)
             gzi = gz.astype(jnp.int32)
 
-            # MK-49 / MK-53: Separable (BLOCK_N=32, 16) YZ-plane stencil reused across 4 X-planes
+            # MK-49 / MK-53: Separable (_SPME_BLOCK_N=16, 16) YZ-plane stencil streamed across 4 X-planes
             s_yz = jnp.arange(16, dtype=jnp.int32)
-            oy = (s_yz // 4)[None, :]
-            oz = (s_yz % 4)[None, :]
+            oy = (s_yz >> 2)[None, :]
+            oz = (s_yz & 3)[None, :]
 
             iy_16 = _wrap_grid_idx(gyi[:, None] + oy - 1, Ky)
             iz_16 = _wrap_grid_idx(gzi[:, None] + oz - 1, Kz)
             iyz_16 = mesh_base + iy_16 * Kz + iz_16
 
             # Precompute only wyz_16 outside the 4-plane X loop; compute dwyz_16 and
-            # wdyz_16 sequentially on the fly inside the loop to reduce live (32, 16)
+            # wdyz_16 sequentially on the fly inside the loop to reduce live (16, 16)
             # register arrays across the global theta load.
             wyz_16 = _select_stencil(wy, oy) * _select_stencil(wz, oz)
 
-            mask_16 = jnp.broadcast_to(active_lane[:, None], (BLOCK_N, 16)).reshape(BLOCK_N * 16)
+            mask_16 = jnp.broadcast_to(active_lane[:, None], (_SPME_BLOCK_N, 16)).reshape(
+                _SPME_BLOCK_N * 16
+            )
             ky_kz = Ky * Kz
 
             def _x_plane_step(ox_i, carry):
@@ -978,13 +1006,13 @@ def _gather_pallas_soa(  # noqa: PLR0913
                 ix_plane = _wrap_grid_idx(gxi + (ox_i - jnp.int32(1)), Kx)[:, None] * jnp.int32(
                     ky_kz
                 )
-                flat_idx_16 = (ix_plane + iyz_16).reshape(BLOCK_N * 16)
+                flat_idx_16 = (ix_plane + iyz_16).reshape(_SPME_BLOCK_N * 16)
                 t_16 = _pl_load(
                     theta_flat_ref,
                     (flat_idx_16,),
                     mask=mask_16,
                     other=zero,
-                ).reshape(BLOCK_N, 16)
+                ).reshape(_SPME_BLOCK_N, 16)
                 sum_wyz = jnp.sum(wyz_16 * t_16, axis=-1)
                 dwyz_16 = _select_stencil(dwy, oy) * _select_stencil(wz, oz)
                 sum_dwyz = jnp.sum(dwyz_16 * t_16, axis=-1)
@@ -1074,7 +1102,7 @@ def _gather_pallas_soa(  # noqa: PLR0913
         aliases = {7: 0, 8: 1, 9: 2}
 
     n_in = len(in_args)
-    cp = _pme_compiler_params(B * n_blocks_out) if not interpret else None
+    cp = _pme_compiler_params(B * eff_n_blocks_out) if not interpret else None
     if compute_dq:
         fx_pad, fy_pad, fz_pad, dq_pad = pl.pallas_call(
             _gather_kernel,
@@ -1086,7 +1114,7 @@ def _gather_pallas_soa(  # noqa: PLR0913
             ],
             in_specs=[any_spec] * n_in,
             out_specs=[any_spec] * 4,
-            grid=(B, n_blocks_out),
+            grid=(B, eff_n_blocks_out),
             interpret=interpret,
             compiler_params=cp,
             input_output_aliases=aliases,
@@ -1103,7 +1131,7 @@ def _gather_pallas_soa(  # noqa: PLR0913
         ],
         in_specs=[any_spec] * n_in,
         out_specs=[any_spec] * 3,
-        grid=(B, n_blocks_out),
+        grid=(B, eff_n_blocks_out),
         interpret=interpret,
         compiler_params=cp,
         input_output_aliases=aliases,
@@ -1134,8 +1162,8 @@ def _gather_pallas_batch(
     b_pos, b_q, b_m, b_box, b_mesh = in_batched
     n_atoms = int(positions.shape[1] if b_pos else positions.shape[0])
     n_act = _resolve_pme_active_atoms(n_active_atoms, n_atoms)
-    n_blocks = max(1, (n_act + BLOCK_N - 1) // BLOCK_N)
-    n_pad = n_blocks * BLOCK_N
+    n_blocks = max(1, (n_act + _SPME_BLOCK_N - 1) // _SPME_BLOCK_N)
+    n_pad = n_blocks * _SPME_BLOCK_N
     pad = n_pad - n_act
 
     orig_dtype = positions.dtype
@@ -1170,7 +1198,7 @@ def _gather_pallas_batch(
         n_blocks_out = n_blocks
     else:
         n_stride = n_atoms
-        n_blocks_out = max(1, (n_atoms + BLOCK_N - 1) // BLOCK_N)
+        n_blocks_out = max(1, (n_atoms + _SPME_BLOCK_N - 1) // _SPME_BLOCK_N)
 
     pos_x = jnp.asarray(pos_in[:, :, 0], dtype=dtype).reshape(-1)
     pos_y = jnp.asarray(pos_in[:, :, 1], dtype=dtype).reshape(-1)
