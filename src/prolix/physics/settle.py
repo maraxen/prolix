@@ -1225,29 +1225,73 @@ def _should_use_pallas_settle_default(use_pallas: bool | None = None) -> bool:
   return jax.default_backend() == "gpu"
 
 
+def _inv_box_tuple_pallas(box_spec: tuple[Array, ...] | None) -> tuple[Array, ...] | None:
+  """Precompute reciprocal box lengths once per CTA to avoid per-call PBC divisions."""
+  if box_spec is None:
+    return None
+  dtype = box_spec[0].dtype
+  zero = jnp.asarray(0.0, dtype=dtype)
+  one = jnp.asarray(1.0, dtype=dtype)
+  if len(box_spec) == 3:
+    bx, by, bz = box_spec
+    return (
+      jnp.where(bx > zero, one / jnp.where(bx > zero, bx, one), zero),
+      jnp.where(by > zero, one / jnp.where(by > zero, by, one), zero),
+      jnp.where(bz > zero, one / jnp.where(bz > zero, bz, one), zero),
+    )
+  ax, _bx, by, _cx, _cy, cz = box_spec
+  return (
+    jnp.where(ax > zero, one / jnp.where(ax > zero, ax, one), zero),
+    jnp.where(by > zero, one / jnp.where(by > zero, by, one), zero),
+    jnp.where(cz > zero, one / jnp.where(cz > zero, cz, one), zero),
+  )
+
+
 def _wrap_vec3_std(
   rx: Array,
   ry: Array,
   rz: Array,
   box_spec: tuple[Array, ...] | None,
+  inv_box_spec: tuple[Array, ...] | None = None,
 ) -> tuple[Array, Array, Array]:
   """Wrap ``(rx, ry, rz)`` into orthorhombic ``(Lx, Ly, Lz)`` or triclinic ``(ax, bx, by, cx, cy, cz)`` brick."""
   if box_spec is None:
     return (rx, ry, rz)
-  if len(box_spec) == 3:
-    return (jnp.mod(rx, box_spec[0]), jnp.mod(ry, box_spec[1]), jnp.mod(rz, box_spec[2]))
-  ax, bx, by, cx, cy, cz = box_spec
   dtype = rx.dtype
   zero = jnp.asarray(0.0, dtype=dtype)
   one = jnp.asarray(1.0, dtype=dtype)
-  nz = jnp.where(cz > zero, jnp.floor(rz / jnp.where(cz > zero, cz, one)), zero)
+  if len(box_spec) == 3:
+    lx, ly, lz = box_spec
+    if inv_box_spec is not None:
+      ilx, ily, ilz = inv_box_spec
+
+      def _wrap_ortho(r: Array, L: Array, inv_L: Array) -> Array:
+        w = r - jnp.floor(r * inv_L) * L
+        w = jnp.where(w >= L, w - L, w)
+        w = jnp.where(w < zero, w + L, w)
+        return jnp.where(L > zero, w, r)
+
+      return (_wrap_ortho(rx, lx, ilx), _wrap_ortho(ry, ly, ily), _wrap_ortho(rz, lz, ilz))
+    return (jnp.mod(rx, lx), jnp.mod(ry, ly), jnp.mod(rz, lz))
+  ax, bx, by, cx, cy, cz = box_spec
+  if inv_box_spec is not None:
+    inv_ax, inv_by, inv_cz = inv_box_spec
+    nz = jnp.where(cz > zero, jnp.floor(rz * inv_cz), zero)
+  else:
+    nz = jnp.where(cz > zero, jnp.floor(rz / jnp.where(cz > zero, cz, one)), zero)
   rx = rx - nz * cx
   ry = ry - nz * cy
   rz = rz - nz * cz
-  ny = jnp.where(by > zero, jnp.floor(ry / jnp.where(by > zero, by, one)), zero)
+  if inv_box_spec is not None:
+    ny = jnp.where(by > zero, jnp.floor(ry * inv_by), zero)
+  else:
+    ny = jnp.where(by > zero, jnp.floor(ry / jnp.where(by > zero, by, one)), zero)
   rx = rx - ny * bx
   ry = ry - ny * by
-  nx = jnp.where(ax > zero, jnp.floor(rx / jnp.where(ax > zero, ax, one)), zero)
+  if inv_box_spec is not None:
+    nx = jnp.where(ax > zero, jnp.floor(rx * inv_ax), zero)
+  else:
+    nx = jnp.where(ax > zero, jnp.floor(rx / jnp.where(ax > zero, ax, one)), zero)
   rx = rx - nx * ax
   return (rx, ry, rz)
 
@@ -1257,6 +1301,7 @@ def _min_image_vec3_std(
   dy: Array,
   dz: Array,
   box_spec: tuple[Array, ...] | None,
+  inv_box_spec: tuple[Array, ...] | None = None,
 ) -> tuple[Array, Array, Array]:
   """Minimum-image displacement for orthorhombic ``(Lx, Ly, Lz)`` or reduced triclinic ``(ax, bx, by, cx, cy, cz)``."""
   if box_spec is None:
@@ -1266,19 +1311,35 @@ def _min_image_vec3_std(
   one = jnp.asarray(1.0, dtype=dtype)
   if len(box_spec) == 3:
     bx, by, bz = box_spec
-    nx = jnp.where(bx > zero, _PBC_ROUND_FN(dx / jnp.where(bx > zero, bx, one)), zero)
-    ny = jnp.where(by > zero, _PBC_ROUND_FN(dy / jnp.where(by > zero, by, one)), zero)
-    nz = jnp.where(bz > zero, _PBC_ROUND_FN(dz / jnp.where(bz > zero, bz, one)), zero)
+    if inv_box_spec is not None:
+      ibx, iby, ibz = inv_box_spec
+      nx = jnp.where(bx > zero, _PBC_ROUND_FN(dx * ibx), zero)
+      ny = jnp.where(by > zero, _PBC_ROUND_FN(dy * iby), zero)
+      nz = jnp.where(bz > zero, _PBC_ROUND_FN(dz * ibz), zero)
+    else:
+      nx = jnp.where(bx > zero, _PBC_ROUND_FN(dx / jnp.where(bx > zero, bx, one)), zero)
+      ny = jnp.where(by > zero, _PBC_ROUND_FN(dy / jnp.where(by > zero, by, one)), zero)
+      nz = jnp.where(bz > zero, _PBC_ROUND_FN(dz / jnp.where(bz > zero, bz, one)), zero)
     return (dx - nx * bx, dy - ny * by, dz - nz * bz)
   ax, bx, by, cx, cy, cz = box_spec
-  nz = jnp.where(cz > zero, _PBC_ROUND_FN(dz / jnp.where(cz > zero, cz, one)), zero)
+  if inv_box_spec is not None:
+    inv_ax, inv_by, inv_cz = inv_box_spec
+    nz = jnp.where(cz > zero, _PBC_ROUND_FN(dz * inv_cz), zero)
+  else:
+    nz = jnp.where(cz > zero, _PBC_ROUND_FN(dz / jnp.where(cz > zero, cz, one)), zero)
   dx = dx - nz * cx
   dy = dy - nz * cy
   dz = dz - nz * cz
-  ny = jnp.where(by > zero, _PBC_ROUND_FN(dy / jnp.where(by > zero, by, one)), zero)
+  if inv_box_spec is not None:
+    ny = jnp.where(by > zero, _PBC_ROUND_FN(dy * inv_by), zero)
+  else:
+    ny = jnp.where(by > zero, _PBC_ROUND_FN(dy / jnp.where(by > zero, by, one)), zero)
   dx = dx - ny * bx
   dy = dy - ny * by
-  nx = jnp.where(ax > zero, _PBC_ROUND_FN(dx / jnp.where(ax > zero, ax, one)), zero)
+  if inv_box_spec is not None:
+    nx = jnp.where(ax > zero, _PBC_ROUND_FN(dx * inv_ax), zero)
+  else:
+    nx = jnp.where(ax > zero, _PBC_ROUND_FN(dx / jnp.where(ax > zero, ax, one)), zero)
   dx = dx - nx * ax
   return (dx, dy, dz)
 
@@ -1395,9 +1456,10 @@ def _settle_water_vec3(
   n33 = lam_max - sxx - syy
 
   q_denom = jnp.maximum(q_val, jnp.asarray(1e-12, dtype=w_dtype))
-  cx = cr_x / q_denom
-  cy = cr_y / q_denom
-  cz = cr_z / q_denom
+  inv_q = one / q_denom
+  cx = cr_x * inv_q
+  cy = cr_y * inv_q
+  cz = cr_z * inv_q
   has_q = q_val > jnp.asarray(1e-12, dtype=w_dtype)
 
   p2_00 = jnp.where(has_q, one + cz, one)
@@ -1564,16 +1626,20 @@ def _cholesky_upper_solve_3x3_vec3(
 ) -> tuple[Array, Array, Array]:
   """Solve L^T * omega = r where L * L^T = I on vector lanes."""
   dtype = Ixx.dtype
+  one = jnp.asarray(1.0, dtype=dtype)
   eps = jnp.asarray(1e-30, dtype=dtype)
   l00 = jnp.sqrt(jnp.maximum(Ixx, eps))
-  l10 = Ixy / l00
-  l20 = Ixz / l00
+  inv_l00 = one / l00
+  l10 = Ixy * inv_l00
+  l20 = Ixz * inv_l00
   l11 = jnp.sqrt(jnp.maximum(Iyy - l10 * l10, eps))
-  l21 = (Iyz - l20 * l10) / l11
+  inv_l11 = one / l11
+  l21 = (Iyz - l20 * l10) * inv_l11
   l22 = jnp.sqrt(jnp.maximum(Izz - l20 * l20 - l21 * l21, eps))
-  x2 = rz / l22
-  x1 = (ry - l21 * x2) / l11
-  x0 = (rx - l10 * x1 - l20 * x2) / l00
+  inv_l22 = one / l22
+  x2 = rz * inv_l22
+  x1 = (ry - l21 * x2) * inv_l11
+  x0 = (rx - l10 * x1 - l20 * x2) * inv_l00
   return x0, x1, x2
 
 
@@ -1630,6 +1696,7 @@ def _r_step_and_am_vec3(  # noqa: PLR0913
   box_xyz: tuple[Array, ...] | None,
   has_box: bool,
   use_f32_math: bool = False,
+  inv_half_dt_in: Array | None = None,
 ) -> tuple[tuple[Array, Array, Array], tuple[Array, Array, Array], tuple[Array, Array, Array]]:
   """In-register R-step momentum impulse + angular momentum restoration for a water block."""
   dtype = r_con_O[0].dtype
@@ -1639,7 +1706,7 @@ def _r_step_and_am_vec3(  # noqa: PLR0913
   inv_m_tot_d = jnp.asarray(1.0 / (mass_oxygen + 2.0 * mass_hydrogen), dtype=dtype)
   m_O = jnp.asarray(mass_oxygen, dtype=w_dtype)
   m_H = jnp.asarray(mass_hydrogen, dtype=w_dtype)
-  inv_half_dt = jnp.asarray(1.0, dtype=w_dtype) / half_dt.astype(w_dtype)
+  inv_half_dt_d = inv_half_dt_in if inv_half_dt_in is not None else (jnp.asarray(1.0, dtype=dtype) / half_dt)
 
   def _disp3(a, b):
     dx, dy, dz = a[0] - b[0], a[1] - b[1], a[2] - b[2]
@@ -1650,20 +1717,32 @@ def _r_step_and_am_vec3(  # noqa: PLR0913
   dxO_d = _disp3(r_con_O, r_unc_O)
   dxH1_d = _disp3(r_con_H1, r_unc_H1)
   dxH2_d = _disp3(r_con_H2, r_unc_H2)
-  dxO = (dxO_d[0].astype(w_dtype), dxO_d[1].astype(w_dtype), dxO_d[2].astype(w_dtype))
-  dxH1 = (dxH1_d[0].astype(w_dtype), dxH1_d[1].astype(w_dtype), dxH1_d[2].astype(w_dtype))
-  dxH2 = (dxH2_d[0].astype(w_dtype), dxH2_d[1].astype(w_dtype), dxH2_d[2].astype(w_dtype))
 
-  cO = mO_state.astype(w_dtype) * inv_half_dt
-  cH1 = mH1_state.astype(w_dtype) * inv_half_dt
-  cH2 = mH2_state.astype(w_dtype) * inv_half_dt
+  cO_d = mO_state * inv_half_dt_d
+  cH1_d = mH1_state * inv_half_dt_d
+  cH2_d = mH2_state * inv_half_dt_d
+  p_r_O_d = (
+    p_pre_O[0] + cO_d * dxO_d[0],
+    p_pre_O[1] + cO_d * dxO_d[1],
+    p_pre_O[2] + cO_d * dxO_d[2],
+  )
+  p_r_H1_d = (
+    p_pre_H1[0] + cH1_d * dxH1_d[0],
+    p_pre_H1[1] + cH1_d * dxH1_d[1],
+    p_pre_H1[2] + cH1_d * dxH1_d[2],
+  )
+  p_r_H2_d = (
+    p_pre_H2[0] + cH2_d * dxH2_d[0],
+    p_pre_H2[1] + cH2_d * dxH2_d[1],
+    p_pre_H2[2] + cH2_d * dxH2_d[2],
+  )
+
   p_pre_O_w = (p_pre_O[0].astype(w_dtype), p_pre_O[1].astype(w_dtype), p_pre_O[2].astype(w_dtype))
   p_pre_H1_w = (p_pre_H1[0].astype(w_dtype), p_pre_H1[1].astype(w_dtype), p_pre_H1[2].astype(w_dtype))
   p_pre_H2_w = (p_pre_H2[0].astype(w_dtype), p_pre_H2[1].astype(w_dtype), p_pre_H2[2].astype(w_dtype))
-
-  p_r_O = (p_pre_O_w[0] + cO * dxO[0], p_pre_O_w[1] + cO * dxO[1], p_pre_O_w[2] + cO * dxO[2])
-  p_r_H1 = (p_pre_H1_w[0] + cH1 * dxH1[0], p_pre_H1_w[1] + cH1 * dxH1[1], p_pre_H1_w[2] + cH1 * dxH1[2])
-  p_r_H2 = (p_pre_H2_w[0] + cH2 * dxH2[0], p_pre_H2_w[1] + cH2 * dxH2[1], p_pre_H2_w[2] + cH2 * dxH2[2])
+  p_r_O = (p_r_O_d[0].astype(w_dtype), p_r_O_d[1].astype(w_dtype), p_r_O_d[2].astype(w_dtype))
+  p_r_H1 = (p_r_H1_d[0].astype(w_dtype), p_r_H1_d[1].astype(w_dtype), p_r_H1_d[2].astype(w_dtype))
+  p_r_H2 = (p_r_H2_d[0].astype(w_dtype), p_r_H2_d[1].astype(w_dtype), p_r_H2_d[2].astype(w_dtype))
 
   # Unwrap H_unc relative to O_unc for L_target
   if has_box and box_xyz is not None:
@@ -1714,19 +1793,19 @@ def _r_step_and_am_vec3(  # noqa: PLR0913
   w_dH2 = _cross_vec3(omega, dH2_c)
 
   p_out_O = (
-    (p_r_O[0] + m_O * w_dO[0]).astype(dtype),
-    (p_r_O[1] + m_O * w_dO[1]).astype(dtype),
-    (p_r_O[2] + m_O * w_dO[2]).astype(dtype),
+    p_r_O_d[0] + (m_O * w_dO[0]).astype(dtype),
+    p_r_O_d[1] + (m_O * w_dO[1]).astype(dtype),
+    p_r_O_d[2] + (m_O * w_dO[2]).astype(dtype),
   )
   p_out_H1 = (
-    (p_r_H1[0] + m_H * w_dH1[0]).astype(dtype),
-    (p_r_H1[1] + m_H * w_dH1[1]).astype(dtype),
-    (p_r_H1[2] + m_H * w_dH1[2]).astype(dtype),
+    p_r_H1_d[0] + (m_H * w_dH1[0]).astype(dtype),
+    p_r_H1_d[1] + (m_H * w_dH1[1]).astype(dtype),
+    p_r_H1_d[2] + (m_H * w_dH1[2]).astype(dtype),
   )
   p_out_H2 = (
-    (p_r_H2[0] + m_H * w_dH2[0]).astype(dtype),
-    (p_r_H2[1] + m_H * w_dH2[1]).astype(dtype),
-    (p_r_H2[2] + m_H * w_dH2[2]).astype(dtype),
+    p_r_H2_d[0] + (m_H * w_dH2[0]).astype(dtype),
+    p_r_H2_d[1] + (m_H * w_dH2[1]).astype(dtype),
+    p_r_H2_d[2] + (m_H * w_dH2[2]).astype(dtype),
   )
   return p_out_O, p_out_H1, p_out_H2
 
@@ -1751,6 +1830,7 @@ def _water_o_step_vec3(  # noqa: PLR0913
   c2: Array,
   kT_val: Array,
   use_f32_math: bool = False,
+  skip_noise: bool = False,
 ) -> tuple[tuple[Array, Array, Array], tuple[Array, Array, Array], tuple[Array, Array, Array]]:
   """In-register 6D rigid-body Ornstein-Uhlenbeck step for a block of waters."""
   dtype = rO[0].dtype
@@ -1777,6 +1857,7 @@ def _water_o_step_vec3(  # noqa: PLR0913
   c1_w = c1.astype(w_dtype)
   c2_w = c2.astype(w_dtype)
   kT_w = kT_val.astype(w_dtype)
+  zero_w = jnp.asarray(0.0, dtype=w_dtype)
 
   Ixx, Iyy, Izz, Ixy, Ixz, Iyz = _inertia_tensor_vec3(dO, dH1, dH2, mO_w, mH1_w, mH2_w)
   reg = jnp.asarray(1e-12, dtype=w_dtype) * ((Ixx + Iyy + Izz) / jnp.asarray(3.0, dtype=w_dtype) + jnp.asarray(1.0, dtype=w_dtype))
@@ -1803,39 +1884,65 @@ def _water_o_step_vec3(  # noqa: PLR0913
   pH1_rig = (mH1_w * (v_com_x + wp_dH1[0]), mH1_w * (v_com_y + wp_dH1[1]), mH1_w * (v_com_z + wp_dH1[2]))
   pH2_rig = (mH2_w * (v_com_x + wp_dH2[0]), mH2_w * (v_com_y + wp_dH2[1]), mH2_w * (v_com_z + wp_dH2[2]))
 
-  sqrt_kT = jnp.sqrt(jnp.maximum(kT_w, jnp.asarray(0.0, dtype=w_dtype)))
-  scale_tr = sqrt_kT * jnp.sqrt(inv_msum)
-  xi_x, xi_y, xi_z = z0.astype(w_dtype) * scale_tr, z1.astype(w_dtype) * scale_tr, z2.astype(w_dtype) * scale_tr
+  def _no_noise(_):
+    return (
+      (
+        (c1_w * pO_rig[0]).astype(dtype),
+        (c1_w * pO_rig[1]).astype(dtype),
+        (c1_w * pO_rig[2]).astype(dtype),
+      ),
+      (
+        (c1_w * pH1_rig[0]).astype(dtype),
+        (c1_w * pH1_rig[1]).astype(dtype),
+        (c1_w * pH1_rig[2]).astype(dtype),
+      ),
+      (
+        (c1_w * pH2_rig[0]).astype(dtype),
+        (c1_w * pH2_rig[1]).astype(dtype),
+        (c1_w * pH2_rig[2]).astype(dtype),
+      ),
+    )
 
-  wn_x, wn_y, wn_z = _cholesky_upper_solve_3x3_vec3(
-    Ixx_r, Iyy_r, Izz_r, Ixy, Ixz, Iyz,
-    sqrt_kT * z3.astype(w_dtype), sqrt_kT * z4.astype(w_dtype), sqrt_kT * z5.astype(w_dtype),
-  )
-  wn = (wn_x, wn_y, wn_z)
-  wn_dO = _cross_vec3(wn, dO)
-  wn_dH1 = _cross_vec3(wn, dH1)
-  wn_dH2 = _cross_vec3(wn, dH2)
+  if skip_noise:
+    return _no_noise(None)
 
-  nO = (mO_w * (xi_x + wn_dO[0]), mO_w * (xi_y + wn_dO[1]), mO_w * (xi_z + wn_dO[2]))
-  nH1 = (mH1_w * (xi_x + wn_dH1[0]), mH1_w * (xi_y + wn_dH1[1]), mH1_w * (xi_z + wn_dH1[2]))
-  nH2 = (mH2_w * (xi_x + wn_dH2[0]), mH2_w * (xi_y + wn_dH2[1]), mH2_w * (xi_z + wn_dH2[2]))
+  def _with_noise(_):
+    sqrt_kT = jnp.sqrt(jnp.maximum(kT_w, zero_w))
+    scale_tr = sqrt_kT * jnp.sqrt(inv_msum)
+    xi_x, xi_y, xi_z = z0.astype(w_dtype) * scale_tr, z1.astype(w_dtype) * scale_tr, z2.astype(w_dtype) * scale_tr
 
-  out_O = (
-    (c1_w * pO_rig[0] + c2_w * nO[0]).astype(dtype),
-    (c1_w * pO_rig[1] + c2_w * nO[1]).astype(dtype),
-    (c1_w * pO_rig[2] + c2_w * nO[2]).astype(dtype),
-  )
-  out_H1 = (
-    (c1_w * pH1_rig[0] + c2_w * nH1[0]).astype(dtype),
-    (c1_w * pH1_rig[1] + c2_w * nH1[1]).astype(dtype),
-    (c1_w * pH1_rig[2] + c2_w * nH1[2]).astype(dtype),
-  )
-  out_H2 = (
-    (c1_w * pH2_rig[0] + c2_w * nH2[0]).astype(dtype),
-    (c1_w * pH2_rig[1] + c2_w * nH2[1]).astype(dtype),
-    (c1_w * pH2_rig[2] + c2_w * nH2[2]).astype(dtype),
-  )
-  return out_O, out_H1, out_H2
+    wn_x, wn_y, wn_z = _cholesky_upper_solve_3x3_vec3(
+      Ixx_r, Iyy_r, Izz_r, Ixy, Ixz, Iyz,
+      sqrt_kT * z3.astype(w_dtype), sqrt_kT * z4.astype(w_dtype), sqrt_kT * z5.astype(w_dtype),
+    )
+    wn = (wn_x, wn_y, wn_z)
+    wn_dO = _cross_vec3(wn, dO)
+    wn_dH1 = _cross_vec3(wn, dH1)
+    wn_dH2 = _cross_vec3(wn, dH2)
+
+    nO = (mO_w * (xi_x + wn_dO[0]), mO_w * (xi_y + wn_dO[1]), mO_w * (xi_z + wn_dO[2]))
+    nH1 = (mH1_w * (xi_x + wn_dH1[0]), mH1_w * (xi_y + wn_dH1[1]), mH1_w * (xi_z + wn_dH1[2]))
+    nH2 = (mH2_w * (xi_x + wn_dH2[0]), mH2_w * (xi_y + wn_dH2[1]), mH2_w * (xi_z + wn_dH2[2]))
+
+    out_O = (
+      (c1_w * pO_rig[0] + c2_w * nO[0]).astype(dtype),
+      (c1_w * pO_rig[1] + c2_w * nO[1]).astype(dtype),
+      (c1_w * pO_rig[2] + c2_w * nO[2]).astype(dtype),
+    )
+    out_H1 = (
+      (c1_w * pH1_rig[0] + c2_w * nH1[0]).astype(dtype),
+      (c1_w * pH1_rig[1] + c2_w * nH1[1]).astype(dtype),
+      (c1_w * pH1_rig[2] + c2_w * nH1[2]).astype(dtype),
+    )
+    out_H2 = (
+      (c1_w * pH2_rig[0] + c2_w * nH2[0]).astype(dtype),
+      (c1_w * pH2_rig[1] + c2_w * nH2[1]).astype(dtype),
+      (c1_w * pH2_rig[2] + c2_w * nH2[2]).astype(dtype),
+    )
+    return out_O, out_H1, out_H2
+
+  kT_pred = (kT_w > zero_w) if getattr(kT_w, "ndim", 0) == 0 else jnp.any(kT_w > zero_w)
+  return jax.lax.cond(kT_pred, _with_noise, _no_noise, None)
 
 
 def _settle_vel_and_am_vec3(
@@ -2205,12 +2312,15 @@ def _rattle_shake_cluster_vec3(
   v_slot: list[Array],
   n_iters: int = 8,
   use_f32_math: bool = False,
+  n_f64_polish: int = 0,
 ) -> tuple[tuple[Array, Array, Array], list[tuple[Array, Array, Array]]]:
   """Coupled in-register SHAKE position projection for a heavy-atom star cluster (X, H0..H3)."""
   dtype = r_unc_X[0].dtype
+  use_hybrid = use_f32_math and (dtype == jnp.float64) and (n_f64_polish > 0) and (n_iters > n_f64_polish)
   w_dtype = jnp.float32 if (use_f32_math and dtype == jnp.float64) else dtype
   zero_d = jnp.asarray(0.0, dtype=dtype)
   zero = jnp.asarray(0.0, dtype=w_dtype)
+  one_w = jnp.asarray(1.0, dtype=w_dtype)
   r0_w = r_unc_X[0].astype(w_dtype)
   zero_vec = r0_w - r0_w
   two = jnp.asarray(2.0, dtype=w_dtype)
@@ -2218,12 +2328,16 @@ def _rattle_shake_cluster_vec3(
 
   dxX_x, dxX_y, dxX_z = zero_vec, zero_vec, zero_vec
   dxH = [(zero_vec, zero_vec, zero_vec) for _ in range(4)]
-  ab_u = [
+  ab_u_d = [
     (
-      (r_unc_H[k][0] - r_unc_X[0]).astype(w_dtype),
-      (r_unc_H[k][1] - r_unc_X[1]).astype(w_dtype),
-      (r_unc_H[k][2] - r_unc_X[2]).astype(w_dtype),
+      r_unc_H[k][0] - r_unc_X[0],
+      r_unc_H[k][1] - r_unc_X[1],
+      r_unc_H[k][2] - r_unc_X[2],
     )
+    for k in range(4)
+  ]
+  ab_u = [
+    (ab_u_d[k][0].astype(w_dtype), ab_u_d[k][1].astype(w_dtype), ab_u_d[k][2].astype(w_dtype))
     for k in range(4)
   ]
   ab0 = [
@@ -2237,35 +2351,69 @@ def _rattle_shake_cluster_vec3(
   imX = inv_mX.astype(w_dtype)
   imH = [inv_mH[k].astype(w_dtype) for k in range(4)]
   dsq = [d_sq[k].astype(w_dtype) for k in range(4)]
+  inv_two_imm = [one_w / (two * (imX + imH[k])) for k in range(4)]
+
+  def _shake_step(dxX_x_c, dxX_y_c, dxX_z_c, dxH_next, ab_u_s, ab0_s, imX_s, imH_s, dsq_s, inv2_s, zero_s, eps_s):
+    one_s = jnp.asarray(1.0, dtype=zero_s.dtype)
+    for k in range(4):
+      vk = v_slot[k]
+      ab_x = ab_u_s[k][0] + dxH_next[k][0] - dxX_x_c
+      ab_y = ab_u_s[k][1] + dxH_next[k][1] - dxX_y_c
+      ab_z = ab_u_s[k][2] + dxH_next[k][2] - dxX_z_c
+      dist_sq = ab_x * ab_x + ab_y * ab_y + ab_z * ab_z
+      dot = ab_x * ab0_s[k][0] + ab_y * ab0_s[k][1] + ab_z * ab0_s[k][2]
+      ok = vk & (jnp.abs(dot) > eps_s)
+      lam = jnp.where(ok, (dsq_s[k] - dist_sq) * inv2_s[k] / jnp.where(ok, dot, one_s), zero_s)
+      cX_k = lam * imX_s
+      cH_k = lam * imH_s[k]
+      dxX_x_c = dxX_x_c - cX_k * ab0_s[k][0]
+      dxX_y_c = dxX_y_c - cX_k * ab0_s[k][1]
+      dxX_z_c = dxX_z_c - cX_k * ab0_s[k][2]
+      dxH_next[k] = (
+        dxH_next[k][0] + cH_k * ab0_s[k][0],
+        dxH_next[k][1] + cH_k * ab0_s[k][1],
+        dxH_next[k][2] + cH_k * ab0_s[k][2],
+      )
+    return dxX_x_c, dxX_y_c, dxX_z_c, dxH_next
 
   def _shake_iter(_i, carry):
     dxX_x_c, dxX_y_c, dxX_z_c, dxH_c = carry
-    dxH_next = list(dxH_c)
-    for k in range(4):
-      vk = v_slot[k]
-      ab_x = ab_u[k][0] + dxH_next[k][0] - dxX_x_c
-      ab_y = ab_u[k][1] + dxH_next[k][1] - dxX_y_c
-      ab_z = ab_u[k][2] + dxH_next[k][2] - dxX_z_c
-      dist_sq = ab_x * ab_x + ab_y * ab_y + ab_z * ab_z
-      dot = ab_x * ab0[k][0] + ab_y * ab0[k][1] + ab_z * ab0[k][2]
-      denom = two * (imX + imH[k]) * dot
-      ok = vk & (jnp.abs(denom) > eps)
-      lam = jnp.where(ok, (dsq[k] - dist_sq) / jnp.where(ok, denom, two), zero)
-      cX_k = lam * imX
-      cH_k = lam * imH[k]
-      dxX_x_c = dxX_x_c - cX_k * ab0[k][0]
-      dxX_y_c = dxX_y_c - cX_k * ab0[k][1]
-      dxX_z_c = dxX_z_c - cX_k * ab0[k][2]
-      dxH_next[k] = (
-        dxH_next[k][0] + cH_k * ab0[k][0],
-        dxH_next[k][1] + cH_k * ab0[k][1],
-        dxH_next[k][2] + cH_k * ab0[k][2],
-      )
-    return (dxX_x_c, dxX_y_c, dxX_z_c, tuple(dxH_next))
+    dxX_x_n, dxX_y_n, dxX_z_n, dxH_next = _shake_step(
+      dxX_x_c, dxX_y_c, dxX_z_c, list(dxH_c), ab_u, ab0, imX, imH, dsq, inv_two_imm, zero, eps
+    )
+    return (dxX_x_n, dxX_y_n, dxX_z_n, tuple(dxH_next))
 
+  n_loop = (n_iters - n_f64_polish) if use_hybrid else n_iters
   dxX_x, dxX_y, dxX_z, dxH_t = jax.lax.fori_loop(
-    jnp.int32(0), jnp.int32(n_iters), _shake_iter, (dxX_x, dxX_y, dxX_z, tuple(dxH))
+    jnp.int32(0), jnp.int32(n_loop), _shake_iter, (dxX_x, dxX_y, dxX_z, tuple(dxH))
   )
+  if use_hybrid:
+    # Quadratic Newton-SHAKE polishing in float64 from float32 warm start -> ~1e-14 A bond accuracy.
+    two_d = jnp.asarray(2.0, dtype=dtype)
+    eps_d = jnp.asarray(1e-12, dtype=dtype)
+    one_d = jnp.asarray(1.0, dtype=dtype)
+    inv_two_imm_d = [one_d / (two_d * (inv_mX + inv_mH[k])) for k in range(4)]
+    dxX_x_d, dxX_y_d, dxX_z_d = dxX_x.astype(dtype), dxX_y.astype(dtype), dxX_z.astype(dtype)
+    dxH_d = [(dxH_t[k][0].astype(dtype), dxH_t[k][1].astype(dtype), dxH_t[k][2].astype(dtype)) for k in range(4)]
+    for _ in range(n_f64_polish):
+      dxX_x_d, dxX_y_d, dxX_z_d, dxH_d = _shake_step(
+        dxX_x_d, dxX_y_d, dxX_z_d, dxH_d, ab_u_d, ab_ref, inv_mX, inv_mH, d_sq, inv_two_imm_d, zero_d, eps_d
+      )
+    rX_out = (
+      r_unc_X[0] + dxX_x_d,
+      r_unc_X[1] + dxX_y_d,
+      r_unc_X[2] + dxX_z_d,
+    )
+    rH_out = [
+      (
+        r_unc_H[k][0] + jnp.where(v_slot[k], dxH_d[k][0], zero_d),
+        r_unc_H[k][1] + jnp.where(v_slot[k], dxH_d[k][1], zero_d),
+        r_unc_H[k][2] + jnp.where(v_slot[k], dxH_d[k][2], zero_d),
+      )
+      for k in range(4)
+    ]
+    return rX_out, rH_out
+
   dxH = list(dxH_t)
 
   rX_out = (
@@ -2293,9 +2441,11 @@ def _rattle_vel_cluster_vec3(
   v_slot: list[Array],
   n_iters: int = 8,
   use_f32_math: bool = False,
+  n_f64_polish: int = 0,
 ) -> tuple[tuple[Array, Array, Array], list[tuple[Array, Array, Array]]]:
   """Coupled in-register RATTLE velocity projection for a heavy-atom star cluster (X, H0..H3)."""
   dtype = pX[0].dtype
+  use_hybrid = use_f32_math and (dtype == jnp.float64) and (n_f64_polish > 0) and (n_iters > n_f64_polish)
   w_dtype = jnp.float32 if (use_f32_math and dtype == jnp.float64) else dtype
   zero = jnp.asarray(0.0, dtype=w_dtype)
   one = jnp.asarray(1.0, dtype=w_dtype)
@@ -2307,20 +2457,40 @@ def _rattle_vel_cluster_vec3(
   imX = inv_mX.astype(w_dtype)
   imH = [inv_mH[k].astype(w_dtype) for k in range(4)]
 
-  def _vel_iter(_i, carry):
-    pX_x_c, pX_y_c, pX_z_c, pH_c = carry
-    pH_next = list(pH_c)
+  if use_hybrid:
+    zero_d = jnp.asarray(0.0, dtype=dtype)
+    one_d = jnp.asarray(1.0, dtype=dtype)
+    eps_d = jnp.asarray(1e-12, dtype=dtype)
+    inv_denom_d = []
+    ok_list = []
     for k in range(4):
-      vk = v_slot[k]
+      ab_x_d, ab_y_d, ab_z_d = ab_cur[k]
+      ab_sq_d = ab_x_d * ab_x_d + ab_y_d * ab_y_d + ab_z_d * ab_z_d
+      denom_d = (inv_mX + inv_mH[k]) * jnp.maximum(ab_sq_d, eps_d)
+      ok_k = v_slot[k] & (denom_d > eps_d)
+      ok_list.append(ok_k)
+      inv_denom_d.append(jnp.where(ok_k, one_d / jnp.where(ok_k, denom_d, one_d), zero_d))
+    inv_denom_w = [inv_denom_d[k].astype(w_dtype) for k in range(4)]
+  else:
+    inv_denom_d = []
+    inv_denom_w = []
+    ok_list = []
+    for k in range(4):
       ab_x, ab_y, ab_z = ab_w[k]
-      vx_rel = pH_next[k][0] * imH[k] - pX_x_c * imX
-      vy_rel = pH_next[k][1] * imH[k] - pX_y_c * imX
-      vz_rel = pH_next[k][2] * imH[k] - pX_z_c * imX
-      dot_v = vx_rel * ab_x + vy_rel * ab_y + vz_rel * ab_z
       ab_sq = ab_x * ab_x + ab_y * ab_y + ab_z * ab_z
       denom = (imX + imH[k]) * jnp.maximum(ab_sq, eps)
-      ok = vk & (denom > eps)
-      mu = jnp.where(ok, (zero - dot_v) / jnp.where(ok, denom, one), zero)
+      ok_k = v_slot[k] & (denom > eps)
+      ok_list.append(ok_k)
+      inv_denom_w.append(jnp.where(ok_k, one / jnp.where(ok_k, denom, one), zero))
+
+  def _vel_step(pX_x_c, pX_y_c, pX_z_c, pH_next, ab_s, imX_s, imH_s, inv_den_s, zero_s):
+    for k in range(4):
+      ab_x, ab_y, ab_z = ab_s[k]
+      vx_rel = pH_next[k][0] * imH_s[k] - pX_x_c * imX_s
+      vy_rel = pH_next[k][1] * imH_s[k] - pX_y_c * imX_s
+      vz_rel = pH_next[k][2] * imH_s[k] - pX_z_c * imX_s
+      dot_v = vx_rel * ab_x + vy_rel * ab_y + vz_rel * ab_z
+      mu = jnp.where(ok_list[k], (zero_s - dot_v) * inv_den_s[k], zero_s)
       pX_x_c = pX_x_c - mu * ab_x
       pX_y_c = pX_y_c - mu * ab_y
       pX_z_c = pX_z_c - mu * ab_z
@@ -2329,11 +2499,28 @@ def _rattle_vel_cluster_vec3(
         pH_next[k][1] + mu * ab_y,
         pH_next[k][2] + mu * ab_z,
       )
-    return (pX_x_c, pX_y_c, pX_z_c, tuple(pH_next))
+    return pX_x_c, pX_y_c, pX_z_c, pH_next
 
+  def _vel_iter(_i, carry):
+    pX_x_c, pX_y_c, pX_z_c, pH_c = carry
+    pX_x_n, pX_y_n, pX_z_n, pH_next = _vel_step(
+      pX_x_c, pX_y_c, pX_z_c, list(pH_c), ab_w, imX, imH, inv_denom_w, zero
+    )
+    return (pX_x_n, pX_y_n, pX_z_n, tuple(pH_next))
+
+  n_loop = (n_iters - n_f64_polish) if use_hybrid else n_iters
   pX_x, pX_y, pX_z, pH_t = jax.lax.fori_loop(
-    jnp.int32(0), jnp.int32(n_iters), _vel_iter, (pX_x, pX_y, pX_z, tuple(pH_w))
+    jnp.int32(0), jnp.int32(n_loop), _vel_iter, (pX_x, pX_y, pX_z, tuple(pH_w))
   )
+  if use_hybrid:
+    pX_x_d, pX_y_d, pX_z_d = pX_x.astype(dtype), pX_y.astype(dtype), pX_z.astype(dtype)
+    pH_d = [(pH_t[k][0].astype(dtype), pH_t[k][1].astype(dtype), pH_t[k][2].astype(dtype)) for k in range(4)]
+    for _ in range(n_f64_polish):
+      pX_x_d, pX_y_d, pX_z_d, pH_d = _vel_step(
+        pX_x_d, pX_y_d, pX_z_d, pH_d, ab_cur, inv_mX, inv_mH, inv_denom_d, zero_d
+      )
+    return (pX_x_d, pX_y_d, pX_z_d), pH_d
+
   pH_w = list(pH_t)
 
   pX_out = (pX_x.astype(dtype), pX_y.astype(dtype), pX_z.astype(dtype))
@@ -6372,6 +6559,13 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
     and (not use_f64_acc)
     and (os.environ.get("PROLIX_BAOAB_F64_INTERNAL", "0") != "1")
   )
+  # GPU mixed-precision runs O(1 A) local-frame SETTLE/RATTLE internal algebra in float32
+  # while keeping float64 state accumulators, linear impulses, quaternion N-R, and RATTLE polish.
+  use_hybrid_f32_math = (
+    (not interp_eff)
+    and (dtype == jnp.float64)
+    and (os.environ.get("PROLIX_BAOAB_F64_INTERNAL", "0") != "1")
+  )
   w_dtype = jnp.float32 if use_f32_math else dtype
 
   if soa_plan is not None:
@@ -6625,12 +6819,14 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
 
     if has_box and bx_ref is not None:
       box_xyz = _load_box_tuple_pallas(bx_ref, b_id, is_triclinic=eff_tri)
+      inv_box_xyz = _inv_box_tuple_pallas(box_xyz)
     else:
       box_xyz = None
+      inv_box_xyz = None
 
     def _wrap_pos(rx, ry, rz):
       if has_box and box_xyz is not None:
-        return _wrap_vec3_std(rx, ry, rz, box_xyz)
+        return _wrap_vec3_std(rx, ry, rz, box_xyz, inv_box_spec=inv_box_xyz)
       return (rx, ry, rz)
 
     def _f_slot(local_idx, mask_v):
@@ -6662,7 +6858,7 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
     return (
       b_id, base_a, base_m, scratch_slot, m_scratch_slot,
       zero, one, zero_f, zero_w, one_w,
-      kT_val, s0, s1, half_dt, dt_w, half_dt_w, kT_w, c1_w, c2_w, c1, c2, box_xyz,
+      kT_val, s0, s1, half_dt, dt_w, half_dt_w, kT_w, c1_w, c2_w, c1, c2, box_xyz, inv_box_xyz,
       px_ref, py_ref, pz_ref, mx_ref, my_ref, mz_ref,
       px_f32_out_ref, py_f32_out_ref, pz_f32_out_ref,
       px_m_out_ref, py_m_out_ref, pz_m_out_ref,
@@ -6681,7 +6877,7 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
     (
       b_id, base_a, base_m, scratch_slot, m_scratch_slot,
       zero, one, zero_f, zero_w, one_w,
-      _kT_val, s0, s1, _half_dt, dt_w, half_dt_w, kT_w, c1_w, c2_w, _c1, _c2, _box_xyz,
+      _kT_val, s0, s1, _half_dt, dt_w, half_dt_w, kT_w, c1_w, c2_w, _c1, _c2, _box_xyz, _inv_box_xyz,
       px_ref, py_ref, pz_ref, mx_ref, my_ref, mz_ref,
       px_f32_out_ref, py_f32_out_ref, pz_f32_out_ref,
       px_m_out_ref, py_m_out_ref, pz_m_out_ref,
@@ -6809,12 +7005,13 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
     (
       b_id, base_a, _base_m, _scratch_slot, _m_scratch_slot,
       zero, one, zero_f, zero_w, one_w,
-      kT_val, s0, s1, half_dt, _dt_w, half_dt_w, kT_w, c1_w, c2_w, c1, c2, box_xyz,
+      kT_val, s0, s1, half_dt, _dt_w, half_dt_w, kT_w, c1_w, c2_w, c1, c2, box_xyz, inv_box_xyz,
       px_ref, py_ref, pz_ref, mx_ref, my_ref, mz_ref,
       _px_f32_out_ref, _py_f32_out_ref, _pz_f32_out_ref,
       _px_m_out_ref, _py_m_out_ref, _pz_m_out_ref,
       _wrap_pos, _f_slot, _store_pos_mom,
     ) = _common_pre_helpers(in_st, out_st, bx_ref, inv_perm_ref, dt_ref, kT_ref, seed_ref)
+    inv_half_dt = one / jnp.maximum(half_dt, jnp.asarray(1e-30, dtype=dtype))
 
     w_pid = pl.program_id(1)
     base_w = b_id * W_eff
@@ -6864,6 +7061,28 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
       inv_mH1_w = one_w / jnp.maximum(mH1_s.astype(w_dtype), jnp.asarray(1e-30, dtype=w_dtype))
       inv_mH2_w = one_w / jnp.maximum(mH2_s.astype(w_dtype), jnp.asarray(1e-30, dtype=w_dtype))
 
+      # Unwrap H1/H2 relative to r0_O once and run B1/R1/O/R2 in O(1 A) local coordinates,
+      # eliminating 24 intermediate PBC min_image/wrap calls per water.
+      d0_H1_x = r0_H1[0] - r0_O[0]
+      d0_H1_y = r0_H1[1] - r0_O[1]
+      d0_H1_z = r0_H1[2] - r0_O[2]
+      d0_H2_x = r0_H2[0] - r0_O[0]
+      d0_H2_y = r0_H2[1] - r0_O[1]
+      d0_H2_z = r0_H2[2] - r0_O[2]
+      if has_box and box_xyz is not None:
+        d0_H1 = _min_image_vec3_std(
+          d0_H1_x, d0_H1_y, d0_H1_z, box_xyz, inv_box_spec=inv_box_xyz
+        )
+        d0_H2 = _min_image_vec3_std(
+          d0_H2_x, d0_H2_y, d0_H2_z, box_xyz, inv_box_spec=inv_box_xyz
+        )
+      else:
+        d0_H1 = (d0_H1_x, d0_H1_y, d0_H1_z)
+        d0_H2 = (d0_H2_x, d0_H2_y, d0_H2_z)
+      q0_O = (zero, zero, zero)
+      q0_H1 = d0_H1
+      q0_H2 = d0_H2
+
       if fuse_prev_post:
         p_b2_O = (
           p0_O[0] + (half_dt_w * f0_O[0].astype(w_dtype)).astype(dtype),
@@ -6881,9 +7100,9 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
           p0_H2[2] + (half_dt_w * f0_H2[2].astype(w_dtype)).astype(dtype),
         )
         p0_O, p0_H1, p0_H2 = _settle_vel_and_am_vec3(
-          p_b2_O, p_b2_H1, p_b2_H2, r0_O, r0_H1, r0_H2, mO_s, mH1_s, mH2_s, mO_f, mH_f, valid_w,
-          use_f32_math=use_f32_math,
-          box_xyz=box_xyz,
+          p_b2_O, p_b2_H1, p_b2_H2, q0_O, q0_H1, q0_H2, mO_s, mH1_s, mH2_s, mO_f, mH_f, valid_w,
+          use_f32_math=use_hybrid_f32_math,
+          box_xyz=None,
         )
 
       p_pre1_O = (
@@ -6902,36 +7121,37 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
         (p0_H2[2].astype(w_dtype) + half_dt_w * f0_H2[2].astype(w_dtype)).astype(dtype),
       )
 
-      r_unc1_O = _wrap_pos(
-        r0_O[0] + (half_dt_w * p_pre1_O[0].astype(w_dtype) * inv_mO_w).astype(dtype),
-        r0_O[1] + (half_dt_w * p_pre1_O[1].astype(w_dtype) * inv_mO_w).astype(dtype),
-        r0_O[2] + (half_dt_w * p_pre1_O[2].astype(w_dtype) * inv_mO_w).astype(dtype),
+      q_unc1_O = (
+        (half_dt_w * p_pre1_O[0].astype(w_dtype) * inv_mO_w).astype(dtype),
+        (half_dt_w * p_pre1_O[1].astype(w_dtype) * inv_mO_w).astype(dtype),
+        (half_dt_w * p_pre1_O[2].astype(w_dtype) * inv_mO_w).astype(dtype),
       )
-      r_unc1_H1 = _wrap_pos(
-        r0_H1[0] + (half_dt_w * p_pre1_H1[0].astype(w_dtype) * inv_mH1_w).astype(dtype),
-        r0_H1[1] + (half_dt_w * p_pre1_H1[1].astype(w_dtype) * inv_mH1_w).astype(dtype),
-        r0_H1[2] + (half_dt_w * p_pre1_H1[2].astype(w_dtype) * inv_mH1_w).astype(dtype),
+      q_unc1_H1 = (
+        q0_H1[0] + (half_dt_w * p_pre1_H1[0].astype(w_dtype) * inv_mH1_w).astype(dtype),
+        q0_H1[1] + (half_dt_w * p_pre1_H1[1].astype(w_dtype) * inv_mH1_w).astype(dtype),
+        q0_H1[2] + (half_dt_w * p_pre1_H1[2].astype(w_dtype) * inv_mH1_w).astype(dtype),
       )
-      r_unc1_H2 = _wrap_pos(
-        r0_H2[0] + (half_dt_w * p_pre1_H2[0].astype(w_dtype) * inv_mH2_w).astype(dtype),
-        r0_H2[1] + (half_dt_w * p_pre1_H2[1].astype(w_dtype) * inv_mH2_w).astype(dtype),
-        r0_H2[2] + (half_dt_w * p_pre1_H2[2].astype(w_dtype) * inv_mH2_w).astype(dtype),
+      q_unc1_H2 = (
+        q0_H2[0] + (half_dt_w * p_pre1_H2[0].astype(w_dtype) * inv_mH2_w).astype(dtype),
+        q0_H2[1] + (half_dt_w * p_pre1_H2[1].astype(w_dtype) * inv_mH2_w).astype(dtype),
+        q0_H2[2] + (half_dt_w * p_pre1_H2[2].astype(w_dtype) * inv_mH2_w).astype(dtype),
       )
 
-      r_con1_O, r_con1_H1, r_con1_H2 = _settle_water_vec3(
-        r0_O, r0_H1, r0_H2, r_unc1_O, r_unc1_H1, r_unc1_H2,
-        r_OH_f, r_HH_f, mO_f, mH_f, box_xyz, has_box,
-        use_f32_math=use_f32_math,
+      q_con1_O, q_con1_H1, q_con1_H2 = _settle_water_vec3(
+        q0_O, q0_H1, q0_H2, q_unc1_O, q_unc1_H1, q_unc1_H2,
+        r_OH_f, r_HH_f, mO_f, mH_f, None, False,
+        use_f32_math=use_hybrid_f32_math,
       )
       p_mid_O, p_mid_H1, p_mid_H2 = _r_step_and_am_vec3(
-        r_unc1_O, r_unc1_H1, r_unc1_H2, r_con1_O, r_con1_H1, r_con1_H2,
+        q_unc1_O, q_unc1_H1, q_unc1_H2, q_con1_O, q_con1_H1, q_con1_H2,
         p_pre1_O, p_pre1_H1, p_pre1_H2, mO_s, mH1_s, mH2_s,
-        half_dt, mO_f, mH_f, box_xyz, has_box,
-        use_f32_math=use_f32_math,
+        half_dt, mO_f, mH_f, None, False,
+        use_f32_math=use_hybrid_f32_math,
+        inv_half_dt_in=inv_half_dt,
       )
 
       if project_ou_momentum_rigid:
-        z_zero = (r_con1_O[0] - r_con1_O[0]).astype(w_dtype)
+        z_zero = (q_con1_O[0] - q_con1_O[0]).astype(w_dtype)
         if gamma_f == 0.0 or static_zero_kT:
           z0 = z1 = z2 = z3 = z4 = z5 = z_zero
         else:
@@ -6948,9 +7168,10 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
             None,
           )
         p_pre2_O, p_pre2_H1, p_pre2_H2 = _water_o_step_vec3(
-          p_mid_O, p_mid_H1, p_mid_H2, r_con1_O, r_con1_H1, r_con1_H2,
+          p_mid_O, p_mid_H1, p_mid_H2, q_con1_O, q_con1_H1, q_con1_H2,
           mO_s, mH1_s, mH2_s, z0, z1, z2, z3, z4, z5, c1, c2, kT_val,
-          use_f32_math=use_f32_math,
+          use_f32_math=use_hybrid_f32_math,
+          skip_noise=(gamma_f == 0.0 or static_zero_kT),
         )
       else:
         def _zero_w_noise(_):
@@ -7007,33 +7228,56 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
             kT_w > zero_w, _apply_w_noise, _zero_w_noise, None
           )
 
-      r_unc2_O = _wrap_pos(
-        r_con1_O[0] + (half_dt_w * p_pre2_O[0].astype(w_dtype) * inv_mO_w).astype(dtype),
-        r_con1_O[1] + (half_dt_w * p_pre2_O[1].astype(w_dtype) * inv_mO_w).astype(dtype),
-        r_con1_O[2] + (half_dt_w * p_pre2_O[2].astype(w_dtype) * inv_mO_w).astype(dtype),
+      q_unc2_O = (
+        q_con1_O[0] + (half_dt_w * p_pre2_O[0].astype(w_dtype) * inv_mO_w).astype(dtype),
+        q_con1_O[1] + (half_dt_w * p_pre2_O[1].astype(w_dtype) * inv_mO_w).astype(dtype),
+        q_con1_O[2] + (half_dt_w * p_pre2_O[2].astype(w_dtype) * inv_mO_w).astype(dtype),
       )
-      r_unc2_H1 = _wrap_pos(
-        r_con1_H1[0] + (half_dt_w * p_pre2_H1[0].astype(w_dtype) * inv_mH1_w).astype(dtype),
-        r_con1_H1[1] + (half_dt_w * p_pre2_H1[1].astype(w_dtype) * inv_mH1_w).astype(dtype),
-        r_con1_H1[2] + (half_dt_w * p_pre2_H1[2].astype(w_dtype) * inv_mH1_w).astype(dtype),
+      q_unc2_H1 = (
+        q_con1_H1[0] + (half_dt_w * p_pre2_H1[0].astype(w_dtype) * inv_mH1_w).astype(dtype),
+        q_con1_H1[1] + (half_dt_w * p_pre2_H1[1].astype(w_dtype) * inv_mH1_w).astype(dtype),
+        q_con1_H1[2] + (half_dt_w * p_pre2_H1[2].astype(w_dtype) * inv_mH1_w).astype(dtype),
       )
-      r_unc2_H2 = _wrap_pos(
-        r_con1_H2[0] + (half_dt_w * p_pre2_H2[0].astype(w_dtype) * inv_mH2_w).astype(dtype),
-        r_con1_H2[1] + (half_dt_w * p_pre2_H2[1].astype(w_dtype) * inv_mH2_w).astype(dtype),
-        r_con1_H2[2] + (half_dt_w * p_pre2_H2[2].astype(w_dtype) * inv_mH2_w).astype(dtype),
+      q_unc2_H2 = (
+        q_con1_H2[0] + (half_dt_w * p_pre2_H2[0].astype(w_dtype) * inv_mH2_w).astype(dtype),
+        q_con1_H2[1] + (half_dt_w * p_pre2_H2[1].astype(w_dtype) * inv_mH2_w).astype(dtype),
+        q_con1_H2[2] + (half_dt_w * p_pre2_H2[2].astype(w_dtype) * inv_mH2_w).astype(dtype),
       )
 
-      r_con2_O, r_con2_H1, r_con2_H2 = _settle_water_vec3(
-        r_con1_O, r_con1_H1, r_con1_H2, r_unc2_O, r_unc2_H1, r_unc2_H2,
-        r_OH_f, r_HH_f, mO_f, mH_f, box_xyz, has_box,
-        use_f32_math=use_f32_math,
+      q_con2_O, q_con2_H1, q_con2_H2 = _settle_water_vec3(
+        q_con1_O, q_con1_H1, q_con1_H2, q_unc2_O, q_unc2_H1, q_unc2_H2,
+        r_OH_f, r_HH_f, mO_f, mH_f, None, False,
+        use_f32_math=use_hybrid_f32_math,
       )
       p_fin_O, p_fin_H1, p_fin_H2 = _r_step_and_am_vec3(
-        r_unc2_O, r_unc2_H1, r_unc2_H2, r_con2_O, r_con2_H1, r_con2_H2,
+        q_unc2_O, q_unc2_H1, q_unc2_H2, q_con2_O, q_con2_H1, q_con2_H2,
         p_pre2_O, p_pre2_H1, p_pre2_H2, mO_s, mH1_s, mH2_s,
-        half_dt, mO_f, mH_f, box_xyz, has_box,
-        use_f32_math=use_f32_math,
+        half_dt, mO_f, mH_f, None, False,
+        use_f32_math=use_hybrid_f32_math,
+        inv_half_dt_in=inv_half_dt,
       )
+
+      if has_box and box_xyz is not None:
+        r_w_O = _wrap_pos(r0_O[0] + q_unc2_O[0], r0_O[1] + q_unc2_O[1], r0_O[2] + q_unc2_O[2])
+        r_con2_O = (
+          r_w_O[0] + (q_con2_O[0] - q_unc2_O[0]),
+          r_w_O[1] + (q_con2_O[1] - q_unc2_O[1]),
+          r_w_O[2] + (q_con2_O[2] - q_unc2_O[2]),
+        )
+        r_con2_H1 = (
+          r_con2_O[0] + (q_con2_H1[0] - q_con2_O[0]),
+          r_con2_O[1] + (q_con2_H1[1] - q_con2_O[1]),
+          r_con2_O[2] + (q_con2_H1[2] - q_con2_O[2]),
+        )
+        r_con2_H2 = (
+          r_con2_O[0] + (q_con2_H2[0] - q_con2_O[0]),
+          r_con2_O[1] + (q_con2_H2[1] - q_con2_O[1]),
+          r_con2_O[2] + (q_con2_H2[2] - q_con2_O[2]),
+        )
+      else:
+        r_con2_O = (r0_O[0] + q_con2_O[0], r0_O[1] + q_con2_O[1], r0_O[2] + q_con2_O[2])
+        r_con2_H1 = (r0_O[0] + q_con2_H1[0], r0_O[1] + q_con2_H1[1], r0_O[2] + q_con2_H1[2])
+        r_con2_H2 = (r0_O[0] + q_con2_H2[0], r0_O[1] + q_con2_H2[1], r0_O[2] + q_con2_H2[2])
 
       for s_idx, r_v, p_v in (
         (sO, r_con2_O, p_fin_O),
@@ -7062,7 +7306,7 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
     (
       b_id, base_a, _base_m, _scratch_slot, _m_scratch_slot,
       zero, one, zero_f, zero_w, _one_w,
-      _kT_val, s0, s1, half_dt, _dt_w, half_dt_w, kT_w, c1_w, c2_w, _c1, _c2, box_xyz,
+      _kT_val, s0, s1, half_dt, _dt_w, half_dt_w, kT_w, c1_w, c2_w, _c1, _c2, box_xyz, inv_box_xyz,
       px_ref, py_ref, pz_ref, mx_ref, my_ref, mz_ref,
       _px_f32_out_ref, _py_f32_out_ref, _pz_f32_out_ref,
       _px_m_out_ref, _py_m_out_ref, _pz_m_out_ref,
@@ -7129,18 +7373,22 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
       inv_mX = one / jnp.maximum(mX, jnp.asarray(1e-30, dtype=dtype))
       inv_mH = [one / jnp.maximum(mH[k], jnp.asarray(1e-30, dtype=dtype)) for k in range(4)]
       inv_half_dt = one / jnp.maximum(half_dt, jnp.asarray(1e-30, dtype=dtype))
+      cX_dt = mX * inv_half_dt
+      cH_dt = [mH[k] * inv_half_dt for k in range(4)]
 
-      r0_H = []
       ab0 = []
       for k in range(4):
         dx = r0_H_raw[k][0] - r0_X[0]
         dy = r0_H_raw[k][1] - r0_X[1]
         dz = r0_H_raw[k][2] - r0_X[2]
         if has_box and box_xyz is not None:
-          dx, dy, dz = _min_image_vec3_std(dx, dy, dz, box_xyz)
+          dx, dy, dz = _min_image_vec3_std(
+            dx, dy, dz, box_xyz, inv_box_spec=inv_box_xyz
+          )
         ab0.append((dx, dy, dz))
-        r0_H.append((r0_X[0] + dx, r0_X[1] + dy, r0_X[2] + dz))
+      q0_H = ab0
 
+      n_polish = 1 if use_hybrid_f32_math else 0
       if fuse_prev_post:
         pb2_X = (
           p0_X[0] + (half_dt_w * f0_X[0].astype(w_dtype)).astype(dtype),
@@ -7157,7 +7405,7 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
         ]
         p0_X, p0_H = _rattle_vel_cluster_vec3(
           pb2_X, pb2_H, ab0, inv_mX, inv_mH, v_slots,
-          n_iters=6, use_f32_math=use_f32_math,
+          n_iters=6, use_f32_math=use_hybrid_f32_math, n_f64_polish=n_polish,
         )
 
       p1_X = (
@@ -7174,45 +7422,43 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
         for k in range(4)
       ]
 
-      r_unc1_X = (
-        r0_X[0] + half_dt * p1_X[0] * inv_mX,
-        r0_X[1] + half_dt * p1_X[1] * inv_mX,
-        r0_X[2] + half_dt * p1_X[2] * inv_mX,
+      q_unc1_X = (
+        half_dt * p1_X[0] * inv_mX,
+        half_dt * p1_X[1] * inv_mX,
+        half_dt * p1_X[2] * inv_mX,
       )
-      r_unc1_H = [
+      q_unc1_H = [
         (
-          r0_H[k][0] + half_dt * p1_H[k][0] * inv_mH[k],
-          r0_H[k][1] + half_dt * p1_H[k][1] * inv_mH[k],
-          r0_H[k][2] + half_dt * p1_H[k][2] * inv_mH[k],
+          q0_H[k][0] + half_dt * p1_H[k][0] * inv_mH[k],
+          q0_H[k][1] + half_dt * p1_H[k][1] * inv_mH[k],
+          q0_H[k][2] + half_dt * p1_H[k][2] * inv_mH[k],
         )
         for k in range(4)
       ]
-      r_con1_X, r_con1_H = _rattle_shake_cluster_vec3(
-        r_unc1_X, r_unc1_H, ab0, inv_mX, inv_mH, d_sq, v_slots,
-        n_iters=8, use_f32_math=use_f32_math,
+      q_con1_X, q_con1_H = _rattle_shake_cluster_vec3(
+        q_unc1_X, q_unc1_H, ab0, inv_mX, inv_mH, d_sq, v_slots,
+        n_iters=8, use_f32_math=use_hybrid_f32_math, n_f64_polish=n_polish,
       )
-      cX_dt = mX * inv_half_dt
       p_mid_X = (
-        p1_X[0] + cX_dt * (r_con1_X[0] - r_unc1_X[0]),
-        p1_X[1] + cX_dt * (r_con1_X[1] - r_unc1_X[1]),
-        p1_X[2] + cX_dt * (r_con1_X[2] - r_unc1_X[2]),
+        p1_X[0] + cX_dt * (q_con1_X[0] - q_unc1_X[0]),
+        p1_X[1] + cX_dt * (q_con1_X[1] - q_unc1_X[1]),
+        p1_X[2] + cX_dt * (q_con1_X[2] - q_unc1_X[2]),
       )
       p_mid_H = []
       ab1 = []
       for k in range(4):
-        cH_dt = mH[k] * inv_half_dt
         p_mid_H.append(
           (
-            p1_H[k][0] + cH_dt * (r_con1_H[k][0] - r_unc1_H[k][0]),
-            p1_H[k][1] + cH_dt * (r_con1_H[k][1] - r_unc1_H[k][1]),
-            p1_H[k][2] + cH_dt * (r_con1_H[k][2] - r_unc1_H[k][2]),
+            p1_H[k][0] + cH_dt[k] * (q_con1_H[k][0] - q_unc1_H[k][0]),
+            p1_H[k][1] + cH_dt[k] * (q_con1_H[k][1] - q_unc1_H[k][1]),
+            p1_H[k][2] + cH_dt[k] * (q_con1_H[k][2] - q_unc1_H[k][2]),
           )
         )
         ab1.append(
           (
-            r_con1_H[k][0] - r_con1_X[0],
-            r_con1_H[k][1] - r_con1_X[1],
-            r_con1_H[k][2] - r_con1_X[2],
+            q_con1_H[k][0] - q_con1_X[0],
+            q_con1_H[k][1] - q_con1_X[1],
+            q_con1_H[k][2] - q_con1_X[2],
           )
         )
 
@@ -7261,55 +7507,50 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
         p_o_X, p_o_H = jax.lax.cond(kT_w > zero_w, _apply_c_noise, _zero_c_noise, None)
       p_o_X, p_o_H = _rattle_vel_cluster_vec3(
         p_o_X, p_o_H, ab1, inv_mX, inv_mH, v_slots,
-        n_iters=6, use_f32_math=use_f32_math,
+        n_iters=6, use_f32_math=use_hybrid_f32_math, n_f64_polish=n_polish,
       )
 
-      r_unc2_X = (
-        r_con1_X[0] + half_dt * p_o_X[0] * inv_mX,
-        r_con1_X[1] + half_dt * p_o_X[1] * inv_mX,
-        r_con1_X[2] + half_dt * p_o_X[2] * inv_mX,
+      q_unc2_X = (
+        q_con1_X[0] + half_dt * p_o_X[0] * inv_mX,
+        q_con1_X[1] + half_dt * p_o_X[1] * inv_mX,
+        q_con1_X[2] + half_dt * p_o_X[2] * inv_mX,
       )
-      r_unc2_H = [
+      q_unc2_H = [
         (
-          r_con1_H[k][0] + half_dt * p_o_H[k][0] * inv_mH[k],
-          r_con1_H[k][1] + half_dt * p_o_H[k][1] * inv_mH[k],
-          r_con1_H[k][2] + half_dt * p_o_H[k][2] * inv_mH[k],
+          q_con1_H[k][0] + half_dt * p_o_H[k][0] * inv_mH[k],
+          q_con1_H[k][1] + half_dt * p_o_H[k][1] * inv_mH[k],
+          q_con1_H[k][2] + half_dt * p_o_H[k][2] * inv_mH[k],
         )
         for k in range(4)
       ]
-      r_con2_X, r_con2_H = _rattle_shake_cluster_vec3(
-        r_unc2_X, r_unc2_H, ab1, inv_mX, inv_mH, d_sq, v_slots,
-        n_iters=8, use_f32_math=use_f32_math,
+      q_con2_X, q_con2_H = _rattle_shake_cluster_vec3(
+        q_unc2_X, q_unc2_H, ab1, inv_mX, inv_mH, d_sq, v_slots,
+        n_iters=8, use_f32_math=use_hybrid_f32_math, n_f64_polish=n_polish,
       )
       p_fin_X = (
-        p_o_X[0] + cX_dt * (r_con2_X[0] - r_unc2_X[0]),
-        p_o_X[1] + cX_dt * (r_con2_X[1] - r_unc2_X[1]),
-        p_o_X[2] + cX_dt * (r_con2_X[2] - r_unc2_X[2]),
+        p_o_X[0] + cX_dt * (q_con2_X[0] - q_unc2_X[0]),
+        p_o_X[1] + cX_dt * (q_con2_X[1] - q_unc2_X[1]),
+        p_o_X[2] + cX_dt * (q_con2_X[2] - q_unc2_X[2]),
       )
-      p_fin_H = []
-      for k in range(4):
-        cH_dt = mH[k] * inv_half_dt
-        p_fin_H.append(
-          (
-            p_o_H[k][0] + cH_dt * (r_con2_H[k][0] - r_unc2_H[k][0]),
-            p_o_H[k][1] + cH_dt * (r_con2_H[k][1] - r_unc2_H[k][1]),
-            p_o_H[k][2] + cH_dt * (r_con2_H[k][2] - r_unc2_H[k][2]),
-          )
+      p_fin_H = [
+        (
+          p_o_H[k][0] + cH_dt[k] * (q_con2_H[k][0] - q_unc2_H[k][0]),
+          p_o_H[k][1] + cH_dt[k] * (q_con2_H[k][1] - q_unc2_H[k][1]),
+          p_o_H[k][2] + cH_dt[k] * (q_con2_H[k][2] - q_unc2_H[k][2]),
         )
+        for k in range(4)
+      ]
 
-      r_w_X = _wrap_pos(r_con2_X[0], r_con2_X[1], r_con2_X[2])
-      sh_x = r_w_X[0] - r_con2_X[0]
-      sh_y = r_w_X[1] - r_con2_X[1]
-      sh_z = r_w_X[2] - r_con2_X[2]
+      r_w_X = _wrap_pos(r0_X[0] + q_con2_X[0], r0_X[1] + q_con2_X[1], r0_X[2] + q_con2_X[2])
 
       _store_pos_mom(sX, r_w_X[0], r_w_X[1], r_w_X[2], p_fin_X[0], p_fin_X[1], p_fin_X[2], v0)
       for k in range(4):
         vk = v_slots[k]
         _store_pos_mom(
           sH[k],
-          r_con2_H[k][0] + sh_x,
-          r_con2_H[k][1] + sh_y,
-          r_con2_H[k][2] + sh_z,
+          r_w_X[0] + (q_con2_H[k][0] - q_con2_X[0]),
+          r_w_X[1] + (q_con2_H[k][1] - q_con2_X[1]),
+          r_w_X[2] + (q_con2_H[k][2] - q_con2_X[2]),
           p_fin_H[k][0],
           p_fin_H[k][1],
           p_fin_H[k][2],
@@ -7558,6 +7799,13 @@ def _pallas_baoab_post_force_batch(  # noqa: PLR0913
     and (not use_f64_acc)
     and (os.environ.get("PROLIX_BAOAB_F64_INTERNAL", "0") != "1")
   )
+  # GPU mixed-precision runs O(1 A) local-frame SETTLE/RATTLE internal algebra in float32
+  # while keeping float64 state accumulators, linear impulses, quaternion N-R, and RATTLE polish.
+  use_hybrid_f32_math = (
+    (not interp_eff)
+    and (dtype == jnp.float64)
+    and (os.environ.get("PROLIX_BAOAB_F64_INTERNAL", "0") != "1")
+  )
   w_dtype = jnp.float32 if use_f32_math else dtype
 
   if soa_plan is not None:
@@ -7795,6 +8043,7 @@ def _pallas_baoab_post_force_batch(  # noqa: PLR0913
       if (has_box_p and bx_ref is not None)
       else None
     )
+    inv_box_xyz = _inv_box_tuple_pallas(box_xyz)
 
     offs_w = w_pid * _SETTLE_WATER_BLOCK + jnp.arange(_SETTLE_WATER_BLOCK, dtype=jnp.int32)
     in_w = offs_w < W
@@ -7847,10 +8096,20 @@ def _pallas_baoab_post_force_batch(  # noqa: PLR0913
         pH2[2] + (half_dt_w * fH2[2].astype(w_dtype)).astype(dtype),
       )
 
+      dh1_x, dh1_y, dh1_z = rH1[0] - rO[0], rH1[1] - rO[1], rH1[2] - rO[2]
+      dh2_x, dh2_y, dh2_z = rH2[0] - rO[0], rH2[1] - rO[1], rH2[2] - rO[2]
+      if has_box_p and box_xyz is not None:
+        qH1 = _min_image_vec3_std(dh1_x, dh1_y, dh1_z, box_xyz, inv_box_spec=inv_box_xyz)
+        qH2 = _min_image_vec3_std(dh2_x, dh2_y, dh2_z, box_xyz, inv_box_spec=inv_box_xyz)
+      else:
+        qH1 = (dh1_x, dh1_y, dh1_z)
+        qH2 = (dh2_x, dh2_y, dh2_z)
+      qO = (zero, zero, zero)
+
       p_out_O, p_out_H1, p_out_H2 = _settle_vel_and_am_vec3(
-        p_b2_O, p_b2_H1, p_b2_H2, rO, rH1, rH2, mO_s, mH1_s, mH2_s, mO_f, mH_f, valid_w,
-        use_f32_math=use_f32_math,
-        box_xyz=box_xyz,
+        p_b2_O, p_b2_H1, p_b2_H2, qO, qH1, qH2, mO_s, mH1_s, mH2_s, mO_f, mH_f, valid_w,
+        use_f32_math=use_hybrid_f32_math,
+        box_xyz=None,
       )
 
       for s_idx, p_v in ((sO, p_out_O), (sH1, p_out_H1), (sH2, p_out_H2)):
@@ -7890,6 +8149,7 @@ def _pallas_baoab_post_force_batch(  # noqa: PLR0913
       if (has_box_p and bx_ref is not None)
       else None
     )
+    inv_box_xyz = _inv_box_tuple_pallas(box_xyz)
 
     offs_c = c_pid * _SETTLE_RATTLE_BLOCK + jnp.arange(_SETTLE_RATTLE_BLOCK, dtype=jnp.int32)
     in_c = offs_c < C
@@ -7953,11 +8213,11 @@ def _pallas_baoab_post_force_batch(  # noqa: PLR0913
         dy = rH[k][1] - rX[1]
         dz = rH[k][2] - rX[2]
         if box_xyz is not None:
-          dx, dy, dz = _min_image_vec3_std(dx, dy, dz, box_xyz)
+          dx, dy, dz = _min_image_vec3_std(dx, dy, dz, box_xyz, inv_box_spec=inv_box_xyz)
         ab_cur.append((dx, dy, dz))
       p_out_X, p_out_H = _rattle_vel_cluster_vec3(
         p_b2_X, p_b2_H, ab_cur, inv_mX, inv_mH, v_slots,
-        n_iters=8, use_f32_math=use_f32_math,
+        n_iters=8, use_f32_math=use_hybrid_f32_math, n_f64_polish=(1 if use_hybrid_f32_math else 0),
       )
 
       destX = jnp.where(v0, base_a + sX, scratch_slot) if use_scratch else (base_a + sX)
