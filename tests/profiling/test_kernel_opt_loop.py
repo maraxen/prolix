@@ -696,3 +696,45 @@ def test_baseline_cli_fails_when_cycle_fails_parity(
     payload = json.loads(out_json.read_text(encoding="utf-8"))
     assert payload["parity_all_passed"] is False
     assert payload["cycles"][0]["parity_passed"] is False
+
+
+def test_run_ratchet_compare_uses_precision_aware_spec_parity_contract(tmp_path: Path) -> None:
+    cases = [
+        ("e2e_explicit_step", "single", "10001", 1.6e-3, VerdictStatus.KEEP),
+        ("e2e_explicit_step", "mixed", "11001", 1.6e-3, VerdictStatus.REJECT_PARITY),
+        ("baoab_interstep", "single", "20001", 9.9e-3, VerdictStatus.KEEP),
+        ("baoab_interstep", "mixed", "21001", 9.9e-3, VerdictStatus.REJECT_PARITY),
+    ]
+    for idx, (kernel, precision, scale, rel_err, expected_status) in enumerate(cases):
+        case_dir = tmp_path / f"case_{idx}"
+        rej = case_dir / "rejected"
+        rej.mkdir(parents=True)
+        p_base = case_dir / "base.prod.json"
+        p_cand = case_dir / "cand.prod.json"
+        ptr = case_dir / "ratchet.pointer.json"
+        cfg = {
+            "kernel": kernel,
+            "precision": precision,
+            "scale": scale,
+        }
+        _synthetic_record(
+            probe_id=f"prolix.{kernel}.{precision}",
+            git_sha=SHA_A,
+            metrics={"total_step_seconds": 1.0, "parity_rel_err": rel_err},
+            config=cfg,
+        ).write(p_base)
+        _synthetic_record(
+            probe_id=f"prolix.{kernel}.{precision}",
+            git_sha=SHA_B,
+            metrics={"total_step_seconds": 0.5, "parity_rel_err": rel_err},
+            config=cfg,
+        ).write(p_cand)
+
+        verdict = run_ratchet_compare(
+            p_base,
+            p_cand,
+            ratchet_pointer=ptr,
+            rejected_dir=rej,
+            initialize=True,
+        )
+        assert verdict.status is expected_status, (kernel, precision, verdict.reasons)

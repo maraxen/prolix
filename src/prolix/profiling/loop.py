@@ -42,7 +42,12 @@ from prolix.profiling.parity import (
   evaluate_spec_parity,
   split_factory_output,
 )
-from prolix.profiling.specs import SYSTEM_PRESETS, KernelProbeSpec, decode_scale
+from prolix.profiling.specs import (
+  KERNEL_PROBE_SPECS,
+  SYSTEM_PRESETS,
+  KernelProbeSpec,
+  decode_scale,
+)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -281,6 +286,25 @@ def _resolve_triage_target(
   return subject_key, norm_category
 
 
+def _resolve_parity_contract(
+  baseline: ProbeRecord,
+  parity: ParityContract | None,
+) -> ParityContract | None:
+  """Resolve precision-aware :class:`ParityContract` from the matching probe spec."""
+  if parity is not None:
+    return parity
+  kernel_name = baseline.config.get("kernel")
+  raw_scale = baseline.config.get("scale")
+  if not kernel_name or raw_scale is None or kernel_name not in KERNEL_PROBE_SPECS:
+    return None
+  try:
+    scale = int(raw_scale)
+  except (TypeError, ValueError):
+    return None
+  spec = KERNEL_PROBE_SPECS[kernel_name]
+  return ParityContract(max_rel_err=spec.max_rel_err_for_scale(scale))
+
+
 def run_ratchet_compare(
   baseline_path: str | Path,
   candidate_path: str | Path,
@@ -301,6 +325,7 @@ def run_ratchet_compare(
   feedback = _resolve_triage_target(from_triage_probe, triage_category)
   baseline = ProbeRecord.read(baseline_path)
   candidate = ProbeRecord.read(candidate_path)
+  eff_parity = _resolve_parity_contract(baseline, parity)
 
   if hold_fixed_config is None:
     shared_keys = set(baseline.config) | set(candidate.config)
@@ -313,7 +338,7 @@ def run_ratchet_compare(
     candidate,
     hold_fixed_config=eff_hold_fixed,
     primary_metric=primary_metric,
-    parity=parity,
+    parity=eff_parity,
     require_parity=True,
     min_speedup=min_speedup,
     allow_dirty=allow_dirty,
@@ -340,7 +365,7 @@ def run_ratchet_compare(
     emit_compare_telemetry(
       verdict,
       bypass_parity=False,
-      bypass_corruption=(parity is not None and not parity.require_corruption_control),
+      bypass_corruption=(eff_parity is not None and not eff_parity.require_corruption_control),
       bypass_hold_fixed=False,
       allow_dirty=allow_dirty,
     )
