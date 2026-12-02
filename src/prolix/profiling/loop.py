@@ -286,9 +286,9 @@ def _resolve_triage_target(
   return subject_key, norm_category
 
 
-def _resolve_parity_contract(
+def resolve_parity_contract(
   baseline: ProbeRecord,
-  parity: ParityContract | None,
+  parity: ParityContract | None = None,
 ) -> ParityContract | None:
   """Resolve precision-aware :class:`ParityContract` from the matching probe spec."""
   if parity is not None:
@@ -303,6 +303,9 @@ def _resolve_parity_contract(
     return None
   spec = KERNEL_PROBE_SPECS[kernel_name]
   return ParityContract(max_rel_err=spec.max_rel_err_for_scale(scale))
+
+
+_resolve_parity_contract = resolve_parity_contract
 
 
 def run_ratchet_compare(
@@ -325,7 +328,7 @@ def run_ratchet_compare(
   feedback = _resolve_triage_target(from_triage_probe, triage_category)
   baseline = ProbeRecord.read(baseline_path)
   candidate = ProbeRecord.read(candidate_path)
-  eff_parity = _resolve_parity_contract(baseline, parity)
+  eff_parity = resolve_parity_contract(baseline, parity)
 
   if hold_fixed_config is None:
     shared_keys = set(baseline.config) | set(candidate.config)

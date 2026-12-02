@@ -738,3 +738,33 @@ def test_run_ratchet_compare_uses_precision_aware_spec_parity_contract(tmp_path:
             initialize=True,
         )
         assert verdict.status is expected_status, (kernel, precision, verdict.reasons)
+
+
+def test_live_compare_self_check_uses_precision_aware_parity_contract() -> None:
+    import importlib.util
+    from types import SimpleNamespace
+
+    probe_path = REPO_ROOT / "scripts" / "benchmarks" / "run_kernel_opt_probe.py"
+    spec = importlib.util.spec_from_file_location("run_kernel_opt_probe_test_mod", probe_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    rec = _synthetic_record(
+        probe_id="prolix.baoab_interstep.dhfr_24k.B1.single",
+        metrics={
+            "total_step_seconds": 1.663e-4,
+            "parity_rel_err": 7.72e-3,
+            "work_active_count": 23558.0,
+        },
+        config={
+            "kernel": "baoab_interstep",
+            "precision": "single",
+            "scale": "20001",
+        },
+    )
+    checks = mod._run_live_compare_self_check([SimpleNamespace(prod_record=rec)], allow_dirty=False)
+    assert checks["self_noise_ok"] is True
+    assert checks["self_status"] == VerdictStatus.REVERT_NOISE.value
+    assert checks["live_work_drop_ok"] is True
+    assert checks["live_work_drop_status"] == VerdictStatus.REJECT_PARITY.value

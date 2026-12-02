@@ -39,6 +39,7 @@ from xtrax.telemetry.profiling_events import (
 
 from prolix.profiling.loop import (
   KernelCycleResult,
+  resolve_parity_contract,
   run_kernel_probe_cycle,
   run_ratchet_compare,
   sanitize_probe_id,
@@ -538,7 +539,10 @@ def _run_live_compare_self_check(
     return {"self_noise_ok": False, "live_work_drop_ok": False, "reason": "no_probed_records"}
   rec = results[0].prod_record
   hold_fixed = tuple(sorted(set(rec.config) - _EXEMPT_DIFF_CONFIG_KEYS))
-  self_v = compare_probe_pair(rec, rec, hold_fixed_config=hold_fixed, allow_dirty=allow_dirty)
+  eff_parity = resolve_parity_contract(rec)
+  self_v = compare_probe_pair(
+    rec, rec, hold_fixed_config=hold_fixed, parity=eff_parity, allow_dirty=allow_dirty
+  )
   out: dict[str, Any] = {
     "probe_id": rec.probe_id,
     "self_status": self_v.status.value,
@@ -550,7 +554,9 @@ def _run_live_compare_self_check(
       rec,
       metrics={**rec.metrics, "work_active_count": 0.5 * float(work_active_val)},
     )
-    drop_v = compare_probe_pair(rec, dropped, hold_fixed_config=hold_fixed, allow_dirty=allow_dirty)
+    drop_v = compare_probe_pair(
+      rec, dropped, hold_fixed_config=hold_fixed, parity=eff_parity, allow_dirty=allow_dirty
+    )
     out["live_work_drop_status"] = drop_v.status.value
     out["live_work_drop_ok"] = drop_v.status is VerdictStatus.REJECT_PARITY
   else:
