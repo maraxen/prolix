@@ -43,6 +43,7 @@ from prolix.physics.pbc import invert_box_lower_triangular
 COULOMB_CONSTANT: float = 332.06371329919216
 DEFAULT_NPT_BOX_SAFETY: float = 1.15
 _NB_BLOCK_N: int = 32
+_NB_CHUNK_J: int = 8
 _SUB_TILES: int = 4
 _BLOCK_B: int = 64
 
@@ -122,6 +123,30 @@ def _triton_ewald_p6_lr_and_deriv(
     l6 = jnp.where(act, jnp.where(small, l6_small, l6_large), zero)
     dl6_dr = jnp.where(act, jnp.where(small, dl6_dr_small, dl6_dr_large), zero)
     return l6, dl6_dr
+
+
+def _triton_erfc_from_exp(x_pos: jax.Array, ex_t: jax.Array) -> jax.Array:
+    """Float32-accurate ``erfc(x)`` for ``x >= 0`` reusing precomputed ``exp(-x^2)``."""
+    dt = x_pos.dtype
+    one = jnp.asarray(1.0, dtype=dt)
+    t = one / (one + jnp.asarray(0.3275911, dtype=dt) * x_pos)
+    poly = t * (
+        jnp.asarray(0.254829592, dtype=dt)
+        + t
+        * (
+            jnp.asarray(-0.284496736, dtype=dt)
+            + t
+            * (
+                jnp.asarray(1.421413741, dtype=dt)
+                + t
+                * (
+                    jnp.asarray(-1.453152027, dtype=dt)
+                    + t * jnp.asarray(1.061405429, dtype=dt)
+                )
+            )
+        )
+    )
+    return poly * ex_t
 
 
 def _normalize_lj_combining_rule(lj_combining_rule: str) -> str:
@@ -1728,12 +1753,14 @@ def _pallas_bonded_and_tile_pairs_soa(  # noqa: PLR0913
     deterministic_forces: bool = False,
     separate_bonded_kernel: bool = True,
     is_triclinic: bool = False,
+    is_unit_lam: bool = False,
     interpret: bool | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """MK-65/71 + v3.7/v3.8/v3.9: Morton 32x32 tile-pairs + 6 bonded CTA groups (ortho/triclinic, LB/geometric, SPME/RF/LJ-PME, 2^20 det planes)."""
     comb_rule = _normalize_lj_combining_rule(lj_combining_rule)
     is_geom = comb_rule == "geometric"
     eff_tri = bool(is_triclinic)
+    unit_lam = bool(is_unit_lam)
     lj_alpha_f = float(lj_pme_alpha)
     has_ljpme = lj_alpha_f > 0.0
     inc_ljpme_ex = bool(include_ljpme_excl)
@@ -1755,7 +1782,16 @@ def _pallas_bonded_and_tile_pairs_soa(  # noqa: PLR0913
         box_flat = box_flat.astype(dtype)
         lam_flat = lam_flat.astype(dtype)
     n_act_pad = n_act_blocks * _NB_BLOCK_N
-    eff_tp_group = max(1, int(tp_group)) if tp_group is not None else (8 if (B == 1 and max_pairs >= 16384) else 4)
+    if tp_group is not None:
+        eff_tp_group = max(1, int(tp_group))
+    else:
+        tot_cap = B * max_pairs
+        if tot_cap >= 262144:
+            eff_tp_group = 16
+        elif tot_cap >= 32768:
+            eff_tp_group = 8
+        else:
+            eff_tp_group = 4
     n_tp_blocks = max(1, (max_pairs + eff_tp_group - 1) // eff_tp_group)
 
     n_blk_b = (bonded.B_real + _BLOCK_B - 1) // _BLOCK_B if bonded.B_real > 0 else 0
@@ -1814,7 +1850,7 @@ def _pallas_bonded_and_tile_pairs_soa(  # noqa: PLR0913
             by = _pl_load(box_r, (b_id * s_box + jnp.ones((1,), dtype=jnp.int32),))[0]
             bz = _pl_load(box_r, (b_id * s_box + jnp.full((1,), 2, dtype=jnp.int32),))[0]
             bx_t = cx_t = cy_t = zero
-        lam_v = _pl_load(lam_r, (b_id * s_lam + z_idx,))[0]
+        lam_v = one if unit_lam else _pl_load(lam_r, (b_id * s_lam + z_idx,))[0]
         p0 = tp_pid * eff_tp_group
         n_val_b = _pl_load(nval_r, (b_id + z_idx,))[0]
 
@@ -1822,42 +1858,74 @@ def _pallas_bonded_and_tile_pairs_soa(  # noqa: PLR0913
             inv_bx = one / jnp.maximum(bx, jnp.asarray(1e-4, dtype=dtype))
             inv_by = one / jnp.maximum(by, jnp.asarray(1e-4, dtype=dtype))
             inv_bz = one / jnp.maximum(bz, jnp.asarray(1e-4, dtype=dtype))
-            _oml_tp = jnp.maximum(one - lam_v, zero)
-            _oml_pow = one
-            for _ in range(int(softcore_exponent)):
-                _oml_pow = _oml_pow * _oml_tp
-            soft_lj = jnp.asarray(softcore_alpha, dtype=dtype) * _oml_pow
+            if unit_lam:
+                soft_lj = zero
+            else:
+                _oml_tp = jnp.maximum(one - lam_v, zero)
+                _oml_pow = one
+                for _ in range(int(softcore_exponent)):
+                    _oml_pow = _oml_pow * _oml_tp
+                soft_lj = jnp.asarray(softcore_alpha, dtype=dtype) * _oml_pow
             s14_v = jnp.asarray(scale_14_vdw, dtype=dtype)
             s14_e = jnp.asarray(scale_14_elec, dtype=dtype)
             cut_sq = jnp.asarray(cutoff * cutoff, dtype=dtype)
             coul_c = jnp.asarray(coulomb_constant, dtype=dtype)
             alpha_c = jnp.asarray(pme_alpha, dtype=dtype)
-            two_sqrt_pi = jnp.asarray(1.1283791670955126, dtype=dtype)
+            a_twopi = jnp.asarray(float(pme_alpha) * 1.1283791670955126, dtype=dtype)
+            k_rf_c = jnp.asarray(k_rf_f, dtype=dtype)
+            two_k_rf_c = jnp.asarray(2.0 * k_rf_f, dtype=dtype)
+            c_rf_c = jnp.asarray(c_rf_f, dtype=dtype)
             lane32 = jnp.arange(_NB_BLOCK_N, dtype=jnp.int32)
-            ut_mask = lane32[:, None] < lane32[None, :]
-            bit_sh = lane32[None, :]
+            lane8 = jnp.arange(_NB_CHUNK_J, dtype=jnp.int32)
+            n_j_chunks = _NB_BLOCK_N // _NB_CHUNK_J
             zv = (lane32 - lane32).astype(dtype)
             zi32 = lane32 - lane32
             base_tp = b_id * max_pairs
             base_ef = b_id * max_pairs * _NB_BLOCK_N
 
-            def _pair_forces_and_e(
-                pxi1, pyi1, pzi1, qi1, sigi1, epsi1, mi_bool,
-                oj, sp_idx, is_diag,
+            def _flush_i_vecs(cti, m_i32, f_vecs):
+                def _do_fl(z):
+                    oi = cti * _NB_BLOCK_N + lane32
+                    mi = m_i32 > 0
+                    if det_f:
+                        fx_hi_r, fy_hi_r, fz_hi_r, fx_lo_r, fy_lo_r, fz_lo_r = f_out_refs
+                        ax_h, ay_h, az_h, ax_l, ay_l, az_l = f_vecs
+                        _pl_atomic_add_i32_1d(fx_hi_r, f_base + oi, ax_h, mi, interpret)
+                        _pl_atomic_add_i32_1d(fy_hi_r, f_base + oi, ay_h, mi, interpret)
+                        _pl_atomic_add_i32_1d(fz_hi_r, f_base + oi, az_h, mi, interpret)
+                        _pl_atomic_add_i32_1d(fx_lo_r, f_base + oi, ax_l, mi, interpret)
+                        _pl_atomic_add_i32_1d(fy_lo_r, f_base + oi, ay_l, mi, interpret)
+                        _pl_atomic_add_i32_1d(fz_lo_r, f_base + oi, az_l, mi, interpret)
+                    else:
+                        fx_out_r, fy_out_r, fz_out_r = f_out_refs
+                        afx, afy, afz = f_vecs
+                        _pl_atomic_add_1d(fx_out_r, f_base + oi, afx, mi, interpret)
+                        _pl_atomic_add_1d(fy_out_r, f_base + oi, afy, mi, interpret)
+                        _pl_atomic_add_1d(fz_out_r, f_base + oi, afz, mi, interpret)
+                    return z
+
+                _ = jax.lax.cond(cti >= 0, _do_fl, lambda z: z, (tp_pid - tp_pid).astype(jnp.int32))
+
+            def _eval_chunk_pair_32x8(
+                pxi1, pyi1, pzi1, cqi1, sig_or_sq1, sq_ei1, bi1, mi_bool,
+                stj, sp_idx, is_diag, fb_pre, ck, f_vecs_in, er_in,
             ):
-                pxj = _pl_load(px_r, (pos_base + oj,))
-                pyj = _pl_load(py_r, (pos_base + oj,))
-                pzj = _pl_load(pz_r, (pos_base + oj,))
-                mj_bool = _pl_load(msk_r, (b_id * s_msk + oj,)) > 0
-                fb = _pl_load(ef_r, (base_ef + sp_idx * _NB_BLOCK_N + lane32,))
-                is_full = ((fb[:, None] >> bit_sh) & jnp.int32(1)) != 0
-                geom_ok = jnp.where(is_diag, ut_mask, jnp.bool_(True))
-                vp = mi_bool[:, None] & mj_bool[None, :] & geom_ok & (
-                    True if keep_excl else (~is_full)
-                )
-                rdx = pxi1[:, None] - pxj[None, :]
-                rdy = pyi1[:, None] - pyj[None, :]
-                rdz = pzi1[:, None] - pzj[None, :]
+                j_off = ck * _NB_CHUNK_J + lane8
+                oj8 = stj * _NB_BLOCK_N + j_off
+                pxj8 = _pl_load(px_r, (pos_base + oj8,))
+                pyj8 = _pl_load(py_r, (pos_base + oj8,))
+                pzj8 = _pl_load(pz_r, (pos_base + oj8,))
+                mj8_bool = _pl_load(msk_r, (b_id * s_msk + oj8,)) > 0
+                bit_sh8 = j_off[None, :]
+                geom_ok = jnp.where(is_diag, lane32[:, None] < j_off[None, :], jnp.bool_(True))
+                if keep_excl:
+                    vp = mi_bool[:, None] & mj8_bool[None, :] & geom_ok
+                else:
+                    is_full_pre = ((fb_pre[:, None] >> bit_sh8) & jnp.int32(1)) != 0
+                    vp = mi_bool[:, None] & mj8_bool[None, :] & geom_ok & (~is_full_pre)
+                rdx = pxi1[:, None] - pxj8[None, :]
+                rdy = pyi1[:, None] - pyj8[None, :]
+                rdz = pzi1[:, None] - pzj8[None, :]
                 if eff_tri:
                     sz = jnp.floor(rdz * inv_bz + half)
                     dx1 = rdx - sz * cx_t
@@ -1874,235 +1942,198 @@ def _pallas_bonded_and_tile_pairs_soa(  # noqa: PLR0913
                     dz = rdz - bz * jnp.floor(rdz * inv_bz + half)
                 r2_raw = dx * dx + dy * dy + dz * dz
                 act = vp & (r2_raw < cut_sq)
-                return dx, dy, dz, r2_raw, act, mj_bool, is_full
 
-            def _eval_pair_terms(qi1, sigi1, epsi1, oj, sp_idx, dx, dy, dz, r2_raw, act, is_full):
-                qj = _pl_load(q_r, (b_id * s_q + oj,))
-                sigj = _pl_load(sig_r, (b_id * s_sig + oj,))
-                epsj = _pl_load(eps_r, (b_id * s_eps + oj,))
-                b14 = _pl_load(e14_r, (base_ef + sp_idx * _NB_BLOCK_N + lane32,))
-                is_14 = ((b14[:, None] >> bit_sh) & jnp.int32(1)) != 0
+                def _eval_act_c(a_in):
+                    f_cur, er_c = a_in
+                    qj8 = _pl_load(q_r, (b_id * s_q + oj8,))
+                    sigj8 = _pl_load(sig_r, (b_id * s_sig + oj8,))
+                    epsj8 = _pl_load(eps_r, (b_id * s_eps + oj8,))
+                    b14 = _pl_load(e14_r, (base_ef + sp_idx * _NB_BLOCK_N + lane32,))
+                    if keep_excl:
+                        fb_loc = _pl_load(ef_r, (base_ef + sp_idx * _NB_BLOCK_N + lane32,))
+                        is_full = ((fb_loc[:, None] >> bit_sh8) & jnp.int32(1)) != 0
+                    else:
+                        is_full = ((fb_pre[:, None] >> bit_sh8) & jnp.int32(1)) != 0
+                    is_14 = ((b14[:, None] >> bit_sh8) & jnp.int32(1)) != 0
+                    w_v = jnp.where(is_full, zero, jnp.where(is_14, s14_v, one))
+                    w_e = jnp.where(is_full, zero, jnp.where(is_14, s14_e, one))
 
-                r2 = r2_raw + jnp.asarray(1e-12, dtype=dtype)
-                dist = jnp.sqrt(r2)
-                inv_r = jnp.where(act, one / dist, zero)
-                inv_r2 = inv_r * inv_r
-                w_v = jnp.where(is_full, zero, jnp.where(is_14, s14_v, one))
-                w_e = jnp.where(is_full, zero, jnp.where(is_14, s14_e, one))
+                    r2 = r2_raw + jnp.asarray(1e-12, dtype=dtype)
+                    if interpret:
+                        dist = jnp.sqrt(r2)
+                        inv_r = one / dist
+                    else:
+                        inv_r = jax.lax.rsqrt(r2)
+                        dist = r2 * inv_r
+                    inv_r2 = inv_r * inv_r
 
-                if is_geom:
-                    sig_prod = jnp.maximum(sigi1[:, None] * sigj[None, :], zero)
-                    sig_pos = sig_prod > zero
-                    sig_ij = jnp.where(sig_pos, jnp.sqrt(jnp.where(sig_pos, sig_prod, one)), zero)
-                else:
-                    sig_ij = half * (sigi1[:, None] + sigj[None, :])
-                ep_prod = jnp.maximum(epsi1[:, None] * epsj[None, :], zero)
-                ep_pos = ep_prod > zero
-                eps_ij = jnp.where(ep_pos, jnp.sqrt(jnp.where(ep_pos, ep_prod, one)), zero)
-                has_lj = act & (sig_ij > zero) & ep_pos
-                sig_s = jnp.where(has_lj, jnp.maximum(sig_ij, jnp.asarray(1e-4, dtype=dtype)), one)
-                _u_rat = dist / sig_s
-                _u2 = _u_rat * _u_rat
-                u6 = _u2 * _u2 * _u2
-                xi6 = one / jnp.maximum(soft_lj + u6, jnp.asarray(1e-6, dtype=dtype))
-                v_lj = jnp.where(has_lj, four * eps_ij * lam_v * (xi6 * xi6 - xi6), zero)
-                dv_lj = jnp.where(
-                    has_lj,
-                    jnp.asarray(-24.0, dtype=dtype) * eps_ij * lam_v * (two * xi6 - one) * (xi6 * xi6) * u6 * inv_r,
-                    zero,
-                )
-                if has_ljpme:
-                    ei_pos = (epsi1 > zero) & (sigi1 > zero)
-                    ej_pos = (epsj > zero) & (sigj > zero)
-                    bi = jnp.where(
-                        ei_pos,
-                        two * jnp.sqrt(jnp.where(ei_pos, epsi1, one)) * (sigi1 * sigi1 * sigi1),
-                        zero,
-                    )
-                    bj = jnp.where(
-                        ej_pos,
-                        two * jnp.sqrt(jnp.where(ej_pos, epsj, one)) * (sigj * sigj * sigj),
-                        zero,
-                    )
-                    b_prod = lam_v * bi[:, None] * bj[None, :]
-                    l6_r, dl6_dr = _triton_ewald_p6_lr_and_deriv(
-                        r2_raw, dist, inv_r, inv_r2, act, lj_alpha_f, dtype
-                    )
-                    w_lr = one if inc_ljpme_ex else w_v
-                    if has_fin_cut:
-                        rc_c = jnp.asarray(cutoff, dtype=dtype)
-                        _uc_rat = rc_c / sig_s
-                        _uc2 = _uc_rat * _uc_rat
-                        u6_c = _uc2 * _uc2 * _uc2
-                        xi6_c = one / jnp.maximum(soft_lj + u6_c, jnp.asarray(1e-6, dtype=dtype))
-                        v_lj_rc = jnp.where(
+                    sq_epsj8 = jnp.sqrt(jnp.maximum(epsj8, zero))
+                    eps_ij = sq_ei1[:, None] * sq_epsj8[None, :]
+                    if is_geom:
+                        sq_sigj8 = jnp.sqrt(jnp.maximum(sigj8, zero))
+                        sig_ij = sig_or_sq1[:, None] * sq_sigj8[None, :]
+                    else:
+                        sig_ij = half * (sig_or_sq1[:, None] + sigj8[None, :])
+                    has_lj = act & (sig_ij > zero) & (eps_ij > zero)
+                    sig_s = jnp.where(has_lj, jnp.maximum(sig_ij, jnp.asarray(1e-4, dtype=dtype)), one)
+
+                    if unit_lam and (not has_ljpme) and (lj_switch_width <= 0.0):
+                        sr = jnp.minimum(
+                            jnp.where(has_lj, sig_s * inv_r, zero),
+                            jnp.asarray(10.0, dtype=dtype),
+                        )
+                        sr2 = sr * sr
+                        xi6 = sr2 * sr2 * sr2
+                        xi6_2 = xi6 * xi6
+                        e_lj = (
+                            jnp.where(has_lj, w_v * four * eps_ij * (xi6_2 - xi6), zero)
+                            if compute_energy
+                            else zero
+                        )
+                        neg_de_lj_r = jnp.where(
                             has_lj,
-                            four * eps_ij * lam_v * (xi6_c * xi6_c - xi6_c),
+                            w_v * jnp.asarray(24.0, dtype=dtype) * eps_ij * (two * xi6_2 - xi6) * inv_r2,
                             zero,
                         )
-                        l6_rc_c = jnp.asarray(l6_rc_f, dtype=dtype)
-                        e_lj = w_v * (v_lj - v_lj_rc - b_prod * l6_rc_c) + w_lr * b_prod * l6_r
                     else:
-                        e_lj = w_v * v_lj + w_lr * b_prod * l6_r
-                    de_lj = w_v * dv_lj + w_lr * b_prod * dl6_dr
-                else:
-                    sw, dsw = _lj_switch_weight_and_deriv(dist, cutoff, lj_switch_width)
-                    e_lj = w_v * v_lj * sw
-                    de_lj = w_v * (dv_lj * sw + v_lj * dsw)
+                        _u_rat = dist / sig_s
+                        _u2 = _u_rat * _u_rat
+                        u6 = _u2 * _u2 * _u2
+                        xi6 = one / jnp.maximum(soft_lj + u6, jnp.asarray(1e-6, dtype=dtype))
+                        v_lj = jnp.where(has_lj, four * eps_ij * lam_v * (xi6 * xi6 - xi6), zero)
+                        dv_lj = jnp.where(
+                            has_lj,
+                            jnp.asarray(-24.0, dtype=dtype)
+                            * eps_ij
+                            * lam_v
+                            * (two * xi6 - one)
+                            * (xi6 * xi6)
+                            * u6
+                            * inv_r,
+                            zero,
+                        )
+                        if has_ljpme:
+                            ej_pos = (epsj8 > zero) & (sigj8 > zero)
+                            bj8 = jnp.where(
+                                ej_pos,
+                                two * sq_epsj8 * (sigj8 * sigj8 * sigj8),
+                                zero,
+                            )
+                            b_prod = lam_v * bi1[:, None] * bj8[None, :]
+                            l6_r, dl6_dr = _triton_ewald_p6_lr_and_deriv(
+                                r2_raw, dist, inv_r, inv_r2, act, lj_alpha_f, dtype
+                            )
+                            w_lr = one if inc_ljpme_ex else w_v
+                            if has_fin_cut:
+                                rc_c = jnp.asarray(cutoff, dtype=dtype)
+                                _uc_rat = rc_c / sig_s
+                                _uc2 = _uc_rat * _uc_rat
+                                u6_c = _uc2 * _uc2 * _uc2
+                                xi6_c = one / jnp.maximum(soft_lj + u6_c, jnp.asarray(1e-6, dtype=dtype))
+                                v_lj_rc = jnp.where(
+                                    has_lj,
+                                    four * eps_ij * lam_v * (xi6_c * xi6_c - xi6_c),
+                                    zero,
+                                )
+                                l6_rc_c = jnp.asarray(l6_rc_f, dtype=dtype)
+                                e_lj = w_v * (v_lj - v_lj_rc - b_prod * l6_rc_c) + w_lr * b_prod * l6_r
+                            else:
+                                e_lj = w_v * v_lj + w_lr * b_prod * l6_r
+                            de_lj = w_v * dv_lj + w_lr * b_prod * dl6_dr
+                            neg_de_lj_r = (zero - de_lj) * inv_r
+                        elif lj_switch_width > 0.0:
+                            sw, dsw = _lj_switch_weight_and_deriv(dist, cutoff, lj_switch_width)
+                            e_lj = w_v * v_lj * sw
+                            de_lj = w_v * (dv_lj * sw + v_lj * dsw)
+                            neg_de_lj_r = (zero - de_lj) * inv_r
+                        else:
+                            e_lj = w_v * v_lj
+                            neg_de_lj_r = (zero - w_v * dv_lj) * inv_r
 
-                qq = coul_c * qi1[:, None] * qj[None, :]
-                if pme_alpha > 0.0:
-                    ar = alpha_c * dist
-                    ex_t = jnp.exp(zero - ar * ar)
-                    if include_pme_excl_erf:
-                        erf_v = erf(ar) if (interpret and dtype == jnp.float64) else _triton_erf(ar)
-                        ew = w_e - erf_v
-                        e_c = qq * ew * inv_r
-                        de_c = qq * ((zero - ew) * inv_r2 - (alpha_c * two_sqrt_pi * ex_t) * inv_r)
+                    qq = cqi1[:, None] * qj8[None, :]
+                    if pme_alpha > 0.0:
+                        ar = alpha_c * dist
+                        ex_t = jnp.exp(zero - ar * ar)
+                        erfc_v = (
+                            erfc(ar)
+                            if (interpret and dtype == jnp.float64)
+                            else _triton_erfc_from_exp(ar, ex_t)
+                        )
+                        if include_pme_excl_erf:
+                            ew = (w_e - one) + erfc_v
+                            e_c = qq * ew * inv_r
+                            neg_de_c_r = (e_c + qq * a_twopi * ex_t) * inv_r2
+                        else:
+                            e_c = qq * w_e * erfc_v * inv_r
+                            neg_de_c_r = (e_c + qq * w_e * a_twopi * ex_t) * inv_r2
+                    elif has_rf:
+                        vc = dist >= jnp.asarray(1e-4, dtype=dtype)
+                        e_c = (
+                            jnp.where(vc, qq * w_e * (inv_r + k_rf_c * r2_raw - c_rf_c), zero)
+                            if compute_energy
+                            else zero
+                        )
+                        de_c = jnp.where(vc, qq * w_e * (two_k_rf_c * dist - inv_r2), zero)
+                        neg_de_c_r = (zero - de_c) * inv_r
                     else:
-                        erfc_v = erfc(ar) if (interpret and dtype == jnp.float64) else _triton_erfc(ar)
-                        e_c = qq * w_e * erfc_v * inv_r
-                        de_c = qq * w_e * ((zero - erfc_v) * inv_r2 - (alpha_c * two_sqrt_pi * ex_t) * inv_r)
-                elif has_rf:
-                    vc = dist >= jnp.asarray(1e-4, dtype=dtype)
-                    k_rf_c = jnp.asarray(k_rf_f, dtype=dtype)
-                    two_k_rf_c = jnp.asarray(2.0 * k_rf_f, dtype=dtype)
-                    c_rf_c = jnp.asarray(c_rf_f, dtype=dtype)
-                    e_c = jnp.where(vc, qq * w_e * (inv_r + k_rf_c * r2_raw - c_rf_c), zero)
-                    de_c = jnp.where(vc, qq * w_e * (two_k_rf_c * dist - inv_r2), zero)
-                else:
-                    vc = dist >= jnp.asarray(1e-4, dtype=dtype)
-                    e_c = jnp.where(vc, qq * w_e * inv_r, zero)
-                    de_c = jnp.where(vc, (zero - qq) * w_e * inv_r2, zero)
+                        vc = dist >= jnp.asarray(1e-4, dtype=dtype)
+                        e_c = jnp.where(vc, qq * w_e * inv_r, zero) if compute_energy else zero
+                        neg_de_c_r = jnp.where(vc, qq * w_e * inv_r2 * inv_r, zero)
 
-                f_sc = jnp.where(act, (zero - (de_lj + de_c)) * inv_r, zero)
-                fxm = f_sc * dx
-                fym = f_sc * dy
-                fzm = f_sc * dz
-                fxi = jnp.sum(fxm, axis=1)
-                fyi = jnp.sum(fym, axis=1)
-                fzi = jnp.sum(fzm, axis=1)
-                fxj = zero - jnp.sum(fxm, axis=0)
-                fyj = zero - jnp.sum(fym, axis=0)
-                fzj = zero - jnp.sum(fzm, axis=0)
-                de_sum = jnp.sum(jnp.where(act, e_lj + e_c, zero)) if compute_energy else zero
-                return fxi, fyi, fzi, fxj, fyj, fzj, de_sum
+                    er_next = (
+                        er_c + jnp.sum(jnp.where(act, e_lj + e_c, zero))
+                        if compute_energy
+                        else er_c
+                    )
+                    f_sc = jnp.where(act, neg_de_lj_r + neg_de_c_r, zero)
 
-            if not det_f:
-                fx_out_r, fy_out_r, fz_out_r = f_out_refs
+                    fxm = f_sc * dx
+                    fxi = jnp.sum(fxm, axis=1)
+                    fxj8 = zero - jnp.sum(fxm, axis=0)
+                    fym = f_sc * dy
+                    fyi = jnp.sum(fym, axis=1)
+                    fyj8 = zero - jnp.sum(fym, axis=0)
+                    fzm = f_sc * dz
+                    fzi = jnp.sum(fzm, axis=1)
+                    fzj8 = zero - jnp.sum(fzm, axis=0)
 
-                def _flush_i_f32(cti, m_i32, afx, afy, afz):
-                    def _do_fl(z):
-                        oi = cti * _NB_BLOCK_N + lane32
-                        mi = m_i32 > 0
-                        _pl_atomic_add_1d(fx_out_r, f_base + oi, afx, mi, interpret)
-                        _pl_atomic_add_1d(fy_out_r, f_base + oi, afy, mi, interpret)
-                        _pl_atomic_add_1d(fz_out_r, f_base + oi, afz, mi, interpret)
-                        return z
-
-                    _ = jax.lax.cond(cti >= 0, _do_fl, lambda z: z, (tp_pid - tp_pid).astype(jnp.int32))
-
-                def _pair_step_f32(step_k, carry):
-                    cti, pxi, pyi, pzi, qi, sigi, epsi, mi_i32, afx, afy, afz, e_acc = carry
-                    p_idx = p0 + step_k
-                    in_p = p_idx < n_val_b
-                    sp_idx = jnp.where(in_p, p_idx, 0)
-                    ti = _pl_load(tpi_r, (base_tp + sp_idx + z_idx,))[0]
-                    tj = _pl_load(tpj_r, (base_tp + sp_idx + z_idx,))[0]
-                    v_tp = in_p & (ti >= 0) & (tj >= 0) & (ti < n_act_blocks) & (tj < n_act_blocks)
-
-                    def _run_tp(c_in):
-                        cti0, pxi0, pyi0, pzi0, qi0, sigi0, epsi0, mi0, afx0, afy0, afz0, ea0 = c_in
-                        sti = jnp.clip(ti, 0, n_act_blocks - 1)
-                        stj = jnp.clip(tj, 0, n_act_blocks - 1)
-
-                        def _reload_i(c_prev):
-                            cti_p, _, _, _, _, _, _, mi_p, afx_p, afy_p, afz_p = c_prev
-                            _flush_i_f32(cti_p, mi_p, afx_p, afy_p, afz_p)
-                            oi = sti * _NB_BLOCK_N + lane32
-                            zf_v = afx_p - afx_p
-                            return (
-                                sti,
-                                _pl_load(px_r, (pos_base + oi,)),
-                                _pl_load(py_r, (pos_base + oi,)),
-                                _pl_load(pz_r, (pos_base + oi,)),
-                                _pl_load(q_r, (b_id * s_q + oi,)),
-                                _pl_load(sig_r, (b_id * s_sig + oi,)),
-                                _pl_load(eps_r, (b_id * s_eps + oi,)),
-                                _pl_load(msk_r, (b_id * s_msk + oi,)),
-                                zf_v, zf_v, zf_v,
-                            )
-
-                        cti1, pxi1, pyi1, pzi1, qi1, sigi1, epsi1, mi1, afx1, afy1, afz1 = jax.lax.cond(
-                            sti != cti0,
-                            _reload_i,
-                            lambda c_prev: c_prev,
-                            (cti0, pxi0, pyi0, pzi0, qi0, sigi0, epsi0, mi0, afx0, afy0, afz0),
+                    if det_f:
+                        fx_hi_r, fy_hi_r, fz_hi_r, fx_lo_r, fy_lo_r, fz_lo_r = f_out_refs
+                        xh_i, yh_i, zh_i, xl_i, yl_i, zl_i = f_cur
+                        ix_h, ix_l = _split_f32_to_hi_lo_i32(fxi, mi_bool)
+                        iy_h, iy_l = _split_f32_to_hi_lo_i32(fyi, mi_bool)
+                        iz_h, iz_l = _split_f32_to_hi_lo_i32(fzi, mi_bool)
+                        jx_h, jx_l = _split_f32_to_hi_lo_i32(fxj8, mj8_bool)
+                        jy_h, jy_l = _split_f32_to_hi_lo_i32(fyj8, mj8_bool)
+                        jz_h, jz_l = _split_f32_to_hi_lo_i32(fzj8, mj8_bool)
+                        _pl_atomic_add_i32_1d(fx_hi_r, f_base + oj8, jx_h, mj8_bool, interpret)
+                        _pl_atomic_add_i32_1d(fy_hi_r, f_base + oj8, jy_h, mj8_bool, interpret)
+                        _pl_atomic_add_i32_1d(fz_hi_r, f_base + oj8, jz_h, mj8_bool, interpret)
+                        _pl_atomic_add_i32_1d(fx_lo_r, f_base + oj8, jx_l, mj8_bool, interpret)
+                        _pl_atomic_add_i32_1d(fy_lo_r, f_base + oj8, jy_l, mj8_bool, interpret)
+                        _pl_atomic_add_i32_1d(fz_lo_r, f_base + oj8, jz_l, mj8_bool, interpret)
+                        f_next = (
+                            xh_i + ix_h, yh_i + iy_h, zh_i + iz_h,
+                            xl_i + ix_l, yl_i + iy_l, zl_i + iz_l,
                         )
-                        oj = stj * _NB_BLOCK_N + lane32
-                        mi_bool = mi1 > 0
-                        is_diag = sti == stj
-                        dx, dy, dz, r2_raw, act, mj_bool, is_full = _pair_forces_and_e(
-                            pxi1, pyi1, pzi1, qi1, sigi1, epsi1, mi_bool, oj, sp_idx, is_diag
-                        )
+                    else:
+                        fx_out_r, fy_out_r, fz_out_r = f_out_refs
+                        ax_i, ay_i, az_i = f_cur
+                        _pl_atomic_add_1d(fx_out_r, f_base + oj8, fxj8, mj8_bool, interpret)
+                        _pl_atomic_add_1d(fy_out_r, f_base + oj8, fyj8, mj8_bool, interpret)
+                        _pl_atomic_add_1d(fz_out_r, f_base + oj8, fzj8, mj8_bool, interpret)
+                        f_next = (ax_i + fxi, ay_i + fyi, az_i + fzi)
+                    return f_next, er_next
 
-                        def _eval_act(a_in):
-                            ax_i, ay_i, az_i, ea_i = a_in
-                            fxi, fyi, fzi, fxj, fyj, fzj, de_s = _eval_pair_terms(
-                                qi1, sigi1, epsi1, oj, sp_idx, dx, dy, dz, r2_raw, act, is_full
-                            )
-
-                            def _add_j(_):
-                                _pl_atomic_add_1d(fx_out_r, f_base + oj, fxj, mj_bool, interpret)
-                                _pl_atomic_add_1d(fy_out_r, f_base + oj, fyj, mj_bool, interpret)
-                                _pl_atomic_add_1d(fz_out_r, f_base + oj, fzj, mj_bool, interpret)
-                                return (ax_i + fxi, ay_i + fyi, az_i + fzi)
-
-                            nx_i, ny_i, nz_i = jax.lax.cond(
-                                is_diag,
-                                lambda _: (ax_i + fxi + fxj, ay_i + fyi + fyj, az_i + fzi + fzj),
-                                _add_j,
-                                None,
-                            )
-                            return (nx_i, ny_i, nz_i, ea_i + de_s if compute_energy else ea_i)
-
-                        afx2, afy2, afz2, ea2 = jax.lax.cond(
-                            jnp.max(act.astype(jnp.int32)) > 0,
-                            _eval_act,
-                            lambda a_in: a_in,
-                            (afx1, afy1, afz1, ea0),
-                        )
-                        return (cti1, pxi1, pyi1, pzi1, qi1, sigi1, epsi1, mi1, afx2, afy2, afz2, ea2)
-
-                    return jax.lax.cond(v_tp, _run_tp, lambda c_in: c_in, carry)
-
-                init_f32 = (
-                    (tp_pid - tp_pid) - jnp.int32(1),
-                    zv, zv, zv, zv, zv, zv, zi32, zv, zv, zv,
-                    (tp_pid - tp_pid).astype(dtype),
+                return jax.lax.cond(
+                    jnp.max(act.astype(jnp.int32)) > 0,
+                    _eval_act_c,
+                    lambda a_in: a_in,
+                    (f_vecs_in, er_in),
                 )
-                fin = jax.lax.fori_loop(jnp.int32(0), jnp.int32(eff_tp_group), _pair_step_f32, init_f32)
-                _flush_i_f32(fin[0], fin[7], fin[8], fin[9], fin[10])
-                return fin[11]
 
-            fx_hi_r, fy_hi_r, fz_hi_r, fx_lo_r, fy_lo_r, fz_lo_r = f_out_refs
-
-            def _flush_i_det(cti, m_i32, ax_h, ay_h, az_h, ax_l, ay_l, az_l):
-                def _do_fl(z):
-                    oi = cti * _NB_BLOCK_N + lane32
-                    mi = m_i32 > 0
-                    _pl_atomic_add_i32_1d(fx_hi_r, f_base + oi, ax_h, mi, interpret)
-                    _pl_atomic_add_i32_1d(fy_hi_r, f_base + oi, ay_h, mi, interpret)
-                    _pl_atomic_add_i32_1d(fz_hi_r, f_base + oi, az_h, mi, interpret)
-                    _pl_atomic_add_i32_1d(fx_lo_r, f_base + oi, ax_l, mi, interpret)
-                    _pl_atomic_add_i32_1d(fy_lo_r, f_base + oi, ay_l, mi, interpret)
-                    _pl_atomic_add_i32_1d(fz_lo_r, f_base + oi, az_l, mi, interpret)
-                    return z
-
-                _ = jax.lax.cond(cti >= 0, _do_fl, lambda z: z, (tp_pid - tp_pid).astype(jnp.int32))
-
-            def _pair_step_det(step_k, carry):
-                cti, pxi, pyi, pzi, qi, sigi, epsi, mi_i32, ax_h, ay_h, az_h, ax_l, ay_l, az_l, e_acc = carry
+            def _pair_step(step_k, carry):
+                cti, pxi, pyi, pzi, cqi, sig_sqi, sq_ei, bi, mi_i32, f_vecs, er_acc = carry
                 p_idx = p0 + step_k
                 in_p = p_idx < n_val_b
                 sp_idx = jnp.where(in_p, p_idx, 0)
@@ -2110,95 +2141,83 @@ def _pallas_bonded_and_tile_pairs_soa(  # noqa: PLR0913
                 tj = _pl_load(tpj_r, (base_tp + sp_idx + z_idx,))[0]
                 v_tp = in_p & (ti >= 0) & (tj >= 0) & (ti < n_act_blocks) & (tj < n_act_blocks)
 
-                def _run_tp_det(c_in):
-                    cti0, pxi0, pyi0, pzi0, qi0, sigi0, epsi0, mi0, axh0, ayh0, azh0, axl0, ayl0, azl0, ea0 = c_in
+                def _run_tp(c_in):
+                    cti0, pxi0, pyi0, pzi0, cqi0, ssq0, sqe0, bi0, mi0, fv0, er0 = c_in
                     sti = jnp.clip(ti, 0, n_act_blocks - 1)
                     stj = jnp.clip(tj, 0, n_act_blocks - 1)
 
-                    def _reload_i_det(c_prev):
-                        cti_p, _, _, _, _, _, _, mi_p, hxp, hyp, hzp, lxp, lyp, lzp = c_prev
-                        _flush_i_det(cti_p, mi_p, hxp, hyp, hzp, lxp, lyp, lzp)
+                    def _reload_i(c_prev):
+                        cti_p, _, _, _, _, _, _, _, mi_p, fv_p = c_prev
+                        _flush_i_vecs(cti_p, mi_p, fv_p)
                         oi = sti * _NB_BLOCK_N + lane32
-                        zi_v = hxp - hxp
+                        sig_raw = _pl_load(sig_r, (b_id * s_sig + oi,))
+                        eps_raw = _pl_load(eps_r, (b_id * s_eps + oi,))
+                        sq_e = jnp.sqrt(jnp.maximum(eps_raw, zero))
+                        s_or_sq = jnp.sqrt(jnp.maximum(sig_raw, zero)) if is_geom else sig_raw
+                        b_new = (
+                            jnp.where(
+                                (eps_raw > zero) & (sig_raw > zero),
+                                two * sq_e * (sig_raw * sig_raw * sig_raw),
+                                zero,
+                            )
+                            if has_ljpme
+                            else c_prev[7]
+                        )
+                        fv_zero = (
+                            (zi32, zi32, zi32, zi32, zi32, zi32)
+                            if det_f
+                            else (zv, zv, zv)
+                        )
                         return (
                             sti,
                             _pl_load(px_r, (pos_base + oi,)),
                             _pl_load(py_r, (pos_base + oi,)),
                             _pl_load(pz_r, (pos_base + oi,)),
-                            _pl_load(q_r, (b_id * s_q + oi,)),
-                            _pl_load(sig_r, (b_id * s_sig + oi,)),
-                            _pl_load(eps_r, (b_id * s_eps + oi,)),
+                            coul_c * _pl_load(q_r, (b_id * s_q + oi,)),
+                            s_or_sq,
+                            sq_e,
+                            b_new,
                             _pl_load(msk_r, (b_id * s_msk + oi,)),
-                            zi_v, zi_v, zi_v, zi_v, zi_v, zi_v,
+                            fv_zero,
                         )
 
-                    cti1, pxi1, pyi1, pzi1, qi1, sigi1, epsi1, mi1, axh1, ayh1, azh1, axl1, ayl1, azl1 = jax.lax.cond(
+                    cti1, pxi1, pyi1, pzi1, cqi1, ssq1, sqe1, bi1, mi1, fv1 = jax.lax.cond(
                         sti != cti0,
-                        _reload_i_det,
+                        _reload_i,
                         lambda c_prev: c_prev,
-                        (cti0, pxi0, pyi0, pzi0, qi0, sigi0, epsi0, mi0, axh0, ayh0, azh0, axl0, ayl0, azl0),
+                        (cti0, pxi0, pyi0, pzi0, cqi0, ssq0, sqe0, bi0, mi0, fv0),
                     )
-                    oj = stj * _NB_BLOCK_N + lane32
                     mi_bool = mi1 > 0
                     is_diag = sti == stj
-                    dx, dy, dz, r2_raw, act, mj_bool, is_full = _pair_forces_and_e(
-                        pxi1, pyi1, pzi1, qi1, sigi1, epsi1, mi_bool, oj, sp_idx, is_diag
+                    fb_pre = (
+                        zi32
+                        if keep_excl
+                        else _pl_load(ef_r, (base_ef + sp_idx * _NB_BLOCK_N + lane32,))
                     )
 
-                    def _eval_act_det(a_in):
-                        xh_i, yh_i, zh_i, xl_i, yl_i, zl_i, ea_i = a_in
-                        fxi, fyi, fzi, fxj, fyj, fzj, de_s = _eval_pair_terms(
-                            qi1, sigi1, epsi1, oj, sp_idx, dx, dy, dz, r2_raw, act, is_full
-                        )
-                        ix_h, ix_l = _split_f32_to_hi_lo_i32(fxi, mi_bool)
-                        iy_h, iy_l = _split_f32_to_hi_lo_i32(fyi, mi_bool)
-                        iz_h, iz_l = _split_f32_to_hi_lo_i32(fzi, mi_bool)
-                        jx_h, jx_l = _split_f32_to_hi_lo_i32(fxj, mj_bool)
-                        jy_h, jy_l = _split_f32_to_hi_lo_i32(fyj, mj_bool)
-                        jz_h, jz_l = _split_f32_to_hi_lo_i32(fzj, mj_bool)
-
-                        def _add_j_det(_):
-                            _pl_atomic_add_i32_1d(fx_hi_r, f_base + oj, jx_h, mj_bool, interpret)
-                            _pl_atomic_add_i32_1d(fy_hi_r, f_base + oj, jy_h, mj_bool, interpret)
-                            _pl_atomic_add_i32_1d(fz_hi_r, f_base + oj, jz_h, mj_bool, interpret)
-                            _pl_atomic_add_i32_1d(fx_lo_r, f_base + oj, jx_l, mj_bool, interpret)
-                            _pl_atomic_add_i32_1d(fy_lo_r, f_base + oj, jy_l, mj_bool, interpret)
-                            _pl_atomic_add_i32_1d(fz_lo_r, f_base + oj, jz_l, mj_bool, interpret)
-                            return (
-                                xh_i + ix_h, yh_i + iy_h, zh_i + iz_h,
-                                xl_i + ix_l, yl_i + iy_l, zl_i + iz_l,
-                            )
-
-                        nxh, nyh, nzh, nxl, nyl, nzl = jax.lax.cond(
-                            is_diag,
-                            lambda _: (
-                                xh_i + ix_h + jx_h, yh_i + iy_h + jy_h, zh_i + iz_h + jz_h,
-                                xl_i + ix_l + jx_l, yl_i + iy_l + jy_l, zl_i + iz_l + jz_l,
-                            ),
-                            _add_j_det,
-                            None,
-                        )
-                        return (nxh, nyh, nzh, nxl, nyl, nzl, ea_i + de_s if compute_energy else ea_i)
-
-                    axh2, ayh2, azh2, axl2, ayl2, azl2, ea2 = jax.lax.cond(
-                        jnp.max(act.astype(jnp.int32)) > 0,
-                        _eval_act_det,
-                        lambda a_in: a_in,
-                        (axh1, ayh1, azh1, axl1, ayl1, azl1, ea0),
+                    fv2, er2 = jax.lax.fori_loop(
+                        jnp.int32(0),
+                        jnp.int32(n_j_chunks),
+                        lambda ck, ch_c: _eval_chunk_pair_32x8(
+                            pxi1, pyi1, pzi1, cqi1, ssq1, sqe1, bi1, mi_bool,
+                            stj, sp_idx, is_diag, fb_pre, ck, ch_c[0], ch_c[1],
+                        ),
+                        (fv1, er0),
                     )
-                    return (cti1, pxi1, pyi1, pzi1, qi1, sigi1, epsi1, mi1, axh2, ayh2, azh2, axl2, ayl2, azl2, ea2)
+                    return (cti1, pxi1, pyi1, pzi1, cqi1, ssq1, sqe1, bi1, mi1, fv2, er2)
 
-                return jax.lax.cond(v_tp, _run_tp_det, lambda c_in: c_in, carry)
+                return jax.lax.cond(v_tp, _run_tp, lambda c_in: c_in, carry)
 
-            init_det = (
+            bi_init = zv if has_ljpme else (tp_pid - tp_pid).astype(dtype)
+            fv_init = (zi32, zi32, zi32, zi32, zi32, zi32) if det_f else (zv, zv, zv)
+            er_init = (tp_pid - tp_pid).astype(dtype)
+            init_carry = (
                 (tp_pid - tp_pid) - jnp.int32(1),
-                zv, zv, zv, zv, zv, zv, zi32,
-                zi32, zi32, zi32, zi32, zi32, zi32,
-                (tp_pid - tp_pid).astype(dtype),
+                zv, zv, zv, zv, zv, zv, bi_init, zi32, fv_init, er_init,
             )
-            fin_d = jax.lax.fori_loop(jnp.int32(0), jnp.int32(eff_tp_group), _pair_step_det, init_det)
-            _flush_i_det(fin_d[0], fin_d[7], fin_d[8], fin_d[9], fin_d[10], fin_d[11], fin_d[12], fin_d[13])
-            return fin_d[14]
+            fin = jax.lax.fori_loop(jnp.int32(0), jnp.int32(eff_tp_group), _pair_step, init_carry)
+            _flush_i_vecs(fin[0], fin[8], fin[9])
+            return fin[10]
 
         return jax.lax.cond(p0 < n_val_b, _active_group, lambda z: z, (tp_pid - tp_pid).astype(dtype))
 
@@ -3441,7 +3460,7 @@ def pallas_tile_pairs_param_grads(  # noqa: PLR0913
     return grad_q, grad_s, grad_e, grad_l
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(14, 41)))
+@functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(14, 42)))
 def _pallas_bonded_and_tile_pairs_energy_diff(  # noqa: PLR0913
     positions_m: jax.Array,
     charges_m: jax.Array,
@@ -3484,6 +3503,7 @@ def _pallas_bonded_and_tile_pairs_energy_diff(  # noqa: PLR0913
     separate_bonded_kernel: bool,
     is_triclinic: bool,
     interpret: bool,
+    is_unit_lam: bool,
 ) -> jax.Array:
     n_act_pad = n_act_blocks * _NB_BLOCK_N
     pos_b = positions_m[None, ...] if single_in else positions_m
@@ -3532,6 +3552,7 @@ def _pallas_bonded_and_tile_pairs_energy_diff(  # noqa: PLR0913
         deterministic_forces=deterministic_forces,
         separate_bonded_kernel=separate_bonded_kernel,
         is_triclinic=is_triclinic,
+        is_unit_lam=is_unit_lam,
         interpret=interpret,
     )
     e_out = e_sum[0] if single_in else e_sum
@@ -3580,6 +3601,7 @@ def _pallas_bonded_and_tile_pairs_energy_fwd(  # noqa: PLR0913
     separate_bonded_kernel: bool,
     is_triclinic: bool,
     interpret: bool,
+    is_unit_lam: bool,
 ):
     n_act_pad = n_act_blocks * _NB_BLOCK_N
     pos_b = positions_m[None, ...] if single_in else positions_m
@@ -3628,6 +3650,7 @@ def _pallas_bonded_and_tile_pairs_energy_fwd(  # noqa: PLR0913
         deterministic_forces=deterministic_forces,
         separate_bonded_kernel=separate_bonded_kernel,
         is_triclinic=is_triclinic,
+        is_unit_lam=is_unit_lam,
         interpret=interpret,
     )
     e_out = (e_sum[0] if single_in else e_sum).astype(positions_m.dtype)
@@ -3681,10 +3704,11 @@ def _pallas_bonded_and_tile_pairs_energy_bwd(  # noqa: PLR0913
     separate_bonded_kernel: bool,
     is_triclinic: bool,
     interpret: bool,
+    is_unit_lam: bool,
     residuals: Any,
     g: jax.Array,
 ):
-    del tp_group, deterministic_forces, separate_bonded_kernel
+    del tp_group, deterministic_forces, separate_bonded_kernel, is_unit_lam
     (
         positions_m,
         charges_m,
@@ -3881,6 +3905,11 @@ def pallas_bonded_and_tile_pairs_fused(  # noqa: PLR0913
         if (eff_interpret and (not deterministic_forces) and positions_m.dtype == jnp.float64)
         else jnp.float32
     )
+    is_unit_lam = (
+        (not isinstance(soft_core_lambda, jax.core.Tracer))
+        and np.ndim(soft_core_lambda) == 0
+        and float(np.asarray(soft_core_lambda)) == 1.0
+    )
     lam_raw = jnp.asarray(soft_core_lambda, dtype=work_dt)
     lam_arr = lam_raw.reshape((1,)) if lam_raw.ndim == 0 else lam_raw.reshape((-1,))
     box_in = jnp.asarray(box)
@@ -3930,6 +3959,7 @@ def pallas_bonded_and_tile_pairs_fused(  # noqa: PLR0913
             deterministic_forces=bool(deterministic_forces),
             separate_bonded_kernel=bool(separate_bonded_kernel),
             is_triclinic=eff_tri,
+            is_unit_lam=is_unit_lam,
             interpret=eff_interpret,
         )
         f_b = jnp.stack(
@@ -3982,6 +4012,7 @@ def pallas_bonded_and_tile_pairs_fused(  # noqa: PLR0913
         bool(separate_bonded_kernel),
         eff_tri,
         eff_interpret,
+        is_unit_lam,
     )
 
 
