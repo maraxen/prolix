@@ -43,6 +43,10 @@ cd "${_PROJ}"
 # without pinning BTH_CATALOG_DIR.
 source "scripts/slurm/_bth_env.sh"
 
+export JAX_COMPILATION_CACHE_DIR="${JAX_COMPILATION_CACHE_DIR:-/tmp/prolix_jax_cache_${SLURM_JOB_ID:-local}}"
+export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-/tmp/prolix_triton_cache_${SLURM_JOB_ID:-local}}"
+mkdir -p "${JAX_COMPILATION_CACHE_DIR}" "${TRITON_CACHE_DIR}"
+
 # Expose ptxas from nvidia-cuda-nvcc-cu12 (PEP 420 namespace package whose __file__ is None)
 if ! command -v ptxas >/dev/null 2>&1; then
     _NVCC_BIN="$(uv run python -c 'import importlib.util, pathlib; spec = importlib.util.find_spec("nvidia.cuda_nvcc"); paths = list(spec.submodule_search_locations or []) if spec else []; hits = [str(pathlib.Path(p) / "bin") for p in paths if (pathlib.Path(p) / "bin" / "ptxas").is_file()]; print(hits[0] if hits else "")' 2>/dev/null || true)"
