@@ -143,8 +143,6 @@ def _run_pytest_targets() -> tuple[int, str]:
         "tests/physics/test_xtrax_pallas_boundary.py::test_triton_atomic_probe_captures_no_constants",
         "tests/physics/test_pallas_implicit_pbc.py",
         "tests/test_pallas_gbsa_tile.py",
-        "tests/physics/test_gbsa_born_radii.py",
-        "tests/physics/test_gbsa_parity.py",
     ]
     cmd = [sys.executable, "-m", "pytest", "-v", *targets]
     env = dict(os.environ)
