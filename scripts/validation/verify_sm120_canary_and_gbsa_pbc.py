@@ -106,7 +106,7 @@ def _run_live_gpu_checks() -> dict[str, object]:
     eps = jnp.full((4,), 0.1, dtype=jnp.float32)
     mask_i32 = jnp.ones((4,), dtype=jnp.int32)
     tl = build_gbsa_tile_pair_list(pos, atom_mask=mask_i32)
-    e_tile_gpu, f_tile_gpu, _ = pallas_gbsa_tile_energy_and_forces(
+    e_tile_gpu, f_tile_gpu = pallas_gbsa_tile_energy_and_forces(
         pos, q, rad, sr, sig, eps, tl, atom_mask=mask_i32, box=box, interpret=interp
     )
     e_tile_ref, g_tile_ref = jax.value_and_grad(
