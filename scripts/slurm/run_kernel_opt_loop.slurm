@@ -79,6 +79,7 @@ PRECISIONS="${PRECISIONS:-single,mixed}"
 BATCH_SIZES="${BATCH_SIZES:-1,16}"
 N_STEADY="${N_STEADY:-3}"
 N_WALL="${N_WALL:-5}"
+MICRO_N_WALL="${MICRO_N_WALL:-15}"
 GPU_TAG="${GPU_TAG:-auto}"
 
 mkdir -p \
@@ -104,6 +105,7 @@ CMD=(
     --batch-sizes "${BATCH_SIZES}"
     --n-steady "${N_STEADY}"
     --n-wall "${N_WALL}"
+    --micro-n-wall "${MICRO_N_WALL}"
     --gpu-tag "${GPU_TAG}"
     --out "${OUT_JSON}"
     --out-dir "${OUT_DIR}"

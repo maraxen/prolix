@@ -61,6 +61,29 @@ DEFAULT_BASELINE_KERNELS: tuple[str, ...] = (
   "e2e_explicit_step",
 )
 
+_MICRO_KERNELS: frozenset[str] = frozenset(
+  {
+    "gbsa_tile",
+    "spme_spread_gather",
+    "bonded_all_fused",
+    "baoab_interstep",
+  }
+)
+
+
+def _resolve_cell_n_wall(
+  spec_name: str,
+  eff_n_wall: int,
+  micro_n_wall: int,
+  *,
+  cpu_smoke: bool,
+) -> int:
+  if cpu_smoke:
+    return eff_n_wall
+  if spec_name in _MICRO_KERNELS:
+    return max(int(eff_n_wall), int(micro_n_wall))
+  return eff_n_wall
+
 
 def _xtrax_version() -> str:
   try:
@@ -583,6 +606,12 @@ def _run_baseline_mode(args: argparse.Namespace, t_start: float) -> tuple[dict[s
   by_cell: dict[tuple[str, str, str, int], KernelCycleResult] = {}
   for spec, sys_idx, sys_name, prec, b in cells:
     scale = encode_scale(system_idx=sys_idx, num_replicas=b, precision=prec)
+    cell_n_wall = _resolve_cell_n_wall(
+      spec.name,
+      eff_n_wall,
+      args.micro_n_wall,
+      cpu_smoke=args.cpu_smoke,
+    )
     res = run_kernel_probe_cycle(
       spec,
       scale=scale,
@@ -590,7 +619,7 @@ def _run_baseline_mode(args: argparse.Namespace, t_start: float) -> tuple[dict[s
       diag_dir=args.diag_dir,
       stage=eff_stage,
       n_steady=eff_n_steady,
-      n_wall=eff_n_wall,
+      n_wall=cell_n_wall,
       run_diag=(False if args.cpu_smoke else not args.no_diag),
       capture_ptx=(False if args.cpu_smoke else not args.no_ptx),
       check_vjp=not args.no_vjp,
@@ -769,6 +798,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
   parser.add_argument("--smoke-kernel", default=None)
   parser.add_argument("--n-steady", type=int, default=3)
   parser.add_argument("--n-wall", type=int, default=5)
+  parser.add_argument("--micro-n-wall", type=int, default=15)
   parser.add_argument("--no-diag", action="store_true")
   parser.add_argument("--no-ptx", action="store_true")
   parser.add_argument("--no-vjp", action="store_true")

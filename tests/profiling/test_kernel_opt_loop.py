@@ -768,3 +768,21 @@ def test_live_compare_self_check_uses_precision_aware_parity_contract() -> None:
     assert checks["self_status"] == VerdictStatus.REVERT_NOISE.value
     assert checks["live_work_drop_ok"] is True
     assert checks["live_work_drop_status"] == VerdictStatus.REJECT_PARITY.value
+
+
+def test_resolve_cell_n_wall_elevates_micro_kernels_on_gpu() -> None:
+    import importlib.util
+
+    probe_path = REPO_ROOT / "scripts" / "benchmarks" / "run_kernel_opt_probe.py"
+    spec = importlib.util.spec_from_file_location("run_kernel_opt_probe_nwall_mod", probe_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    for micro in ("gbsa_tile", "spme_spread_gather", "bonded_all_fused", "baoab_interstep"):
+        assert mod._resolve_cell_n_wall(micro, 5, 15, cpu_smoke=False) == 15
+        assert mod._resolve_cell_n_wall(micro, 2, 15, cpu_smoke=True) == 2
+
+    for macro in ("morton_tile_pairs", "ragged_tile_pairs", "e2e_explicit_step"):
+        assert mod._resolve_cell_n_wall(macro, 5, 15, cpu_smoke=False) == 5
+        assert mod._resolve_cell_n_wall(macro, 2, 15, cpu_smoke=True) == 2
