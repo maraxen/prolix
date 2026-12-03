@@ -2628,6 +2628,7 @@ def _build_context_morton_runner(  # noqa: PLR0913
     )
     soa_has_det_kw = "deterministic_forces" in soa_params
     soa_has_tri_kw = "is_triclinic" in soa_params
+    soa_has_chunk_mask_kw = "pair_chunk_mask" in soa_params
     tp_build_has_tri_kw = (
         "is_triclinic" in inspect.signature(pallas_build_morton_tile_pairs_gpu).parameters
     )
@@ -2826,6 +2827,8 @@ def _build_context_morton_runner(  # noqa: PLR0913
                 soa_extra["deterministic_forces"] = bool(deterministic_forces)
             if is_triclinic and soa_has_tri_kw:
                 soa_extra["is_triclinic"] = True
+            if soa_has_chunk_mask_kw and tp_st.pair_chunk_mask is not None:
+                soa_extra["pair_chunk_mask"] = tp_st.pair_chunk_mask.reshape(max_pairs)
             e_dir, fx_d, fy_d, fz_d = _pallas_bonded_and_tile_pairs_soa(
                 1,
                 px_m,
@@ -3210,6 +3213,7 @@ def _build_context_morton_runner(  # noqa: PLR0913
                     n_act=n_act,
                     n_act_blocks=n_act_blocks,
                     max_pairs=max_pairs,
+                    pair_chunk_mask=tp_in.pair_chunk_mask,
                 )
 
             tp_k = jax.lax.cond(forces_dirty_b, _refresh_params, lambda _: tp_in, None)
@@ -4206,6 +4210,7 @@ def _build_context_morton_runner(  # noqa: PLR0913
                     n_act=n_act,
                     n_act_blocks=n_act_blocks,
                     max_pairs=max_pairs,
+                    pair_chunk_mask=tp_in.pair_chunk_mask,
                 )
 
             tp_k = jax.lax.cond(forces_dirty_b, _refresh_params, lambda _: tp_in, None)

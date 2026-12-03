@@ -1631,6 +1631,11 @@ class EnsemblePlan:
                 deterministic_forces=det_forces,
                 is_triclinic=is_triclinic,
                 interpret=interpret,
+                pair_chunk_mask=(
+                    None
+                    if tp_st.pair_chunk_mask is None
+                    else tp_st.pair_chunk_mask.reshape(B * max_pairs)
+                ),
             )
             e_tot = e_dir
             fx_tot, fy_tot, fz_tot = fx_d, fy_d, fz_d
