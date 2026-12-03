@@ -40,6 +40,8 @@ EXPECTED_SPEC_NAMES: tuple[str, ...] = (
     "ragged_tile_pairs",
     "baoab_interstep",
     "e2e_explicit_step",
+    "prolate_tile_pairs",
+    "e2e_prolate_step",
 )
 
 
@@ -73,7 +75,7 @@ def _eval_corrupt_output(
 
 def test_kernel_probe_specs_registry_has_all_seven_specs() -> None:
     assert set(KERNEL_PROBE_SPECS.keys()) == set(EXPECTED_SPEC_NAMES)
-    assert len(KERNEL_PROBE_SPECS) == 7
+    assert len(KERNEL_PROBE_SPECS) == 9
     assert len(SYSTEM_PRESETS) >= 1
 
     listed = list_kernel_probe_specs()

@@ -35,6 +35,7 @@ import jax.numpy as jnp
 import numpy as np
 from xtrax.intent import Context
 
+from prolix.constants import PROLATE_P1_BETAS
 from prolix.export import in_export_context
 from prolix.physics.lj_pme import (
     _bspline5,
@@ -44,6 +45,7 @@ from prolix.physics.lj_pme import (
     resolve_ljpme_parameters,
     spread_dispersion_charges,
 )
+from prolix.physics.pallas_bonded import _triton_gpu_available
 from prolix.physics.pbc import box_volume, invert_box_lower_triangular
 from prolix.physics.pme import (
     COULOMB_CONSTANT,
@@ -58,7 +60,6 @@ from prolix.physics.pme import (
     resolve_use_pallas_pme,
     spread_charges,
 )
-from prolix.physics.pallas_bonded import _triton_gpu_available
 from prolix.physics.pme_pallas import make_gather_op
 
 __all__ = [
@@ -78,6 +79,7 @@ __all__ = [
     "prolate_p1_self_energy_coeff",
     "prolate_p6_self_energy_coeff",
     "prolate_p1_dc_coeff",
+    "prolate_p1_influence_function",
     "prolate_spme_electrostatics",
     "prolate_dispersion_pme",
 ]
@@ -88,15 +90,7 @@ PROLATE_C6: float = 12.764031957789484
 
 # 90-digit arbitrary-precision optimal C^2 polynomial coefficients in y = 1 - r^2 / r_c^2:
 # P_p(x) = sum_{j=0}^M beta_j * (1 - x)^j = sum_{m=0}^M a_m * x^m
-PROLATE_P1_BETAS: tuple[float, ...] = (
-    1.0,
-    0.5,
-    0.375,
-    0.24172490174584002,
-    0.37912310262347643,
-    -0.14000915083912296,
-    0.24981000628276703,
-)
+# (PROLATE_P1_BETAS lives in prolix.constants for zero-cycle leaf sharing.)
 
 PROLATE_P1_COEFFS: tuple[float, ...] = (
     2.6056488598129603,
@@ -1105,7 +1099,7 @@ def _reciprocal_k2_and_vol(
     return four_pi2 * m_sq, box_arr[0] * box_arr[1] * box_arr[2]
 
 
-def _prolate_p1_influence_function(
+def prolate_p1_influence_function(
     grid_dims: tuple[int, int, int],
     box_size: jnp.ndarray,
     r_c: float,
@@ -1113,12 +1107,13 @@ def _prolate_p1_influence_function(
     deconv_mode: DeconvMode = "ik_rms16",
     is_triclinic: bool = False,
 ) -> jnp.ndarray:
+    """Compute Prolate ``P=1`` SPME reciprocal influence grid ``G(k)`` with order-4 B-spline deconvolution."""
     box_arr = jnp.asarray(box_size)
     if box_arr.ndim == 3 or (
         box_arr.ndim == 2 and not is_triclinic and not _is_triclinic_box_array(box_arr)
     ):
         return jax.vmap(
-            lambda b: _prolate_p1_influence_function(
+            lambda b: prolate_p1_influence_function(
                 grid_dims,
                 b,
                 r_c,
@@ -1147,6 +1142,9 @@ def _prolate_p1_influence_function(
     )
     g_mesh = hat_l1 / (vol * b_sq)
     return g_mesh.at[0, 0, 0].set(0.0)
+
+
+_prolate_p1_influence_function = prolate_p1_influence_function
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(4, 5, 6, 7, 8, 9))

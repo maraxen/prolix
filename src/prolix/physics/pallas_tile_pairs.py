@@ -18,6 +18,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import triton as plt
 from jax.scipy.special import erf, erfc
 
+from prolix.constants import PROLATE_P1_BETAS
 from prolix.export import in_export_context, resolve_pallas_compiler_params
 from prolix.physics.optimization import _lj_switch_weight_and_deriv
 from prolix.physics.pallas_bonded import (
@@ -158,6 +159,33 @@ def _normalize_lj_combining_rule(lj_combining_rule: str) -> str:
             "expected 'lorentz_berthelot' or 'geometric'."
         )
     return rule
+
+
+def _normalize_electrostatic_splitting(electrostatic_splitting: str) -> str:
+    """Validate and canonicalize ``electrostatic_splitting`` to ``'ewald'`` or ``'prolate_p1'``."""
+    splitting = str(electrostatic_splitting).strip().lower().replace("-", "_")
+    if splitting in ("ewald", "spme", "pme"):
+        return "ewald"
+    if splitting in ("prolate_p1", "prolate", "prolate_pme"):
+        return "prolate_p1"
+    raise ValueError(
+        f"Unsupported electrostatic_splitting={electrostatic_splitting!r}; "
+        "expected 'ewald' or 'prolate_p1'."
+    )
+
+
+def _triton_prolate_p1_poly_and_dp_dy(
+    y: jax.Array,
+    dtype: Any,
+) -> tuple[jax.Array, jax.Array]:
+    """Evaluate Prolate P=1 ``P_1(1 - y)`` and ``dP_1/dy`` via degree-6 Horner FMAs."""
+    p_val = jnp.asarray(PROLATE_P1_BETAS[6], dtype=dtype)
+    for b_j in reversed(PROLATE_P1_BETAS[:-1]):
+        p_val = jnp.asarray(b_j, dtype=dtype) + y * p_val
+    dp_dy = jnp.asarray(6.0 * PROLATE_P1_BETAS[6], dtype=dtype)
+    for j in range(5, 0, -1):
+        dp_dy = jnp.asarray(float(j) * PROLATE_P1_BETAS[j], dtype=dtype) + y * dp_dy
+    return p_val, dp_dy
 
 
 def reaction_field_k_c(cutoff: float, rf_dielectric: float) -> tuple[float, float]:
@@ -1858,16 +1886,23 @@ def _pallas_bonded_and_tile_pairs_soa(  # noqa: PLR0913
     is_unit_lam: bool = False,
     interpret: bool | None = None,
     pair_chunk_mask: jax.Array | None = None,
+    electrostatic_splitting: str = "ewald",
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    """MK-65/71 + v3.7/v3.8/v3.9: Morton 32x32 tile-pairs + 6 bonded CTA groups (ortho/triclinic, LB/geometric, SPME/RF/LJ-PME, 2^20 det planes)."""
+    """MK-65/71 + v3.7/v3.8/v3.9: Morton 32x32 tile-pairs + 6 bonded CTA groups (ortho/triclinic, LB/geometric, SPME/Prolate/RF/LJ-PME, 2^20 det planes)."""
     comb_rule = _normalize_lj_combining_rule(lj_combining_rule)
     is_geom = comb_rule == "geometric"
+    splitting_norm = _normalize_electrostatic_splitting(electrostatic_splitting)
+    is_prolate_p1 = splitting_norm == "prolate_p1"
     eff_tri = bool(is_triclinic)
     unit_lam = bool(is_unit_lam)
     lj_alpha_f = float(lj_pme_alpha)
     has_ljpme = lj_alpha_f > 0.0
     inc_ljpme_ex = bool(include_ljpme_excl)
     has_fin_cut = float(cutoff) < 1.0e15
+    if is_prolate_p1 and (float(cutoff) <= 0.0 or not has_fin_cut):
+        raise ValueError(
+            f"electrostatic_splitting='prolate_p1' requires a finite positive cutoff, got {cutoff!r}."
+        )
     l6_rc_f = _ewald_p6_lr_host(lj_alpha_f, float(cutoff) * float(cutoff)) if (has_ljpme and has_fin_cut) else 0.0
     keep_excl = bool(include_pme_excl_erf) or (has_ljpme and inc_ljpme_ex)
     interpret = ((not _triton_gpu_available()) if interpret is None else bool(interpret)) or in_export_context()
@@ -1887,7 +1922,7 @@ def _pallas_bonded_and_tile_pairs_soa(  # noqa: PLR0913
     has_chunk_mask = pair_chunk_mask is not None
     cmask_flat = (
         pair_chunk_mask.reshape(B * max_pairs).astype(jnp.int32)
-        if has_chunk_mask
+        if pair_chunk_mask is not None
         else jnp.zeros((1,), dtype=jnp.int32)
     )
     if not has_ljpme:
@@ -1937,7 +1972,7 @@ def _pallas_bonded_and_tile_pairs_soa(  # noqa: PLR0913
     box_elems = 9 if eff_tri else 3
     s_box = box_elems if int(box_flat.size) >= B * box_elems and B > 1 else (box_elems if B == 1 else 0)
     s_lam = 1 if int(lam_flat.size) == B and B > 1 else 0
-    has_rf = (pme_alpha <= 0.0) and (rf_dielectric is not None)
+    has_rf = (not is_prolate_p1) and (pme_alpha <= 0.0) and (rf_dielectric is not None)
     k_rf_f, c_rf_f = reaction_field_k_c(cutoff, rf_dielectric) if has_rf and rf_dielectric is not None else (0.0, 0.0)
 
     def _eval_tp_cta(  # noqa: PLR0913
@@ -1994,6 +2029,12 @@ def _pallas_bonded_and_tile_pairs_soa(  # noqa: PLR0913
             k_rf_c = jnp.asarray(k_rf_f, dtype=dtype)
             two_k_rf_c = jnp.asarray(2.0 * k_rf_f, dtype=dtype)
             c_rf_c = jnp.asarray(c_rf_f, dtype=dtype)
+            inv_rc_f = 1.0 / float(cutoff) if is_prolate_p1 else 0.0
+            inv_cut_sq_f = inv_rc_f * inv_rc_f
+            inv_rc3_f = inv_rc_f * inv_cut_sq_f
+            inv_rc_c = jnp.asarray(inv_rc_f, dtype=dtype)
+            inv_cut_sq_c = jnp.asarray(inv_cut_sq_f, dtype=dtype)
+            two_inv_rc3_c = jnp.asarray(2.0 * inv_rc3_f, dtype=dtype)
             lane32 = jnp.arange(_NB_BLOCK_N, dtype=jnp.int32)
             lane8 = jnp.arange(_NB_CHUNK_J, dtype=jnp.int32)
             n_j_chunks = _NB_BLOCK_N // _NB_CHUNK_J
@@ -2173,7 +2214,17 @@ def _pallas_bonded_and_tile_pairs_soa(  # noqa: PLR0913
                             neg_de_lj_r = (zero - w_v * dv_lj) * inv_r
 
                     qq = cqi1[:, None] * qj8[None, :]
-                    if pme_alpha > 0.0:
+                    if is_prolate_p1:
+                        y = jnp.maximum(one - r2_raw * inv_cut_sq_c, zero)
+                        p_val, dp_dy = _triton_prolate_p1_poly_and_dp_dy(y, dtype)
+                        inv_r3 = inv_r * inv_r2
+                        if include_pme_excl_erf:
+                            e_c = qq * (w_e * inv_r - inv_rc_c * p_val) if compute_energy else zero
+                            neg_de_c_r = qq * (w_e * inv_r3 - two_inv_rc3_c * dp_dy)
+                        else:
+                            e_c = qq * w_e * (inv_r - inv_rc_c * p_val) if compute_energy else zero
+                            neg_de_c_r = qq * w_e * (inv_r3 - two_inv_rc3_c * dp_dy)
+                    elif pme_alpha > 0.0:
                         ar = alpha_c * dist
                         ex_t = jnp.exp(zero - ar * ar)
                         erfc_v = (
@@ -3181,6 +3232,7 @@ def pallas_tile_pairs_param_grads(  # noqa: PLR0913
     is_triclinic: bool = False,
     return_box_grad: bool = False,
     interpret: bool | None = None,
+    electrostatic_splitting: str = "ewald",
 ) -> (
     tuple[jax.Array, jax.Array, jax.Array, jax.Array]
     | tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]
@@ -3188,10 +3240,16 @@ def pallas_tile_pairs_param_grads(  # noqa: PLR0913
     """MK-73 + v3.9: Native O(N) memory 2D-grid Pallas parameter & box gradient kernel for 32x32 tile pairs."""
     comb_rule_bwd = _normalize_lj_combining_rule(lj_combining_rule)
     is_geom_bwd = comb_rule_bwd == "geometric"
+    splitting_bwd = _normalize_electrostatic_splitting(electrostatic_splitting)
+    is_prolate_p1_bwd = splitting_bwd == "prolate_p1"
     lj_alpha_bwd = float(lj_pme_alpha)
     has_ljpme_bwd = lj_alpha_bwd > 0.0
     inc_ljpme_ex_bwd = bool(include_ljpme_excl)
     has_fin_cut_bwd = float(cutoff) < 1.0e15
+    if is_prolate_p1_bwd and (float(cutoff) <= 0.0 or not has_fin_cut_bwd):
+        raise ValueError(
+            f"electrostatic_splitting='prolate_p1' requires a finite positive cutoff, got {cutoff!r}."
+        )
     l6_rc_bwd = (
         _ewald_p6_lr_host(lj_alpha_bwd, float(cutoff) * float(cutoff))
         if (has_ljpme_bwd and has_fin_cut_bwd)
@@ -3200,7 +3258,7 @@ def pallas_tile_pairs_param_grads(  # noqa: PLR0913
     keep_excl_bwd = bool(include_pme_excl_erf) or (has_ljpme_bwd and inc_ljpme_ex_bwd)
     interpret = ((not _triton_gpu_available()) if interpret is None else bool(interpret)) or in_export_context()
     b_pos, b_q, b_sig, b_eps, b_mask, b_tp, b_ef, b_e14, b_box, b_lam = in_b
-    has_rf_bwd = (pme_alpha <= 0.0) and (rf_dielectric is not None)
+    has_rf_bwd = (not is_prolate_p1_bwd) and (pme_alpha <= 0.0) and (rf_dielectric is not None)
     k_rf_bwd, c_rf_bwd = reaction_field_k_c(cutoff, rf_dielectric) if has_rf_bwd and rf_dielectric is not None else (0.0, 0.0)
     N_orig = int(positions.shape[1] if b_pos else positions.shape[0])
     M_pairs = int(tile_pairs.shape[1] if b_tp else tile_pairs.shape[0])
@@ -3298,6 +3356,12 @@ def pallas_tile_pairs_param_grads(  # noqa: PLR0913
         cut_sq = jnp.asarray(cutoff * cutoff, dtype=dtype)
         coul_c = jnp.asarray(coulomb_constant, dtype=dtype)
         alpha_c = jnp.asarray(pme_alpha, dtype=dtype)
+        inv_rc_bwd_f = 1.0 / float(cutoff) if is_prolate_p1_bwd else 0.0
+        inv_cut_sq_bwd_f = inv_rc_bwd_f * inv_rc_bwd_f
+        inv_rc3_bwd_f = inv_rc_bwd_f * inv_cut_sq_bwd_f
+        inv_rc_bwd_c = jnp.asarray(inv_rc_bwd_f, dtype=dtype)
+        inv_cut_sq_bwd_c = jnp.asarray(inv_cut_sq_bwd_f, dtype=dtype)
+        two_inv_rc3_bwd_c = jnp.asarray(2.0 * inv_rc3_bwd_f, dtype=dtype)
         lane32 = jnp.arange(_NB_BLOCK_N, dtype=jnp.int32)
         ut_mask = lane32[:, None] < lane32[None, :]
         bit_sh = lane32[None, :]
@@ -3483,7 +3547,16 @@ def pallas_tile_pairs_param_grads(  # noqa: PLR0913
 
                     # dE/dq & radial Coulomb derivative for analytical dE/d(box)
                     qq = coul_c * qi[:, None] * qj[None, :]
-                    if pme_alpha > 0.0:
+                    if is_prolate_p1_bwd:
+                        y_b = jnp.maximum(one - r2_raw * inv_cut_sq_bwd_c, zero)
+                        p_val_b, dp_dy_b = _triton_prolate_p1_poly_and_dp_dy(y_b, dtype)
+                        if include_pme_excl_erf:
+                            cfac = we * inv_r - inv_rc_bwd_c * p_val_b
+                            de_c_r = qq * (two_inv_rc3_bwd_c * dp_dy_b * dist - we * inv_r2_c)
+                        else:
+                            cfac = we * (inv_r - inv_rc_bwd_c * p_val_b)
+                            de_c_r = qq * we * (two_inv_rc3_bwd_c * dp_dy_b * dist - inv_r2_c)
+                    elif pme_alpha > 0.0:
                         ar = alpha_c * dist
                         ex_t = jnp.exp(zero - ar * ar)
                         if include_pme_excl_erf:
@@ -3597,7 +3670,7 @@ def pallas_tile_pairs_param_grads(  # noqa: PLR0913
     return grad_q, grad_s, grad_e, grad_l
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(15, 43)))
+@functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(15, 44)))
 def _pallas_bonded_and_tile_pairs_energy_diff(  # noqa: PLR0913
     positions_m: jax.Array,
     charges_m: jax.Array,
@@ -3642,6 +3715,7 @@ def _pallas_bonded_and_tile_pairs_energy_diff(  # noqa: PLR0913
     is_triclinic: bool,
     interpret: bool,
     is_unit_lam: bool,
+    electrostatic_splitting: str,
 ) -> jax.Array:
     n_act_pad = n_act_blocks * _NB_BLOCK_N
     pos_b = positions_m[None, ...] if single_in else positions_m
@@ -3693,6 +3767,7 @@ def _pallas_bonded_and_tile_pairs_energy_diff(  # noqa: PLR0913
         is_unit_lam=is_unit_lam,
         interpret=interpret,
         pair_chunk_mask=pair_chunk_mask,
+        electrostatic_splitting=electrostatic_splitting,
     )
     e_out = e_sum[0] if single_in else e_sum
     return e_out.astype(positions_m.dtype)
@@ -3742,6 +3817,7 @@ def _pallas_bonded_and_tile_pairs_energy_fwd(  # noqa: PLR0913
     is_triclinic: bool,
     interpret: bool,
     is_unit_lam: bool,
+    electrostatic_splitting: str,
 ):
     n_act_pad = n_act_blocks * _NB_BLOCK_N
     pos_b = positions_m[None, ...] if single_in else positions_m
@@ -3793,6 +3869,7 @@ def _pallas_bonded_and_tile_pairs_energy_fwd(  # noqa: PLR0913
         is_unit_lam=is_unit_lam,
         interpret=interpret,
         pair_chunk_mask=pair_chunk_mask,
+        electrostatic_splitting=electrostatic_splitting,
     )
     e_out = (e_sum[0] if single_in else e_sum).astype(positions_m.dtype)
     residuals = (
@@ -3846,6 +3923,7 @@ def _pallas_bonded_and_tile_pairs_energy_bwd(  # noqa: PLR0913
     is_triclinic: bool,
     interpret: bool,
     is_unit_lam: bool,
+    electrostatic_splitting: str,
     residuals: Any,
     g: jax.Array,
 ):
@@ -3937,6 +4015,7 @@ def _pallas_bonded_and_tile_pairs_energy_bwd(  # noqa: PLR0913
         is_triclinic=is_triclinic,
         return_box_grad=True,
         interpret=interpret,
+        electrostatic_splitting=electrostatic_splitting,
     )
     dq, dsig, deps, dlam, d_box_tp = cast(
         "tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]", grad_5
@@ -4027,9 +4106,11 @@ def pallas_bonded_and_tile_pairs_fused(  # noqa: PLR0913
     return_forces: bool = False,
     interpret: bool | None = None,
     pair_chunk_mask: jax.Array | None = None,
+    electrostatic_splitting: str = "ewald",
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
-    """Differentiable Morton 32x32 tile-pair + bonded evaluator with ortho/triclinic MIC, LB/geometric mixing, LJ-PME, and 2^20 deterministic planes."""
+    """Differentiable Morton 32x32 tile-pair + bonded evaluator with ortho/triclinic MIC, LB/geometric mixing, LJ-PME, Prolate P=1, and 2^20 deterministic planes."""
     comb_norm = _normalize_lj_combining_rule(lj_combining_rule)
+    splitting_norm = _normalize_electrostatic_splitting(electrostatic_splitting)
     single_in = positions_m.ndim == 2
     pos_b = positions_m[None, ...] if single_in else positions_m
     B = int(pos_b.shape[0])
@@ -4105,6 +4186,7 @@ def pallas_bonded_and_tile_pairs_fused(  # noqa: PLR0913
             is_unit_lam=is_unit_lam,
             interpret=eff_interpret,
             pair_chunk_mask=pair_chunk_mask,
+            electrostatic_splitting=splitting_norm,
         )
         f_b = jnp.stack(
             [fx_m.reshape(B, n_act_pad), fy_m.reshape(B, n_act_pad), fz_m.reshape(B, n_act_pad)],
@@ -4158,6 +4240,7 @@ def pallas_bonded_and_tile_pairs_fused(  # noqa: PLR0913
         eff_tri,
         eff_interpret,
         is_unit_lam,
+        splitting_norm,
     )
 
 
@@ -4197,6 +4280,7 @@ def pallas_morton_tile_pairs_energy(  # noqa: PLR0913
     separate_bonded_kernel: bool = True,
     is_triclinic: bool = False,
     interpret: bool | None = None,
+    electrostatic_splitting: str = "ewald",
 ) -> jax.Array:
     """Atom-order differentiable Morton 32x32 tile-pair energy (with ``@jax.custom_vjp`` wrt ``pos, q, sig, eps, box``)."""
     single_in = positions.ndim == 2
@@ -4293,6 +4377,7 @@ def pallas_morton_tile_pairs_energy(  # noqa: PLR0913
         return_forces=False,
         interpret=eff_interpret,
         pair_chunk_mask=tp.pair_chunk_mask,
+        electrostatic_splitting=electrostatic_splitting,
     )
     e_b_arr = cast("jax.Array", e_b)
     return (e_b_arr[0] if single_in else e_b_arr).astype(positions.dtype)
@@ -4335,6 +4420,7 @@ def pallas_morton_tile_pairs_forces(  # noqa: PLR0913
     is_triclinic: bool = False,
     return_energy: bool = False,
     interpret: bool | None = None,
+    electrostatic_splitting: str = "ewald",
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Atom-order Morton 32x32 tile-pair forces (and optional energy, differentiable under ``jax.grad``)."""
     single_in = positions.ndim == 2
@@ -4375,6 +4461,7 @@ def pallas_morton_tile_pairs_forces(  # noqa: PLR0913
 
     if return_energy and any(
         isinstance(x, jax.interpreters.ad.JVPTracer)
+        or (isinstance(x, jax.core.Tracer) and type(x).__name__ in ("JVPTracer", "LinearizeTracer"))
         for x in (positions, charges, sigmas, epsilons, box)
     ):
         e_ad = pallas_morton_tile_pairs_energy(
@@ -4409,6 +4496,7 @@ def pallas_morton_tile_pairs_forces(  # noqa: PLR0913
             separate_bonded_kernel=separate_bonded_kernel,
             is_triclinic=eff_tri,
             interpret=eff_interpret,
+            electrostatic_splitting=electrostatic_splitting,
         )
         g_pos = jax.grad(
             lambda p_: jnp.sum(
@@ -4444,6 +4532,7 @@ def pallas_morton_tile_pairs_forces(  # noqa: PLR0913
                     separate_bonded_kernel=separate_bonded_kernel,
                     is_triclinic=eff_tri,
                     interpret=eff_interpret,
+                    electrostatic_splitting=electrostatic_splitting,
                 )
             )
         )(jax.lax.stop_gradient(positions))
@@ -4508,6 +4597,7 @@ def pallas_morton_tile_pairs_forces(  # noqa: PLR0913
         return_forces=True,
         interpret=eff_interpret,
         pair_chunk_mask=tp.pair_chunk_mask,
+        electrostatic_splitting=electrostatic_splitting,
     )
     e_b, f_m_b = cast("tuple[jax.Array, jax.Array]", res_ef)
     inv_act = tp.inv_perm[:, : tp.n_act]

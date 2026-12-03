@@ -64,6 +64,10 @@ from prolix.physics.pme_op import (
     spread_reference,
 )
 from prolix.physics.pme_pallas import gather_pallas, spread_charges_pallas
+from prolix.physics.prolate_splitting import (
+    prolate_p1_influence_function,
+    prolate_p1_long_range_value_and_d_dr2,
+)
 from prolix.physics.settle import (
     TIP3P_RHH,
     TIP3P_ROH,
@@ -945,6 +949,259 @@ def _reference_morton_tile_pairs(*args: Any) -> tuple[jax.Array, jax.Array]:
     pos_m = jnp.take_along_axis(positions, tp.perm[:, :, None], axis=1)
     tile_pairs = jnp.stack([tp.pair_ti, tp.pair_tj], axis=-1)
     e_vec, f_m = _nonbonded_ref_energy_and_forces_per_replica(
+        pos_m,
+        tp.q_m,
+        tp.sig_m,
+        tp.eps_m,
+        tp.mask_m,
+        tile_pairs,
+        tp.excl_full_bits,
+        tp.excl_14_bits,
+        box6,
+        tp.n_valid_pairs,
+    )
+    f_atom = jnp.take_along_axis(f_m, tp.inv_perm[:, :, None], axis=1)
+    return e_vec.astype(dtype), f_atom.astype(dtype)
+
+
+# ---------------------------------------------------------------------------
+# 1b. prolate_tile_pairs (optional Prolate P=1 splitting probe)
+# ---------------------------------------------------------------------------
+
+
+def inputs_prolate_tile_pairs(scale: int) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    """Build plain-array inputs for ``run_prolate_tile_pairs``."""
+    return inputs_morton_tile_pairs(scale)
+
+
+@_jit_unless_export
+def run_prolate_tile_pairs(  # noqa: PLR0913
+    positions: jax.Array,
+    charges: jax.Array,
+    sigmas: jax.Array,
+    epsilons: jax.Array,
+    box: jax.Array,
+    atom_mask: jax.Array,
+    perm: jax.Array,
+    inv_perm: jax.Array,
+    q_m: jax.Array,
+    sig_m: jax.Array,
+    eps_m: jax.Array,
+    mask_m: jax.Array,
+    pair_ti: jax.Array,
+    pair_tj: jax.Array,
+    excl_full_bits: jax.Array,
+    excl_14_bits: jax.Array,
+    n_valid_pairs: jax.Array,
+    ref_positions: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """Execute ``pallas_morton_tile_pairs_forces(..., electrostatic_splitting='prolate_p1', return_energy=True)``."""
+    args = (
+        positions,
+        charges,
+        sigmas,
+        epsilons,
+        box,
+        atom_mask,
+        perm,
+        inv_perm,
+        q_m,
+        sig_m,
+        eps_m,
+        mask_m,
+        pair_ti,
+        pair_tj,
+        excl_full_bits,
+        excl_14_bits,
+        n_valid_pairs,
+        ref_positions,
+    )
+    tp = _unpack_morton_tp_state(args)
+    B = int(positions.shape[0])
+    is_tri = _infer_tri_flag(box, B)
+    interp = (not _triton_gpu_available()) or in_export_context()
+    res = pallas_morton_tile_pairs_forces(
+        positions,
+        charges,
+        sigmas,
+        epsilons,
+        box,
+        atom_mask=atom_mask,
+        tile_state=tp,
+        n_act=tp.n_act,
+        pme_alpha=0.0,
+        cutoff=_CUTOFF_A,
+        include_pme_excl_erf=True,
+        scale_14_vdw=_SCALE_14_VDW,
+        scale_14_elec=_SCALE_14_ELEC,
+        is_triclinic=is_tri,
+        return_energy=True,
+        interpret=interp,
+        electrostatic_splitting="prolate_p1",
+    )
+    return cast("tuple[jax.Array, jax.Array]", res)
+
+
+def _prolate_tile_pairs_ref_energy_and_forces_per_replica(
+    pos_b: jax.Array,
+    q_b: jax.Array,
+    sig_b: jax.Array,
+    eps_b: jax.Array,
+    mask_b: jax.Array,
+    tile_pairs_b: jax.Array,
+    ef_b: jax.Array,
+    e14_b: jax.Array,
+    box6_b: jax.Array,
+    n_valid_b: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """Pure-JAX Prolate P=1 tile-pair reference energy and forces per replica."""
+    B, N, _ = pos_b.shape
+    M_pairs = int(tile_pairs_b.shape[1])
+    dtype = pos_b.dtype
+    if B == 0 or N == 0 or M_pairs == 0:
+        return jnp.zeros((B,), dtype=dtype), jnp.zeros_like(pos_b)
+
+    n_blocks = max(1, (N + 31) // 32)
+    n_pad = n_blocks * 32
+    pad_n = n_pad - N
+    zero = jnp.asarray(0.0, dtype=dtype)
+    one = jnp.asarray(1.0, dtype=dtype)
+    half = jnp.asarray(0.5, dtype=dtype)
+    four = jnp.asarray(4.0, dtype=dtype)
+    cut_sq = jnp.asarray(_CUTOFF_A * _CUTOFF_A, dtype=dtype)
+    s14_v = jnp.asarray(_SCALE_14_VDW, dtype=dtype)
+    s14_e = jnp.asarray(_SCALE_14_ELEC, dtype=dtype)
+    coul_c = jnp.asarray(COULOMB_CONSTANT, dtype=dtype)
+    lane = jnp.arange(32, dtype=jnp.int32)
+    upper_tri = lane[:, None] < lane[None, :]
+    shifts = lane[None, :]
+
+    def _eval_one(
+        p_1: jax.Array,
+        q_1: jax.Array,
+        sig_1: jax.Array,
+        eps_1: jax.Array,
+        m_1: jax.Array,
+        tp_1: jax.Array,
+        ef_1: jax.Array,
+        e14_1: jax.Array,
+        bx_1: jax.Array,
+        nv_1: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        def _energy_1(p_in: jax.Array) -> jax.Array:
+            pos_1 = p_in[0]
+            q_i = q_1[0]
+            sig_i = sig_1[0]
+            eps_i = eps_1[0]
+            msk_i = m_1[0].astype(jnp.bool_)
+            tp_i = tp_1[0]
+            ef_i = ef_1[0]
+            e14_i = e14_1[0]
+            bx_i = bx_1[0]
+            nv_i = nv_1[0].astype(jnp.int32)
+            if pad_n > 0:
+                pos_1 = jnp.pad(pos_1, ((0, pad_n), (0, 0)))
+                q_i = jnp.pad(q_i, (0, pad_n))
+                sig_i = jnp.pad(sig_i, (0, pad_n), constant_values=1.0)
+                eps_i = jnp.pad(eps_i, (0, pad_n))
+                msk_i = jnp.pad(msk_i, (0, pad_n), constant_values=False)
+
+            def _pair_e(p_idx, tp_entry, ef_bits, e14_bits):
+                ti, tj = tp_entry[0], tp_entry[1]
+                v_tp = (p_idx < nv_i) & (ti >= 0) & (tj >= 0) & (ti < n_blocks) & (tj < n_blocks)
+                s_ti = jnp.clip(ti, 0, n_blocks - 1)
+                s_tj = jnp.clip(tj, 0, n_blocks - 1)
+                oi = s_ti * 32 + lane
+                oj = s_tj * 32 + lane
+                pi = pos_1[oi]
+                pj = pos_1[oj]
+                mi = msk_i[oi] & (oi < N)
+                mj = msk_i[oj] & (oj < N)
+                is_full = ((ef_bits[:, None] >> shifts) & jnp.int32(1)) != 0
+                is_14 = ((e14_bits[:, None] >> shifts) & jnp.int32(1)) != 0
+                geom_ok = jnp.where(s_ti == s_tj, upper_tri, True)
+                valid = v_tp & mi[:, None] & mj[None, :] & geom_ok
+
+                dx = pi[:, None, 0] - pj[None, :, 0]
+                dy = pi[:, None, 1] - pj[None, :, 1]
+                dz = pi[:, None, 2] - pj[None, :, 2]
+                ax, by, cz, bx_t, cx_t, cy_t = bx_i[0], bx_i[1], bx_i[2], bx_i[3], bx_i[4], bx_i[5]
+                sz = jnp.where(cz > zero, jnp.floor(dz / jnp.where(cz > zero, cz, one) + half), zero)
+                dx = dx - sz * cx_t
+                dy = dy - sz * cy_t
+                dz = dz - sz * cz
+                sy = jnp.where(by > zero, jnp.floor(dy / jnp.where(by > zero, by, one) + half), zero)
+                dx = dx - sy * bx_t
+                dy = dy - sy * by
+                sx = jnp.where(ax > zero, jnp.floor(dx / jnp.where(ax > zero, ax, one) + half), zero)
+                dx = dx - sx * ax
+
+                raw_r2 = dx * dx + dy * dy + dz * dz
+                act = valid & (raw_r2 < cut_sq)
+                r2 = raw_r2 + jnp.asarray(1e-12, dtype=dtype)
+                dist = jnp.sqrt(r2)
+                inv_d = jnp.where(act, one / dist, zero)
+                w_v = jnp.where(is_full, zero, jnp.where(is_14, s14_v, one))
+                w_e = jnp.where(is_full, zero, jnp.where(is_14, s14_e, one))
+
+                sig_ij = half * (sig_i[oi][:, None] + sig_i[oj][None, :])
+                eps_prod = eps_i[oi][:, None] * eps_i[oj][None, :]
+                eps_pos = eps_prod > zero
+                eps_ij = jnp.where(eps_pos, jnp.sqrt(jnp.where(eps_pos, eps_prod, one)), zero)
+                s2 = sig_ij * sig_ij
+                s6 = s2 * s2 * s2
+                r2_lj = jnp.where(act, r2, one)
+                r6 = r2_lj * r2_lj * r2_lj
+                denom_lj = jnp.maximum(r6, jnp.asarray(1e-6, dtype=dtype) * s6 + jnp.asarray(1e-30, dtype=dtype))
+                x_inv6 = jnp.where(act, s6 / denom_lj, zero)
+                e_lj = w_v * four * eps_ij * (x_inv6 * x_inv6 - x_inv6)
+
+                qq = coul_c * q_i[oi][:, None] * q_i[oj][None, :]
+                r2_safe = jnp.where(act, raw_r2, cut_sq)
+                l1, _ = prolate_p1_long_range_value_and_d_dr2(r2_safe, _CUTOFF_A)
+                e_coul = qq * (w_e * inv_d - l1)
+                return jnp.sum(jnp.where(act, e_lj + e_coul, zero))
+
+            return jnp.sum(jax.vmap(_pair_e)(jnp.arange(M_pairs, dtype=jnp.int32), tp_i, ef_i, e14_i))
+
+        e_val, g_pos = jax.value_and_grad(_energy_1)(p_1)
+        return e_val.astype(dtype), (-g_pos[0]).astype(dtype)
+
+    if B == 1:
+        e_0, f_0 = _eval_one(pos_b, q_b, sig_b, eps_b, mask_b, tile_pairs_b, ef_b, e14_b, box6_b, n_valid_b)
+        return e_0[None], f_0[None]
+
+    def _slice_rep(arr: jax.Array, b_idx: jax.Array) -> jax.Array:
+        if arr.shape[0] == 1:
+            return arr[:1]
+        return jax.lax.dynamic_index_in_dim(arr, b_idx, axis=0, keepdims=True)
+
+    return jax.lax.map(
+        lambda b_idx: _eval_one(
+            _slice_rep(pos_b, b_idx),
+            _slice_rep(q_b, b_idx),
+            _slice_rep(sig_b, b_idx),
+            _slice_rep(eps_b, b_idx),
+            _slice_rep(mask_b, b_idx),
+            _slice_rep(tile_pairs_b, b_idx),
+            _slice_rep(ef_b, b_idx),
+            _slice_rep(e14_b, b_idx),
+            _slice_rep(box6_b, b_idx),
+            _slice_rep(n_valid_b, b_idx),
+        ),
+        jnp.arange(B, dtype=jnp.int32),
+    )
+
+
+def _reference_prolate_tile_pairs(*args: Any) -> tuple[jax.Array, jax.Array]:
+    positions, _q, _sig, _eps, box, _atom_mask = args[:6]
+    tp = _unpack_morton_tp_state(args)
+    B = int(positions.shape[0])
+    dtype = positions.dtype
+    box6 = _box_to_box6_batch(box, B, dtype)
+    pos_m = jnp.take_along_axis(positions, tp.perm[:, :, None], axis=1)
+    tile_pairs = jnp.stack([tp.pair_ti, tp.pair_tj], axis=-1)
+    e_vec, f_m = _prolate_tile_pairs_ref_energy_and_forces_per_replica(
         pos_m,
         tp.q_m,
         tp.sig_m,
@@ -2356,8 +2613,6 @@ def _reference_e2e_explicit_step(*args: Any) -> tuple[jax.Array, jax.Array, jax.
     pos_m = jnp.take_along_axis(pos_f32, tp.perm[:, :, None], axis=1)
     tile_pairs = jnp.stack([tp.pair_ti, tp.pair_tj], axis=-1)
     lam_arr = jnp.ones((B,), dtype=jnp.float32)
-    s14v = jnp.full((B,), _SCALE_14_VDW, dtype=jnp.float32)
-    s14e = jnp.full((B,), _SCALE_14_ELEC, dtype=jnp.float32)
 
     _, f_dir_m = _nonbonded_ref_energy_and_forces_per_replica(
         pos_m,
@@ -2472,6 +2727,337 @@ def _work_e2e_explicit_step(
         "active_work_ratio": min(1.0, max(1e-6, active_tp / cap_tp)),
         "ctas_per_atomic_target": active_tp / float(B * n_blk),
     }
+
+
+# ---------------------------------------------------------------------------
+# 7b. e2e_prolate_step (optional Prolate P=1 end-to-end explicit step probe)
+# ---------------------------------------------------------------------------
+
+
+def inputs_e2e_prolate_step(scale: int) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    """Build plain-array inputs for ``run_e2e_prolate_step`` (single & mixed)."""
+    args, kwargs = inputs_e2e_explicit_step(scale)
+    cfg = decode_scale(scale)
+    preset = _preset_for(cfg.system_idx)
+    grid_dims = preset.grid_dims
+    is_tri = bool(preset.is_triclinic)
+    box_f32 = args[9].astype(jnp.float32)
+    G_prolate = prolate_p1_influence_function(
+        grid_dims,
+        box_f32,
+        _CUTOFF_A,
+        order=4,
+        deconv_mode="ik_rms16",
+        is_triclinic=is_tri,
+    ).astype(jnp.float32)
+    return (*args[:35], G_prolate, args[36]), kwargs
+
+
+@_jit_unless_export
+def run_e2e_prolate_step(*args: Any) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Execute one full Prolate P=1 explicit-solvent MD step (BAOAB pre + tile-pairs/bonded + Prolate SPME + BAOAB post)."""
+    (
+        pos,
+        mom,
+        force,
+        mass,
+        rng,
+        q,
+        sig,
+        eps,
+        mask,
+        box_st,
+        dt,
+        kT,
+        wi,
+        wm,
+        cp,
+        cl,
+        cm,
+        b_idx,
+        b_prm,
+        b_msk,
+        a_idx,
+        a_prm,
+        a_msk,
+        tp,
+        G_grid,
+        theta_template,
+    ) = _e2e_unpack(args)
+    B = int(pos.shape[0])
+    is_tri = _infer_tri_flag(box_st, B)
+    interp = (not _triton_gpu_available()) or in_export_context()
+    f64_acc = pos.dtype == jnp.float64
+    grid_dims = (
+        int(theta_template.shape[-3]),
+        int(theta_template.shape[-2]),
+        int(theta_template.shape[-1]),
+    )
+    n_grid = float(grid_dims[0] * grid_dims[1] * grid_dims[2])
+    box_f32 = box_st.astype(jnp.float32)
+
+    def _pre_one(p, m, f, r, am, bx):
+        out = pallas_baoab_pre_force(
+            p,
+            m,
+            f,
+            mass,
+            r,
+            wi,
+            wm,
+            bx,
+            dt,
+            kT,
+            _GAMMA_AKMA,
+            r_OH=TIP3P_ROH,
+            r_HH=TIP3P_RHH,
+            mass_oxygen=_MASS_O,
+            mass_hydrogen=_MASS_H,
+            project_ou_momentum_rigid=True,
+            interpret=interp,
+            atom_mask=am,
+            constraint_pairs=cp,
+            constraint_lengths=cl,
+            constraint_mask=cm,
+            f64_accumulators=f64_acc,
+            is_triclinic=is_tri,
+        )
+        return out[0], out[1]
+
+    pos_mid, mom_mid = jax.vmap(_pre_one)(pos, mom, force, rng, mask, box_st)
+    pos_f32 = pos_mid.astype(jnp.float32)
+
+    bonded_bufs = prepare_fused_bonded_buffers(
+        B,
+        bonds=b_idx,
+        bond_params=b_prm,
+        bond_mask=b_msk,
+        angles=a_idx,
+        angle_params=a_prm,
+        angle_mask=a_msk,
+    )
+    _, f_dir = cast(
+        "tuple[jax.Array, jax.Array]",
+        pallas_morton_tile_pairs_forces(
+            pos_f32,
+            q,
+            sig,
+            eps,
+            box_f32,
+            atom_mask=mask,
+            tile_state=tp,
+            bonded=bonded_bufs,
+            n_act=tp.n_act,
+            pme_alpha=0.0,
+            cutoff=_CUTOFF_A,
+            include_pme_excl_erf=True,
+            scale_14_vdw=_SCALE_14_VDW,
+            scale_14_elec=_SCALE_14_ELEC,
+            is_triclinic=is_tri,
+            return_energy=True,
+            interpret=interp,
+            electrostatic_splitting="prolate_p1",
+        ),
+    )
+
+    mesh = spread_charges_pallas(
+        pos_f32, q, mask, box_f32, grid_dims, interpret=interp, is_triclinic=is_tri
+    )
+    q_hat = jnp.fft.rfftn(mesh, s=grid_dims, axes=(-3, -2, -1))
+    theta = jnp.fft.irfftn(q_hat * G_grid, s=grid_dims, axes=(-3, -2, -1)).astype(jnp.float32)
+    f_rec, _ = gather_pallas(
+        pos_f32,
+        q,
+        mask,
+        box_f32,
+        theta,
+        grid_dims,
+        interpret=interp,
+        compute_dq=False,
+        force_scale=-COULOMB_CONSTANT * n_grid,
+        is_triclinic=is_tri,
+    )
+    f_new = jnp.where(mask[:, :, None], f_dir + f_rec, jnp.asarray(0.0, dtype=jnp.float32))
+
+    def _post_one(p, m, f, am, bx):
+        return pallas_baoab_post_force(
+            p,
+            m,
+            f,
+            mass,
+            wi,
+            wm,
+            dt,
+            mass_oxygen=_MASS_O,
+            mass_hydrogen=_MASS_H,
+            interpret=interp,
+            atom_mask=am,
+            constraint_pairs=cp,
+            constraint_lengths=cl,
+            constraint_mask=cm,
+            f64_accumulators=f64_acc,
+            box=bx,
+            is_triclinic=is_tri,
+        )
+
+    mom_new = jax.vmap(_post_one)(pos_mid, mom_mid, f_new, mask, box_st)
+    return pos_mid, mom_new, f_new
+
+
+def _reference_e2e_prolate_step(*args: Any) -> tuple[jax.Array, jax.Array, jax.Array]:
+    (
+        pos,
+        mom,
+        force,
+        mass,
+        _rng,
+        q,
+        _sig,
+        _eps,
+        mask,
+        box_st,
+        dt,
+        _kT,
+        wi,
+        wm,
+        cp,
+        cl,
+        cm,
+        b_idx,
+        b_prm,
+        b_msk,
+        a_idx,
+        a_prm,
+        a_msk,
+        tp,
+        G_grid,
+        theta_template,
+    ) = _e2e_unpack(args)
+    B = int(pos.shape[0])
+    is_tri = _infer_tri_flag(box_st, B)
+    grid_dims = (
+        int(theta_template.shape[-3]),
+        int(theta_template.shape[-2]),
+        int(theta_template.shape[-1]),
+    )
+    n_grid = float(grid_dims[0] * grid_dims[1] * grid_dims[2])
+    box_f32 = box_st.astype(jnp.float32)
+
+    pos_mid, mom_mid = jax.vmap(
+        lambda p, m, f, am, bx: _pure_jax_baoab_pre_force_1(
+            p,
+            m,
+            f,
+            mass,
+            wi,
+            wm,
+            bx,
+            dt,
+            am,
+            cp,
+            cl,
+            cm,
+            is_tri=is_tri,
+        )
+    )(pos, mom, force, mask, box_st)
+    pos_f32 = pos_mid.astype(jnp.float32)
+
+    box6 = _box_to_box6_batch(box_f32, B, jnp.float32)
+    pos_m = jnp.take_along_axis(pos_f32, tp.perm[:, :, None], axis=1)
+    tile_pairs = jnp.stack([tp.pair_ti, tp.pair_tj], axis=-1)
+    lam_arr = jnp.ones((B,), dtype=jnp.float32)
+
+    _, f_dir_m = _prolate_tile_pairs_ref_energy_and_forces_per_replica(
+        pos_m,
+        tp.q_m,
+        tp.sig_m,
+        tp.eps_m,
+        tp.mask_m,
+        tile_pairs,
+        tp.excl_full_bits,
+        tp.excl_14_bits,
+        box6,
+        tp.n_valid_pairs,
+    )
+    f_dir = jnp.take_along_axis(f_dir_m, tp.inv_perm[:, :, None], axis=1)
+
+    z_i4 = jnp.zeros((0, 4), dtype=jnp.int32)
+    z_p3 = jnp.zeros((0, 3), dtype=jnp.float32)
+    z_p2 = jnp.zeros((0, 2), dtype=jnp.float32)
+    z_m0 = jnp.zeros((0,), dtype=jnp.bool_)
+    z_e2 = jnp.zeros((0, 2), dtype=jnp.int32)
+    z_e1 = jnp.zeros((0,), dtype=jnp.float32)
+    z_ct = jnp.zeros((0, 5), dtype=jnp.int32)
+    z_cc = jnp.zeros((0, 24, 24, 4), dtype=jnp.float32)
+
+    def _bnd_e(p_in: jax.Array) -> jax.Array:
+        return jnp.sum(
+            bonded_all_fused_reference(
+                p_in,
+                b_idx,
+                b_prm,
+                b_msk,
+                a_idx,
+                a_prm,
+                a_msk,
+                z_i4,
+                z_p3,
+                z_m0,
+                z_i4,
+                z_p2,
+                z_m0,
+                z_e2,
+                z_e1,
+                z_e1,
+                z_e1,
+                z_m0,
+                z_ct,
+                z_m0.astype(jnp.int32),
+                z_cc,
+                z_m0,
+                box6,
+                lam_arr,
+                has_box=True,
+                dist_eps=1e-10,
+                b0_is_ji=True,
+                cmap_first_is_psi=False,
+            )
+        )
+
+    f_bnd = -jax.grad(_bnd_e)(pos_f32)
+
+    mesh = spread_reference(pos_f32, q, mask, box_f32, grid_dims=grid_dims, order=4)
+    q_hat = jnp.fft.rfftn(mesh, s=grid_dims, axes=(-3, -2, -1))
+    theta = jnp.fft.irfftn(q_hat * G_grid, s=grid_dims, axes=(-3, -2, -1)).astype(jnp.float32)
+    f_rec, _ = gather_reference(
+        pos_f32,
+        q,
+        mask,
+        box_f32,
+        theta,
+        grid_dims=grid_dims,
+        order=4,
+        force_scale=-COULOMB_CONSTANT * n_grid,
+    )
+    f_new = jnp.where(mask[:, :, None], f_dir + f_bnd + f_rec, jnp.asarray(0.0, dtype=jnp.float32))
+
+    mom_new = jax.vmap(
+        lambda p, m, f, am, bx: _pure_jax_baoab_post_force_1(
+            p,
+            m,
+            f,
+            mass,
+            wi,
+            wm,
+            bx,
+            dt,
+            am,
+            cp,
+            cm,
+            is_tri=is_tri,
+        )
+    )(pos_mid, mom_mid, f_new, mask, box_st)
+    return pos_mid, mom_new, f_new
 
 
 # ---------------------------------------------------------------------------
@@ -2649,6 +3235,54 @@ KERNEL_PROBE_SPECS: dict[str, KernelProbeSpec] = {
         default_max_rel_err=3e-3,
         mixed_max_rel_err=1e-4,
     ),
+    "prolate_tile_pairs": KernelProbeSpec(
+        name="prolate_tile_pairs",
+        fn_spec="prolix.profiling.specs:run_prolate_tile_pairs",
+        inputs_spec="prolix.profiling.specs:inputs_prolate_tile_pairs",
+        reference_fn=_reference_prolate_tile_pairs,
+        corrupt_fn=_corrupt_energy_forces,
+        work_metrics_fn=_work_morton_tile_pairs,
+        default_scale=encode_scale(0, 1, "single"),
+        gpu_default_scale=encode_scale(2, 1, "single"),
+        extent_axis="positions",
+        known_labels=frozenset({"morton_tile_pairs_direct", "morton_bonded_groups", "pallas_bonded_and_tile_pairs_fused"}),
+        supports_mixed=False,
+        supports_batch_scaling=True,
+        n_atoms_fn=_n_atoms_mask_at(5),
+        bucket_capacity_fn=_bucket_cap_pos0,
+        vjp_kernel_builder=None,
+        export_check_fn=None,
+        default_max_rel_err=1e-4,
+    ),
+    "e2e_prolate_step": KernelProbeSpec(
+        name="e2e_prolate_step",
+        fn_spec="prolix.profiling.specs:run_e2e_prolate_step",
+        inputs_spec="prolix.profiling.specs:inputs_e2e_prolate_step",
+        reference_fn=_reference_e2e_prolate_step,
+        corrupt_fn=_corrupt_pos_mom,
+        work_metrics_fn=_work_e2e_explicit_step,
+        default_scale=encode_scale(0, 1, "single"),
+        gpu_default_scale=encode_scale(2, 1, "mixed"),
+        extent_axis="positions",
+        known_labels=frozenset({
+            "morton_tile_pairs_direct",
+            "morton_bonded_groups",
+            "pme_charge_spread",
+            "pme_bwd_gather",
+            "baoab_pre_solute",
+            "baoab_pre_settle",
+            "baoab_post_solute",
+            "baoab_post_settle",
+        }),
+        supports_mixed=True,
+        supports_batch_scaling=True,
+        n_atoms_fn=_n_atoms_mask_at(8),
+        bucket_capacity_fn=_bucket_cap_pos0,
+        vjp_kernel_builder=None,
+        export_check_fn=None,
+        default_max_rel_err=3e-3,
+        mixed_max_rel_err=1e-4,
+    ),
 }
 
 
@@ -2678,16 +3312,20 @@ __all__ = [
     "inputs_baoab_interstep",
     "inputs_bonded_all_fused",
     "inputs_e2e_explicit_step",
+    "inputs_e2e_prolate_step",
     "inputs_gbsa_tile",
     "inputs_morton_tile_pairs",
+    "inputs_prolate_tile_pairs",
     "inputs_ragged_tile_pairs",
     "inputs_spme_spread_gather",
     "list_kernel_probe_specs",
     "run_baoab_interstep",
     "run_bonded_all_fused",
     "run_e2e_explicit_step",
+    "run_e2e_prolate_step",
     "run_gbsa_tile",
     "run_morton_tile_pairs",
+    "run_prolate_tile_pairs",
     "run_ragged_tile_pairs",
     "run_spme_spread_gather",
 ]
