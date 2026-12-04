@@ -7,6 +7,19 @@ COULOMB_CONSTANT: float = 332.06371329919216
 # Boltzmann constant k_B in kcal / (mol * K) (exact SI R = 8.31446261815324e-3 kJ/(mol*K) / 4.184).
 BOLTZMANN_KCAL_PER_MOL_K: float = 0.00198720425864083
 
+# 90-digit arbitrary-precision optimal C^2 Prolate P=1 polynomial coefficients
+# in shifted basis y = 1 - r^2 / r_c^2 (arXiv:2505.09727, c_1 = 10.75):
+# P_1(r^2 / r_c^2) = sum_{j=0}^6 PROLATE_P1_BETAS[j] * (1 - r^2 / r_c^2)^j
+PROLATE_P1_BETAS: tuple[float, ...] = (
+    1.0,
+    0.5,
+    0.375,
+    0.24172490174584002,
+    0.37912310262347643,
+    -0.14000915083912296,
+    0.24981000628276703,
+)
+
 # Element masses in Daltons (atomic mass units).
 # Used as fallback when force-field masses are unavailable.
 ELEMENT_MASS: dict[str, float] = {

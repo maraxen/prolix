@@ -1225,29 +1225,73 @@ def _should_use_pallas_settle_default(use_pallas: bool | None = None) -> bool:
   return jax.default_backend() == "gpu"
 
 
+def _inv_box_tuple_pallas(box_spec: tuple[Array, ...] | None) -> tuple[Array, ...] | None:
+  """Precompute reciprocal box lengths once per CTA to avoid per-call PBC divisions."""
+  if box_spec is None:
+    return None
+  dtype = box_spec[0].dtype
+  zero = jnp.asarray(0.0, dtype=dtype)
+  one = jnp.asarray(1.0, dtype=dtype)
+  if len(box_spec) == 3:
+    bx, by, bz = box_spec
+    return (
+      jnp.where(bx > zero, one / jnp.where(bx > zero, bx, one), zero),
+      jnp.where(by > zero, one / jnp.where(by > zero, by, one), zero),
+      jnp.where(bz > zero, one / jnp.where(bz > zero, bz, one), zero),
+    )
+  ax, _bx, by, _cx, _cy, cz = box_spec
+  return (
+    jnp.where(ax > zero, one / jnp.where(ax > zero, ax, one), zero),
+    jnp.where(by > zero, one / jnp.where(by > zero, by, one), zero),
+    jnp.where(cz > zero, one / jnp.where(cz > zero, cz, one), zero),
+  )
+
+
 def _wrap_vec3_std(
   rx: Array,
   ry: Array,
   rz: Array,
   box_spec: tuple[Array, ...] | None,
+  inv_box_spec: tuple[Array, ...] | None = None,
 ) -> tuple[Array, Array, Array]:
   """Wrap ``(rx, ry, rz)`` into orthorhombic ``(Lx, Ly, Lz)`` or triclinic ``(ax, bx, by, cx, cy, cz)`` brick."""
   if box_spec is None:
     return (rx, ry, rz)
-  if len(box_spec) == 3:
-    return (jnp.mod(rx, box_spec[0]), jnp.mod(ry, box_spec[1]), jnp.mod(rz, box_spec[2]))
-  ax, bx, by, cx, cy, cz = box_spec
   dtype = rx.dtype
   zero = jnp.asarray(0.0, dtype=dtype)
   one = jnp.asarray(1.0, dtype=dtype)
-  nz = jnp.where(cz > zero, jnp.floor(rz / jnp.where(cz > zero, cz, one)), zero)
+  if len(box_spec) == 3:
+    lx, ly, lz = box_spec
+    if inv_box_spec is not None:
+      ilx, ily, ilz = inv_box_spec
+
+      def _wrap_ortho(r: Array, L: Array, inv_L: Array) -> Array:
+        w = r - jnp.floor(r * inv_L) * L
+        w = jnp.where(w >= L, w - L, w)
+        w = jnp.where(w < zero, w + L, w)
+        return jnp.where(L > zero, w, r)
+
+      return (_wrap_ortho(rx, lx, ilx), _wrap_ortho(ry, ly, ily), _wrap_ortho(rz, lz, ilz))
+    return (jnp.mod(rx, lx), jnp.mod(ry, ly), jnp.mod(rz, lz))
+  ax, bx, by, cx, cy, cz = box_spec
+  if inv_box_spec is not None:
+    inv_ax, inv_by, inv_cz = inv_box_spec
+    nz = jnp.where(cz > zero, jnp.floor(rz * inv_cz), zero)
+  else:
+    nz = jnp.where(cz > zero, jnp.floor(rz / jnp.where(cz > zero, cz, one)), zero)
   rx = rx - nz * cx
   ry = ry - nz * cy
   rz = rz - nz * cz
-  ny = jnp.where(by > zero, jnp.floor(ry / jnp.where(by > zero, by, one)), zero)
+  if inv_box_spec is not None:
+    ny = jnp.where(by > zero, jnp.floor(ry * inv_by), zero)
+  else:
+    ny = jnp.where(by > zero, jnp.floor(ry / jnp.where(by > zero, by, one)), zero)
   rx = rx - ny * bx
   ry = ry - ny * by
-  nx = jnp.where(ax > zero, jnp.floor(rx / jnp.where(ax > zero, ax, one)), zero)
+  if inv_box_spec is not None:
+    nx = jnp.where(ax > zero, jnp.floor(rx * inv_ax), zero)
+  else:
+    nx = jnp.where(ax > zero, jnp.floor(rx / jnp.where(ax > zero, ax, one)), zero)
   rx = rx - nx * ax
   return (rx, ry, rz)
 
@@ -1257,6 +1301,7 @@ def _min_image_vec3_std(
   dy: Array,
   dz: Array,
   box_spec: tuple[Array, ...] | None,
+  inv_box_spec: tuple[Array, ...] | None = None,
 ) -> tuple[Array, Array, Array]:
   """Minimum-image displacement for orthorhombic ``(Lx, Ly, Lz)`` or reduced triclinic ``(ax, bx, by, cx, cy, cz)``."""
   if box_spec is None:
@@ -1266,19 +1311,35 @@ def _min_image_vec3_std(
   one = jnp.asarray(1.0, dtype=dtype)
   if len(box_spec) == 3:
     bx, by, bz = box_spec
-    nx = jnp.where(bx > zero, _PBC_ROUND_FN(dx / jnp.where(bx > zero, bx, one)), zero)
-    ny = jnp.where(by > zero, _PBC_ROUND_FN(dy / jnp.where(by > zero, by, one)), zero)
-    nz = jnp.where(bz > zero, _PBC_ROUND_FN(dz / jnp.where(bz > zero, bz, one)), zero)
+    if inv_box_spec is not None:
+      ibx, iby, ibz = inv_box_spec
+      nx = jnp.where(bx > zero, _PBC_ROUND_FN(dx * ibx), zero)
+      ny = jnp.where(by > zero, _PBC_ROUND_FN(dy * iby), zero)
+      nz = jnp.where(bz > zero, _PBC_ROUND_FN(dz * ibz), zero)
+    else:
+      nx = jnp.where(bx > zero, _PBC_ROUND_FN(dx / jnp.where(bx > zero, bx, one)), zero)
+      ny = jnp.where(by > zero, _PBC_ROUND_FN(dy / jnp.where(by > zero, by, one)), zero)
+      nz = jnp.where(bz > zero, _PBC_ROUND_FN(dz / jnp.where(bz > zero, bz, one)), zero)
     return (dx - nx * bx, dy - ny * by, dz - nz * bz)
   ax, bx, by, cx, cy, cz = box_spec
-  nz = jnp.where(cz > zero, _PBC_ROUND_FN(dz / jnp.where(cz > zero, cz, one)), zero)
+  if inv_box_spec is not None:
+    inv_ax, inv_by, inv_cz = inv_box_spec
+    nz = jnp.where(cz > zero, _PBC_ROUND_FN(dz * inv_cz), zero)
+  else:
+    nz = jnp.where(cz > zero, _PBC_ROUND_FN(dz / jnp.where(cz > zero, cz, one)), zero)
   dx = dx - nz * cx
   dy = dy - nz * cy
   dz = dz - nz * cz
-  ny = jnp.where(by > zero, _PBC_ROUND_FN(dy / jnp.where(by > zero, by, one)), zero)
+  if inv_box_spec is not None:
+    ny = jnp.where(by > zero, _PBC_ROUND_FN(dy * inv_by), zero)
+  else:
+    ny = jnp.where(by > zero, _PBC_ROUND_FN(dy / jnp.where(by > zero, by, one)), zero)
   dx = dx - ny * bx
   dy = dy - ny * by
-  nx = jnp.where(ax > zero, _PBC_ROUND_FN(dx / jnp.where(ax > zero, ax, one)), zero)
+  if inv_box_spec is not None:
+    nx = jnp.where(ax > zero, _PBC_ROUND_FN(dx * inv_ax), zero)
+  else:
+    nx = jnp.where(ax > zero, _PBC_ROUND_FN(dx / jnp.where(ax > zero, ax, one)), zero)
   dx = dx - nx * ax
   return (dx, dy, dz)
 
@@ -1395,9 +1456,10 @@ def _settle_water_vec3(
   n33 = lam_max - sxx - syy
 
   q_denom = jnp.maximum(q_val, jnp.asarray(1e-12, dtype=w_dtype))
-  cx = cr_x / q_denom
-  cy = cr_y / q_denom
-  cz = cr_z / q_denom
+  inv_q = one / q_denom
+  cx = cr_x * inv_q
+  cy = cr_y * inv_q
+  cz = cr_z * inv_q
   has_q = q_val > jnp.asarray(1e-12, dtype=w_dtype)
 
   p2_00 = jnp.where(has_q, one + cz, one)
@@ -1564,16 +1626,20 @@ def _cholesky_upper_solve_3x3_vec3(
 ) -> tuple[Array, Array, Array]:
   """Solve L^T * omega = r where L * L^T = I on vector lanes."""
   dtype = Ixx.dtype
+  one = jnp.asarray(1.0, dtype=dtype)
   eps = jnp.asarray(1e-30, dtype=dtype)
   l00 = jnp.sqrt(jnp.maximum(Ixx, eps))
-  l10 = Ixy / l00
-  l20 = Ixz / l00
+  inv_l00 = one / l00
+  l10 = Ixy * inv_l00
+  l20 = Ixz * inv_l00
   l11 = jnp.sqrt(jnp.maximum(Iyy - l10 * l10, eps))
-  l21 = (Iyz - l20 * l10) / l11
+  inv_l11 = one / l11
+  l21 = (Iyz - l20 * l10) * inv_l11
   l22 = jnp.sqrt(jnp.maximum(Izz - l20 * l20 - l21 * l21, eps))
-  x2 = rz / l22
-  x1 = (ry - l21 * x2) / l11
-  x0 = (rx - l10 * x1 - l20 * x2) / l00
+  inv_l22 = one / l22
+  x2 = rz * inv_l22
+  x1 = (ry - l21 * x2) * inv_l11
+  x0 = (rx - l10 * x1 - l20 * x2) * inv_l00
   return x0, x1, x2
 
 
@@ -1630,6 +1696,7 @@ def _r_step_and_am_vec3(  # noqa: PLR0913
   box_xyz: tuple[Array, ...] | None,
   has_box: bool,
   use_f32_math: bool = False,
+  inv_half_dt_in: Array | None = None,
 ) -> tuple[tuple[Array, Array, Array], tuple[Array, Array, Array], tuple[Array, Array, Array]]:
   """In-register R-step momentum impulse + angular momentum restoration for a water block."""
   dtype = r_con_O[0].dtype
@@ -1639,7 +1706,7 @@ def _r_step_and_am_vec3(  # noqa: PLR0913
   inv_m_tot_d = jnp.asarray(1.0 / (mass_oxygen + 2.0 * mass_hydrogen), dtype=dtype)
   m_O = jnp.asarray(mass_oxygen, dtype=w_dtype)
   m_H = jnp.asarray(mass_hydrogen, dtype=w_dtype)
-  inv_half_dt = jnp.asarray(1.0, dtype=w_dtype) / half_dt.astype(w_dtype)
+  inv_half_dt_d = inv_half_dt_in if inv_half_dt_in is not None else (jnp.asarray(1.0, dtype=dtype) / half_dt)
 
   def _disp3(a, b):
     dx, dy, dz = a[0] - b[0], a[1] - b[1], a[2] - b[2]
@@ -1650,20 +1717,32 @@ def _r_step_and_am_vec3(  # noqa: PLR0913
   dxO_d = _disp3(r_con_O, r_unc_O)
   dxH1_d = _disp3(r_con_H1, r_unc_H1)
   dxH2_d = _disp3(r_con_H2, r_unc_H2)
-  dxO = (dxO_d[0].astype(w_dtype), dxO_d[1].astype(w_dtype), dxO_d[2].astype(w_dtype))
-  dxH1 = (dxH1_d[0].astype(w_dtype), dxH1_d[1].astype(w_dtype), dxH1_d[2].astype(w_dtype))
-  dxH2 = (dxH2_d[0].astype(w_dtype), dxH2_d[1].astype(w_dtype), dxH2_d[2].astype(w_dtype))
 
-  cO = mO_state.astype(w_dtype) * inv_half_dt
-  cH1 = mH1_state.astype(w_dtype) * inv_half_dt
-  cH2 = mH2_state.astype(w_dtype) * inv_half_dt
+  cO_d = mO_state * inv_half_dt_d
+  cH1_d = mH1_state * inv_half_dt_d
+  cH2_d = mH2_state * inv_half_dt_d
+  p_r_O_d = (
+    p_pre_O[0] + cO_d * dxO_d[0],
+    p_pre_O[1] + cO_d * dxO_d[1],
+    p_pre_O[2] + cO_d * dxO_d[2],
+  )
+  p_r_H1_d = (
+    p_pre_H1[0] + cH1_d * dxH1_d[0],
+    p_pre_H1[1] + cH1_d * dxH1_d[1],
+    p_pre_H1[2] + cH1_d * dxH1_d[2],
+  )
+  p_r_H2_d = (
+    p_pre_H2[0] + cH2_d * dxH2_d[0],
+    p_pre_H2[1] + cH2_d * dxH2_d[1],
+    p_pre_H2[2] + cH2_d * dxH2_d[2],
+  )
+
   p_pre_O_w = (p_pre_O[0].astype(w_dtype), p_pre_O[1].astype(w_dtype), p_pre_O[2].astype(w_dtype))
   p_pre_H1_w = (p_pre_H1[0].astype(w_dtype), p_pre_H1[1].astype(w_dtype), p_pre_H1[2].astype(w_dtype))
   p_pre_H2_w = (p_pre_H2[0].astype(w_dtype), p_pre_H2[1].astype(w_dtype), p_pre_H2[2].astype(w_dtype))
-
-  p_r_O = (p_pre_O_w[0] + cO * dxO[0], p_pre_O_w[1] + cO * dxO[1], p_pre_O_w[2] + cO * dxO[2])
-  p_r_H1 = (p_pre_H1_w[0] + cH1 * dxH1[0], p_pre_H1_w[1] + cH1 * dxH1[1], p_pre_H1_w[2] + cH1 * dxH1[2])
-  p_r_H2 = (p_pre_H2_w[0] + cH2 * dxH2[0], p_pre_H2_w[1] + cH2 * dxH2[1], p_pre_H2_w[2] + cH2 * dxH2[2])
+  p_r_O = (p_r_O_d[0].astype(w_dtype), p_r_O_d[1].astype(w_dtype), p_r_O_d[2].astype(w_dtype))
+  p_r_H1 = (p_r_H1_d[0].astype(w_dtype), p_r_H1_d[1].astype(w_dtype), p_r_H1_d[2].astype(w_dtype))
+  p_r_H2 = (p_r_H2_d[0].astype(w_dtype), p_r_H2_d[1].astype(w_dtype), p_r_H2_d[2].astype(w_dtype))
 
   # Unwrap H_unc relative to O_unc for L_target
   if has_box and box_xyz is not None:
@@ -1714,19 +1793,19 @@ def _r_step_and_am_vec3(  # noqa: PLR0913
   w_dH2 = _cross_vec3(omega, dH2_c)
 
   p_out_O = (
-    (p_r_O[0] + m_O * w_dO[0]).astype(dtype),
-    (p_r_O[1] + m_O * w_dO[1]).astype(dtype),
-    (p_r_O[2] + m_O * w_dO[2]).astype(dtype),
+    p_r_O_d[0] + (m_O * w_dO[0]).astype(dtype),
+    p_r_O_d[1] + (m_O * w_dO[1]).astype(dtype),
+    p_r_O_d[2] + (m_O * w_dO[2]).astype(dtype),
   )
   p_out_H1 = (
-    (p_r_H1[0] + m_H * w_dH1[0]).astype(dtype),
-    (p_r_H1[1] + m_H * w_dH1[1]).astype(dtype),
-    (p_r_H1[2] + m_H * w_dH1[2]).astype(dtype),
+    p_r_H1_d[0] + (m_H * w_dH1[0]).astype(dtype),
+    p_r_H1_d[1] + (m_H * w_dH1[1]).astype(dtype),
+    p_r_H1_d[2] + (m_H * w_dH1[2]).astype(dtype),
   )
   p_out_H2 = (
-    (p_r_H2[0] + m_H * w_dH2[0]).astype(dtype),
-    (p_r_H2[1] + m_H * w_dH2[1]).astype(dtype),
-    (p_r_H2[2] + m_H * w_dH2[2]).astype(dtype),
+    p_r_H2_d[0] + (m_H * w_dH2[0]).astype(dtype),
+    p_r_H2_d[1] + (m_H * w_dH2[1]).astype(dtype),
+    p_r_H2_d[2] + (m_H * w_dH2[2]).astype(dtype),
   )
   return p_out_O, p_out_H1, p_out_H2
 
@@ -1751,6 +1830,7 @@ def _water_o_step_vec3(  # noqa: PLR0913
   c2: Array,
   kT_val: Array,
   use_f32_math: bool = False,
+  skip_noise: bool = False,
 ) -> tuple[tuple[Array, Array, Array], tuple[Array, Array, Array], tuple[Array, Array, Array]]:
   """In-register 6D rigid-body Ornstein-Uhlenbeck step for a block of waters."""
   dtype = rO[0].dtype
@@ -1777,6 +1857,7 @@ def _water_o_step_vec3(  # noqa: PLR0913
   c1_w = c1.astype(w_dtype)
   c2_w = c2.astype(w_dtype)
   kT_w = kT_val.astype(w_dtype)
+  zero_w = jnp.asarray(0.0, dtype=w_dtype)
 
   Ixx, Iyy, Izz, Ixy, Ixz, Iyz = _inertia_tensor_vec3(dO, dH1, dH2, mO_w, mH1_w, mH2_w)
   reg = jnp.asarray(1e-12, dtype=w_dtype) * ((Ixx + Iyy + Izz) / jnp.asarray(3.0, dtype=w_dtype) + jnp.asarray(1.0, dtype=w_dtype))
@@ -1803,39 +1884,65 @@ def _water_o_step_vec3(  # noqa: PLR0913
   pH1_rig = (mH1_w * (v_com_x + wp_dH1[0]), mH1_w * (v_com_y + wp_dH1[1]), mH1_w * (v_com_z + wp_dH1[2]))
   pH2_rig = (mH2_w * (v_com_x + wp_dH2[0]), mH2_w * (v_com_y + wp_dH2[1]), mH2_w * (v_com_z + wp_dH2[2]))
 
-  sqrt_kT = jnp.sqrt(jnp.maximum(kT_w, jnp.asarray(0.0, dtype=w_dtype)))
-  scale_tr = sqrt_kT * jnp.sqrt(inv_msum)
-  xi_x, xi_y, xi_z = z0.astype(w_dtype) * scale_tr, z1.astype(w_dtype) * scale_tr, z2.astype(w_dtype) * scale_tr
+  def _no_noise(_):
+    return (
+      (
+        (c1_w * pO_rig[0]).astype(dtype),
+        (c1_w * pO_rig[1]).astype(dtype),
+        (c1_w * pO_rig[2]).astype(dtype),
+      ),
+      (
+        (c1_w * pH1_rig[0]).astype(dtype),
+        (c1_w * pH1_rig[1]).astype(dtype),
+        (c1_w * pH1_rig[2]).astype(dtype),
+      ),
+      (
+        (c1_w * pH2_rig[0]).astype(dtype),
+        (c1_w * pH2_rig[1]).astype(dtype),
+        (c1_w * pH2_rig[2]).astype(dtype),
+      ),
+    )
 
-  wn_x, wn_y, wn_z = _cholesky_upper_solve_3x3_vec3(
-    Ixx_r, Iyy_r, Izz_r, Ixy, Ixz, Iyz,
-    sqrt_kT * z3.astype(w_dtype), sqrt_kT * z4.astype(w_dtype), sqrt_kT * z5.astype(w_dtype),
-  )
-  wn = (wn_x, wn_y, wn_z)
-  wn_dO = _cross_vec3(wn, dO)
-  wn_dH1 = _cross_vec3(wn, dH1)
-  wn_dH2 = _cross_vec3(wn, dH2)
+  if skip_noise:
+    return _no_noise(None)
 
-  nO = (mO_w * (xi_x + wn_dO[0]), mO_w * (xi_y + wn_dO[1]), mO_w * (xi_z + wn_dO[2]))
-  nH1 = (mH1_w * (xi_x + wn_dH1[0]), mH1_w * (xi_y + wn_dH1[1]), mH1_w * (xi_z + wn_dH1[2]))
-  nH2 = (mH2_w * (xi_x + wn_dH2[0]), mH2_w * (xi_y + wn_dH2[1]), mH2_w * (xi_z + wn_dH2[2]))
+  def _with_noise(_):
+    sqrt_kT = jnp.sqrt(jnp.maximum(kT_w, zero_w))
+    scale_tr = sqrt_kT * jnp.sqrt(inv_msum)
+    xi_x, xi_y, xi_z = z0.astype(w_dtype) * scale_tr, z1.astype(w_dtype) * scale_tr, z2.astype(w_dtype) * scale_tr
 
-  out_O = (
-    (c1_w * pO_rig[0] + c2_w * nO[0]).astype(dtype),
-    (c1_w * pO_rig[1] + c2_w * nO[1]).astype(dtype),
-    (c1_w * pO_rig[2] + c2_w * nO[2]).astype(dtype),
-  )
-  out_H1 = (
-    (c1_w * pH1_rig[0] + c2_w * nH1[0]).astype(dtype),
-    (c1_w * pH1_rig[1] + c2_w * nH1[1]).astype(dtype),
-    (c1_w * pH1_rig[2] + c2_w * nH1[2]).astype(dtype),
-  )
-  out_H2 = (
-    (c1_w * pH2_rig[0] + c2_w * nH2[0]).astype(dtype),
-    (c1_w * pH2_rig[1] + c2_w * nH2[1]).astype(dtype),
-    (c1_w * pH2_rig[2] + c2_w * nH2[2]).astype(dtype),
-  )
-  return out_O, out_H1, out_H2
+    wn_x, wn_y, wn_z = _cholesky_upper_solve_3x3_vec3(
+      Ixx_r, Iyy_r, Izz_r, Ixy, Ixz, Iyz,
+      sqrt_kT * z3.astype(w_dtype), sqrt_kT * z4.astype(w_dtype), sqrt_kT * z5.astype(w_dtype),
+    )
+    wn = (wn_x, wn_y, wn_z)
+    wn_dO = _cross_vec3(wn, dO)
+    wn_dH1 = _cross_vec3(wn, dH1)
+    wn_dH2 = _cross_vec3(wn, dH2)
+
+    nO = (mO_w * (xi_x + wn_dO[0]), mO_w * (xi_y + wn_dO[1]), mO_w * (xi_z + wn_dO[2]))
+    nH1 = (mH1_w * (xi_x + wn_dH1[0]), mH1_w * (xi_y + wn_dH1[1]), mH1_w * (xi_z + wn_dH1[2]))
+    nH2 = (mH2_w * (xi_x + wn_dH2[0]), mH2_w * (xi_y + wn_dH2[1]), mH2_w * (xi_z + wn_dH2[2]))
+
+    out_O = (
+      (c1_w * pO_rig[0] + c2_w * nO[0]).astype(dtype),
+      (c1_w * pO_rig[1] + c2_w * nO[1]).astype(dtype),
+      (c1_w * pO_rig[2] + c2_w * nO[2]).astype(dtype),
+    )
+    out_H1 = (
+      (c1_w * pH1_rig[0] + c2_w * nH1[0]).astype(dtype),
+      (c1_w * pH1_rig[1] + c2_w * nH1[1]).astype(dtype),
+      (c1_w * pH1_rig[2] + c2_w * nH1[2]).astype(dtype),
+    )
+    out_H2 = (
+      (c1_w * pH2_rig[0] + c2_w * nH2[0]).astype(dtype),
+      (c1_w * pH2_rig[1] + c2_w * nH2[1]).astype(dtype),
+      (c1_w * pH2_rig[2] + c2_w * nH2[2]).astype(dtype),
+    )
+    return out_O, out_H1, out_H2
+
+  kT_pred = (kT_w > zero_w) if getattr(kT_w, "ndim", 0) == 0 else jnp.any(kT_w > zero_w)
+  return jax.lax.cond(kT_pred, _with_noise, _no_noise, None)
 
 
 def _settle_vel_and_am_vec3(
@@ -1980,35 +2087,64 @@ def _settle_vel_and_am_vec3(
   return pO_out, pH1_out, pH2_out
 
 
+def _is_static_nonpositive(val: Any) -> bool:
+  """Return True when ``val`` is statically known to be <= 0.0 (not a JAX Tracer)."""
+  if val is None or isinstance(val, jax.core.Tracer):
+    return False
+  try:
+    return bool(np.all(np.asarray(val) <= 0.0))
+  except (TypeError, ValueError):
+    return False
+
+
 def _philox2x32_box_muller_pair(
   k0_i32: Array,
   k1_i32: Array,
   c0_i32: Array,
   c1_i32: Array,
   out_dtype: Any,
+  kT: Array | float | None = None,
 ) -> tuple[Array, Array]:
   """Generate two independent standard normal N(0, 1) draws via 4-round 32-bit bijective mixing + Box-Muller."""
-  k0 = k0_i32.astype(jnp.uint32)
-  k1 = k1_i32.astype(jnp.uint32)
-  x0 = (c0_i32.astype(jnp.uint32) + k0) ^ (k1 * jnp.uint32(0x9E3779B9))
-  x1 = (c1_i32.astype(jnp.uint32) + k1) ^ (k0 * jnp.uint32(0xBB67AE85))
-  for w0, w1 in (
-    (0x9E3779B9, 0xBB67AE85),
-    (0x3C6EF372, 0x76CF5D0A),
-    (0xDAA66D2B, 0x32370B8F),
-    (0x78DDE6E4, 0xEDA6B914),
-  ):
-    x0 = x0 ^ (x1 >> jnp.uint32(15))
-    x0 = x0 * jnp.uint32(0x85EBCA6B)
-    x1 = x1 ^ (x0 >> jnp.uint32(13))
-    x1 = x1 * jnp.uint32(0xC2B2AE35)
-    x0 = (x0 + jnp.uint32(w0)) ^ (x1 >> jnp.uint32(16))
-    x1 = (x1 + jnp.uint32(w1)) ^ (x0 >> jnp.uint32(16))
-  u0 = ((x0 >> jnp.uint32(8)).astype(jnp.float32) + jnp.float32(0.5)) * jnp.float32(1.0 / 16777216.0)
-  u1 = ((x1 >> jnp.uint32(8)).astype(jnp.float32) + jnp.float32(0.5)) * jnp.float32(1.0 / 16777216.0)
-  r = jnp.sqrt(jnp.maximum(jnp.float32(-2.0) * jnp.log(u0), jnp.float32(0.0)))
-  theta = jnp.float32(6.283185307179586) * u1
-  return (r * jnp.cos(theta)).astype(out_dtype), (r * jnp.sin(theta)).astype(out_dtype)
+  def _sample(_: Any) -> tuple[Array, Array]:
+    k0 = k0_i32.astype(jnp.uint32)
+    k1 = k1_i32.astype(jnp.uint32)
+    x0 = (c0_i32.astype(jnp.uint32) + k0) ^ (k1 * jnp.uint32(0x9E3779B9))
+    x1 = (c1_i32.astype(jnp.uint32) + k1) ^ (k0 * jnp.uint32(0xBB67AE85))
+    for w0, w1 in (
+      (0x9E3779B9, 0xBB67AE85),
+      (0x3C6EF372, 0x76CF5D0A),
+      (0xDAA66D2B, 0x32370B8F),
+      (0x78DDE6E4, 0xEDA6B914),
+    ):
+      x0 = x0 ^ (x1 >> jnp.uint32(15))
+      x0 = x0 * jnp.uint32(0x85EBCA6B)
+      x1 = x1 ^ (x0 >> jnp.uint32(13))
+      x1 = x1 * jnp.uint32(0xC2B2AE35)
+      x0 = (x0 + jnp.uint32(w0)) ^ (x1 >> jnp.uint32(16))
+      x1 = (x1 + jnp.uint32(w1)) ^ (x0 >> jnp.uint32(16))
+    u0 = ((x0 >> jnp.uint32(8)).astype(jnp.float32) + jnp.float32(0.5)) * jnp.float32(1.0 / 16777216.0)
+    u1 = ((x1 >> jnp.uint32(8)).astype(jnp.float32) + jnp.float32(0.5)) * jnp.float32(1.0 / 16777216.0)
+    r = jnp.sqrt(jnp.maximum(jnp.float32(-2.0) * jnp.log(u0), jnp.float32(0.0)))
+    theta = jnp.float32(6.283185307179586) * u1
+    return (r * jnp.cos(theta)).astype(out_dtype), (r * jnp.sin(theta)).astype(out_dtype)
+
+  if kT is None:
+    return _sample(None)
+  out_shape = jnp.broadcast_shapes(c0_i32.shape, c1_i32.shape)
+  if _is_static_nonpositive(kT):
+    z = jnp.zeros(out_shape, dtype=out_dtype)
+    return z, z
+  kT_arr = jnp.asarray(kT)
+  pred = kT_arr > jnp.asarray(0.0, dtype=kT_arr.dtype)
+  if pred.ndim > 0:
+    pred = jnp.max(pred.astype(jnp.int32)) > 0
+  return jax.lax.cond(
+    pred,
+    _sample,
+    lambda _: (jnp.zeros(out_shape, dtype=out_dtype), jnp.zeros(out_shape, dtype=out_dtype)),
+    None,
+  )
 
 
 _SETTLE_RATTLE_BLOCK = 32
@@ -2176,12 +2312,15 @@ def _rattle_shake_cluster_vec3(
   v_slot: list[Array],
   n_iters: int = 8,
   use_f32_math: bool = False,
+  n_f64_polish: int = 0,
 ) -> tuple[tuple[Array, Array, Array], list[tuple[Array, Array, Array]]]:
   """Coupled in-register SHAKE position projection for a heavy-atom star cluster (X, H0..H3)."""
   dtype = r_unc_X[0].dtype
+  use_hybrid = use_f32_math and (dtype == jnp.float64) and (n_f64_polish > 0) and (n_iters > n_f64_polish)
   w_dtype = jnp.float32 if (use_f32_math and dtype == jnp.float64) else dtype
   zero_d = jnp.asarray(0.0, dtype=dtype)
   zero = jnp.asarray(0.0, dtype=w_dtype)
+  one_w = jnp.asarray(1.0, dtype=w_dtype)
   r0_w = r_unc_X[0].astype(w_dtype)
   zero_vec = r0_w - r0_w
   two = jnp.asarray(2.0, dtype=w_dtype)
@@ -2189,12 +2328,16 @@ def _rattle_shake_cluster_vec3(
 
   dxX_x, dxX_y, dxX_z = zero_vec, zero_vec, zero_vec
   dxH = [(zero_vec, zero_vec, zero_vec) for _ in range(4)]
-  ab_u = [
+  ab_u_d = [
     (
-      (r_unc_H[k][0] - r_unc_X[0]).astype(w_dtype),
-      (r_unc_H[k][1] - r_unc_X[1]).astype(w_dtype),
-      (r_unc_H[k][2] - r_unc_X[2]).astype(w_dtype),
+      r_unc_H[k][0] - r_unc_X[0],
+      r_unc_H[k][1] - r_unc_X[1],
+      r_unc_H[k][2] - r_unc_X[2],
     )
+    for k in range(4)
+  ]
+  ab_u = [
+    (ab_u_d[k][0].astype(w_dtype), ab_u_d[k][1].astype(w_dtype), ab_u_d[k][2].astype(w_dtype))
     for k in range(4)
   ]
   ab0 = [
@@ -2208,35 +2351,69 @@ def _rattle_shake_cluster_vec3(
   imX = inv_mX.astype(w_dtype)
   imH = [inv_mH[k].astype(w_dtype) for k in range(4)]
   dsq = [d_sq[k].astype(w_dtype) for k in range(4)]
+  inv_two_imm = [one_w / (two * (imX + imH[k])) for k in range(4)]
+
+  def _shake_step(dxX_x_c, dxX_y_c, dxX_z_c, dxH_next, ab_u_s, ab0_s, imX_s, imH_s, dsq_s, inv2_s, zero_s, eps_s):
+    one_s = jnp.asarray(1.0, dtype=zero_s.dtype)
+    for k in range(4):
+      vk = v_slot[k]
+      ab_x = ab_u_s[k][0] + dxH_next[k][0] - dxX_x_c
+      ab_y = ab_u_s[k][1] + dxH_next[k][1] - dxX_y_c
+      ab_z = ab_u_s[k][2] + dxH_next[k][2] - dxX_z_c
+      dist_sq = ab_x * ab_x + ab_y * ab_y + ab_z * ab_z
+      dot = ab_x * ab0_s[k][0] + ab_y * ab0_s[k][1] + ab_z * ab0_s[k][2]
+      ok = vk & (jnp.abs(dot) > eps_s)
+      lam = jnp.where(ok, (dsq_s[k] - dist_sq) * inv2_s[k] / jnp.where(ok, dot, one_s), zero_s)
+      cX_k = lam * imX_s
+      cH_k = lam * imH_s[k]
+      dxX_x_c = dxX_x_c - cX_k * ab0_s[k][0]
+      dxX_y_c = dxX_y_c - cX_k * ab0_s[k][1]
+      dxX_z_c = dxX_z_c - cX_k * ab0_s[k][2]
+      dxH_next[k] = (
+        dxH_next[k][0] + cH_k * ab0_s[k][0],
+        dxH_next[k][1] + cH_k * ab0_s[k][1],
+        dxH_next[k][2] + cH_k * ab0_s[k][2],
+      )
+    return dxX_x_c, dxX_y_c, dxX_z_c, dxH_next
 
   def _shake_iter(_i, carry):
     dxX_x_c, dxX_y_c, dxX_z_c, dxH_c = carry
-    dxH_next = list(dxH_c)
-    for k in range(4):
-      vk = v_slot[k]
-      ab_x = ab_u[k][0] + dxH_next[k][0] - dxX_x_c
-      ab_y = ab_u[k][1] + dxH_next[k][1] - dxX_y_c
-      ab_z = ab_u[k][2] + dxH_next[k][2] - dxX_z_c
-      dist_sq = ab_x * ab_x + ab_y * ab_y + ab_z * ab_z
-      dot = ab_x * ab0[k][0] + ab_y * ab0[k][1] + ab_z * ab0[k][2]
-      denom = two * (imX + imH[k]) * dot
-      ok = vk & (jnp.abs(denom) > eps)
-      lam = jnp.where(ok, (dsq[k] - dist_sq) / jnp.where(ok, denom, two), zero)
-      cX_k = lam * imX
-      cH_k = lam * imH[k]
-      dxX_x_c = dxX_x_c - cX_k * ab0[k][0]
-      dxX_y_c = dxX_y_c - cX_k * ab0[k][1]
-      dxX_z_c = dxX_z_c - cX_k * ab0[k][2]
-      dxH_next[k] = (
-        dxH_next[k][0] + cH_k * ab0[k][0],
-        dxH_next[k][1] + cH_k * ab0[k][1],
-        dxH_next[k][2] + cH_k * ab0[k][2],
-      )
-    return (dxX_x_c, dxX_y_c, dxX_z_c, tuple(dxH_next))
+    dxX_x_n, dxX_y_n, dxX_z_n, dxH_next = _shake_step(
+      dxX_x_c, dxX_y_c, dxX_z_c, list(dxH_c), ab_u, ab0, imX, imH, dsq, inv_two_imm, zero, eps
+    )
+    return (dxX_x_n, dxX_y_n, dxX_z_n, tuple(dxH_next))
 
+  n_loop = (n_iters - n_f64_polish) if use_hybrid else n_iters
   dxX_x, dxX_y, dxX_z, dxH_t = jax.lax.fori_loop(
-    jnp.int32(0), jnp.int32(n_iters), _shake_iter, (dxX_x, dxX_y, dxX_z, tuple(dxH))
+    jnp.int32(0), jnp.int32(n_loop), _shake_iter, (dxX_x, dxX_y, dxX_z, tuple(dxH))
   )
+  if use_hybrid:
+    # Quadratic Newton-SHAKE polishing in float64 from float32 warm start -> ~1e-14 A bond accuracy.
+    two_d = jnp.asarray(2.0, dtype=dtype)
+    eps_d = jnp.asarray(1e-12, dtype=dtype)
+    one_d = jnp.asarray(1.0, dtype=dtype)
+    inv_two_imm_d = [one_d / (two_d * (inv_mX + inv_mH[k])) for k in range(4)]
+    dxX_x_d, dxX_y_d, dxX_z_d = dxX_x.astype(dtype), dxX_y.astype(dtype), dxX_z.astype(dtype)
+    dxH_d = [(dxH_t[k][0].astype(dtype), dxH_t[k][1].astype(dtype), dxH_t[k][2].astype(dtype)) for k in range(4)]
+    for _ in range(n_f64_polish):
+      dxX_x_d, dxX_y_d, dxX_z_d, dxH_d = _shake_step(
+        dxX_x_d, dxX_y_d, dxX_z_d, dxH_d, ab_u_d, ab_ref, inv_mX, inv_mH, d_sq, inv_two_imm_d, zero_d, eps_d
+      )
+    rX_out = (
+      r_unc_X[0] + dxX_x_d,
+      r_unc_X[1] + dxX_y_d,
+      r_unc_X[2] + dxX_z_d,
+    )
+    rH_out = [
+      (
+        r_unc_H[k][0] + jnp.where(v_slot[k], dxH_d[k][0], zero_d),
+        r_unc_H[k][1] + jnp.where(v_slot[k], dxH_d[k][1], zero_d),
+        r_unc_H[k][2] + jnp.where(v_slot[k], dxH_d[k][2], zero_d),
+      )
+      for k in range(4)
+    ]
+    return rX_out, rH_out
+
   dxH = list(dxH_t)
 
   rX_out = (
@@ -2264,9 +2441,11 @@ def _rattle_vel_cluster_vec3(
   v_slot: list[Array],
   n_iters: int = 8,
   use_f32_math: bool = False,
+  n_f64_polish: int = 0,
 ) -> tuple[tuple[Array, Array, Array], list[tuple[Array, Array, Array]]]:
   """Coupled in-register RATTLE velocity projection for a heavy-atom star cluster (X, H0..H3)."""
   dtype = pX[0].dtype
+  use_hybrid = use_f32_math and (dtype == jnp.float64) and (n_f64_polish > 0) and (n_iters > n_f64_polish)
   w_dtype = jnp.float32 if (use_f32_math and dtype == jnp.float64) else dtype
   zero = jnp.asarray(0.0, dtype=w_dtype)
   one = jnp.asarray(1.0, dtype=w_dtype)
@@ -2278,20 +2457,40 @@ def _rattle_vel_cluster_vec3(
   imX = inv_mX.astype(w_dtype)
   imH = [inv_mH[k].astype(w_dtype) for k in range(4)]
 
-  def _vel_iter(_i, carry):
-    pX_x_c, pX_y_c, pX_z_c, pH_c = carry
-    pH_next = list(pH_c)
+  if use_hybrid:
+    zero_d = jnp.asarray(0.0, dtype=dtype)
+    one_d = jnp.asarray(1.0, dtype=dtype)
+    eps_d = jnp.asarray(1e-12, dtype=dtype)
+    inv_denom_d = []
+    ok_list = []
     for k in range(4):
-      vk = v_slot[k]
+      ab_x_d, ab_y_d, ab_z_d = ab_cur[k]
+      ab_sq_d = ab_x_d * ab_x_d + ab_y_d * ab_y_d + ab_z_d * ab_z_d
+      denom_d = (inv_mX + inv_mH[k]) * jnp.maximum(ab_sq_d, eps_d)
+      ok_k = v_slot[k] & (denom_d > eps_d)
+      ok_list.append(ok_k)
+      inv_denom_d.append(jnp.where(ok_k, one_d / jnp.where(ok_k, denom_d, one_d), zero_d))
+    inv_denom_w = [inv_denom_d[k].astype(w_dtype) for k in range(4)]
+  else:
+    inv_denom_d = []
+    inv_denom_w = []
+    ok_list = []
+    for k in range(4):
       ab_x, ab_y, ab_z = ab_w[k]
-      vx_rel = pH_next[k][0] * imH[k] - pX_x_c * imX
-      vy_rel = pH_next[k][1] * imH[k] - pX_y_c * imX
-      vz_rel = pH_next[k][2] * imH[k] - pX_z_c * imX
-      dot_v = vx_rel * ab_x + vy_rel * ab_y + vz_rel * ab_z
       ab_sq = ab_x * ab_x + ab_y * ab_y + ab_z * ab_z
       denom = (imX + imH[k]) * jnp.maximum(ab_sq, eps)
-      ok = vk & (denom > eps)
-      mu = jnp.where(ok, (zero - dot_v) / jnp.where(ok, denom, one), zero)
+      ok_k = v_slot[k] & (denom > eps)
+      ok_list.append(ok_k)
+      inv_denom_w.append(jnp.where(ok_k, one / jnp.where(ok_k, denom, one), zero))
+
+  def _vel_step(pX_x_c, pX_y_c, pX_z_c, pH_next, ab_s, imX_s, imH_s, inv_den_s, zero_s):
+    for k in range(4):
+      ab_x, ab_y, ab_z = ab_s[k]
+      vx_rel = pH_next[k][0] * imH_s[k] - pX_x_c * imX_s
+      vy_rel = pH_next[k][1] * imH_s[k] - pX_y_c * imX_s
+      vz_rel = pH_next[k][2] * imH_s[k] - pX_z_c * imX_s
+      dot_v = vx_rel * ab_x + vy_rel * ab_y + vz_rel * ab_z
+      mu = jnp.where(ok_list[k], (zero_s - dot_v) * inv_den_s[k], zero_s)
       pX_x_c = pX_x_c - mu * ab_x
       pX_y_c = pX_y_c - mu * ab_y
       pX_z_c = pX_z_c - mu * ab_z
@@ -2300,11 +2499,28 @@ def _rattle_vel_cluster_vec3(
         pH_next[k][1] + mu * ab_y,
         pH_next[k][2] + mu * ab_z,
       )
-    return (pX_x_c, pX_y_c, pX_z_c, tuple(pH_next))
+    return pX_x_c, pX_y_c, pX_z_c, pH_next
 
+  def _vel_iter(_i, carry):
+    pX_x_c, pX_y_c, pX_z_c, pH_c = carry
+    pX_x_n, pX_y_n, pX_z_n, pH_next = _vel_step(
+      pX_x_c, pX_y_c, pX_z_c, list(pH_c), ab_w, imX, imH, inv_denom_w, zero
+    )
+    return (pX_x_n, pX_y_n, pX_z_n, tuple(pH_next))
+
+  n_loop = (n_iters - n_f64_polish) if use_hybrid else n_iters
   pX_x, pX_y, pX_z, pH_t = jax.lax.fori_loop(
-    jnp.int32(0), jnp.int32(n_iters), _vel_iter, (pX_x, pX_y, pX_z, tuple(pH_w))
+    jnp.int32(0), jnp.int32(n_loop), _vel_iter, (pX_x, pX_y, pX_z, tuple(pH_w))
   )
+  if use_hybrid:
+    pX_x_d, pX_y_d, pX_z_d = pX_x.astype(dtype), pX_y.astype(dtype), pX_z.astype(dtype)
+    pH_d = [(pH_t[k][0].astype(dtype), pH_t[k][1].astype(dtype), pH_t[k][2].astype(dtype)) for k in range(4)]
+    for _ in range(n_f64_polish):
+      pX_x_d, pX_y_d, pX_z_d, pH_d = _vel_step(
+        pX_x_d, pX_y_d, pX_z_d, pH_d, ab_cur, inv_mX, inv_mH, inv_denom_d, zero_d
+      )
+    return (pX_x_d, pX_y_d, pX_z_d), pH_d
+
   pH_w = list(pH_t)
 
   pX_out = (pX_x.astype(dtype), pX_y.astype(dtype), pX_z.astype(dtype))
@@ -3526,17 +3742,15 @@ def _pure_jax_baoab_pre_force_fltflt(  # noqa: PLR0913
     mx_ho, my_ho, mz_ho = mx_hi, my_hi, mz_hi
     mx_lo_o, my_lo_o, mz_lo_o = mx_lo, my_lo, mz_lo
 
+    static_zero_kT = _is_static_nonpositive(kT_b)
+    has_dyn_kT = (not static_zero_kT) and (gamma_f != 0.0)
+    kT_any_pos = jnp.max(kT_b) > zero
+
     if n_blk_a > 0 and N > 0:
       valid_s = (offs_a < (n_blk_a * _SETTLE_ATOM_BLOCK)) & (is_water_flat == 0)
       box_a = _extract_box_tuple_batch(bx_flat, B, b_a, is_triclinic=is_triclinic) if has_box else None
       fa_s = _f_slot_global(b_a, offs_a)
       fx_s, fy_s, fz_s = fx_f32[fa_s], fy_f32[fa_s], fz_f32[fa_s]
-      nsx, nsy = _philox2x32_box_muller_pair(
-        s0_a, s1_a, offs_a, offs_a + jnp.int32(0x10000001), jnp.float32
-      )
-      nsz, _ = _philox2x32_box_muller_pair(
-        s0_a, s1_a, offs_a, offs_a + jnp.int32(0x20000002), jnp.float32
-      )
       inv_m_s = one / jnp.maximum(m_f32, jnp.asarray(1e-30, dtype=jnp.float32))
       kick_dt_s = dt_a if fuse_prev_post else half_dt_a
       px1 = ff_add(FltFlt(mx_hi, mx_lo), two_prod_fma(kick_dt_s, fx_s))
@@ -3551,11 +3765,35 @@ def _pure_jax_baoab_pre_force_fltflt(  # noqa: PLR0913
       )
       if gamma_f == 0.0:
         px_os, py_os, pz_os = px1, py1, pz1
+      elif not has_dyn_kT:
+        px_os = ff_mul_f32(px1, c1_a)
+        py_os = ff_mul_f32(py1, c1_a)
+        pz_os = ff_mul_f32(pz1, c1_a)
       else:
-        nsc_s = c2_a * jnp.sqrt(jnp.maximum(m_f32 * kT_a, zero))
-        px_os = ff_add_f32(ff_mul_f32(px1, c1_a), nsc_s * nsx)
-        py_os = ff_add_f32(ff_mul_f32(py1, c1_a), nsc_s * nsy)
-        pz_os = ff_add_f32(ff_mul_f32(pz1, c1_a), nsc_s * nsz)
+        def _apply_solute_noise_ff(_):
+          nsx, nsy = _philox2x32_box_muller_pair(
+            s0_a, s1_a, offs_a, offs_a + jnp.int32(0x10000001), jnp.float32
+          )
+          nsz, _ = _philox2x32_box_muller_pair(
+            s0_a, s1_a, offs_a, offs_a + jnp.int32(0x20000002), jnp.float32
+          )
+          nsc_s = c2_a * jnp.sqrt(jnp.maximum(m_f32 * kT_a, zero))
+          return (
+            ff_add_f32(ff_mul_f32(px1, c1_a), nsc_s * nsx),
+            ff_add_f32(ff_mul_f32(py1, c1_a), nsc_s * nsy),
+            ff_add_f32(ff_mul_f32(pz1, c1_a), nsc_s * nsz),
+          )
+
+        def _zero_solute_noise_ff(_):
+          return (
+            ff_mul_f32(px1, c1_a),
+            ff_mul_f32(py1, c1_a),
+            ff_mul_f32(pz1, c1_a),
+          )
+
+        px_os, py_os, pz_os = jax.lax.cond(
+          kT_any_pos, _apply_solute_noise_ff, _zero_solute_noise_ff, None
+        )
       rx2, ry2, rz2 = _wrap_ff(
         ff_add(rx1, ff_mul_f32(px_os, dt_im_s)),
         ff_add(ry1, ff_mul_f32(py_os, dt_im_s)),
@@ -3707,10 +3945,22 @@ def _pure_jax_baoab_pre_force_fltflt(  # noqa: PLR0913
         half_dt_w, mO_f, mH_f, box_w, has_box,
       )
       if project_ou_momentum_rigid:
-        z0, z1 = _philox2x32_box_muller_pair(s0_w, s1_w, offs_w, offs_w + jnp.int32(0x30000001), jnp.float32)
-        z2, z3 = _philox2x32_box_muller_pair(s0_w, s1_w, offs_w, offs_w + jnp.int32(0x40000002), jnp.float32)
-        z4, z5 = _philox2x32_box_muller_pair(s0_w, s1_w, offs_w, offs_w + jnp.int32(0x50000003), jnp.float32)
         z_rel = jnp.zeros_like(r_con1_O[0].hi)
+        if not has_dyn_kT:
+          z0 = z1 = z2 = z3 = z4 = z5 = z_rel
+        else:
+          def _draw_w_noise_ff(_):
+            dz0, dz1 = _philox2x32_box_muller_pair(s0_w, s1_w, offs_w, offs_w + jnp.int32(0x30000001), jnp.float32)
+            dz2, dz3 = _philox2x32_box_muller_pair(s0_w, s1_w, offs_w, offs_w + jnp.int32(0x40000002), jnp.float32)
+            dz4, dz5 = _philox2x32_box_muller_pair(s0_w, s1_w, offs_w, offs_w + jnp.int32(0x50000003), jnp.float32)
+            return (dz0, dz1, dz2, dz3, dz4, dz5)
+
+          z0, z1, z2, z3, z4, z5 = jax.lax.cond(
+            kT_any_pos,
+            _draw_w_noise_ff,
+            lambda _: (z_rel, z_rel, z_rel, z_rel, z_rel, z_rel),
+            None,
+          )
         rO_rel = (z_rel, z_rel, z_rel)
         rH1_rel = (
           ff_to_f32(ff_sub(r_con1_H1[0], r_con1_O[0])),
@@ -3751,30 +4001,47 @@ def _pure_jax_baoab_pre_force_fltflt(  # noqa: PLR0913
           p_pre2_H1 = (ff_from_f32(po_H1[0]), ff_from_f32(po_H1[1]), ff_from_f32(po_H1[2]))
           p_pre2_H2 = (ff_from_f32(po_H2[0]), ff_from_f32(po_H2[1]), ff_from_f32(po_H2[2]))
       else:
-        nsOx, nsOy = _philox2x32_box_muller_pair(s0_w, s1_w, sO, sO + jnp.int32(0x10000001), jnp.float32)
-        nsOz, _ = _philox2x32_box_muller_pair(s0_w, s1_w, sO, sO + jnp.int32(0x20000002), jnp.float32)
-        nsH1x, nsH1y = _philox2x32_box_muller_pair(s0_w, s1_w, sH1, sH1 + jnp.int32(0x10000001), jnp.float32)
-        nsH1z, _ = _philox2x32_box_muller_pair(s0_w, s1_w, sH1, sH1 + jnp.int32(0x20000002), jnp.float32)
-        nsH2x, nsH2y = _philox2x32_box_muller_pair(s0_w, s1_w, sH2, sH2 + jnp.int32(0x10000001), jnp.float32)
-        nsH2z, _ = _philox2x32_box_muller_pair(s0_w, s1_w, sH2, sH2 + jnp.int32(0x20000002), jnp.float32)
-        scO = c2_w * jnp.sqrt(jnp.maximum(mO_s * kT_w, zero))
-        scH1 = c2_w * jnp.sqrt(jnp.maximum(mH1_s * kT_w, zero))
-        scH2 = c2_w * jnp.sqrt(jnp.maximum(mH2_s * kT_w, zero))
-        p_pre2_O = (
-          ff_add_f32(ff_mul_f32(p_mid_O[0], c1_w), scO * nsOx),
-          ff_add_f32(ff_mul_f32(p_mid_O[1], c1_w), scO * nsOy),
-          ff_add_f32(ff_mul_f32(p_mid_O[2], c1_w), scO * nsOz),
-        )
-        p_pre2_H1 = (
-          ff_add_f32(ff_mul_f32(p_mid_H1[0], c1_w), scH1 * nsH1x),
-          ff_add_f32(ff_mul_f32(p_mid_H1[1], c1_w), scH1 * nsH1y),
-          ff_add_f32(ff_mul_f32(p_mid_H1[2], c1_w), scH1 * nsH1z),
-        )
-        p_pre2_H2 = (
-          ff_add_f32(ff_mul_f32(p_mid_H2[0], c1_w), scH2 * nsH2x),
-          ff_add_f32(ff_mul_f32(p_mid_H2[1], c1_w), scH2 * nsH2y),
-          ff_add_f32(ff_mul_f32(p_mid_H2[2], c1_w), scH2 * nsH2z),
-        )
+        def _zero_w_noise_ff(_):
+          return (
+            (ff_mul_f32(p_mid_O[0], c1_w), ff_mul_f32(p_mid_O[1], c1_w), ff_mul_f32(p_mid_O[2], c1_w)),
+            (ff_mul_f32(p_mid_H1[0], c1_w), ff_mul_f32(p_mid_H1[1], c1_w), ff_mul_f32(p_mid_H1[2], c1_w)),
+            (ff_mul_f32(p_mid_H2[0], c1_w), ff_mul_f32(p_mid_H2[1], c1_w), ff_mul_f32(p_mid_H2[2], c1_w)),
+          )
+
+        if not has_dyn_kT:
+          p_pre2_O, p_pre2_H1, p_pre2_H2 = _zero_w_noise_ff(None)
+        else:
+          def _apply_w_noise_ff(_):
+            nsOx, nsOy = _philox2x32_box_muller_pair(s0_w, s1_w, sO, sO + jnp.int32(0x10000001), jnp.float32)
+            nsOz, _ = _philox2x32_box_muller_pair(s0_w, s1_w, sO, sO + jnp.int32(0x20000002), jnp.float32)
+            nsH1x, nsH1y = _philox2x32_box_muller_pair(s0_w, s1_w, sH1, sH1 + jnp.int32(0x10000001), jnp.float32)
+            nsH1z, _ = _philox2x32_box_muller_pair(s0_w, s1_w, sH1, sH1 + jnp.int32(0x20000002), jnp.float32)
+            nsH2x, nsH2y = _philox2x32_box_muller_pair(s0_w, s1_w, sH2, sH2 + jnp.int32(0x10000001), jnp.float32)
+            nsH2z, _ = _philox2x32_box_muller_pair(s0_w, s1_w, sH2, sH2 + jnp.int32(0x20000002), jnp.float32)
+            scO = c2_w * jnp.sqrt(jnp.maximum(mO_s * kT_w, zero))
+            scH1 = c2_w * jnp.sqrt(jnp.maximum(mH1_s * kT_w, zero))
+            scH2 = c2_w * jnp.sqrt(jnp.maximum(mH2_s * kT_w, zero))
+            return (
+              (
+                ff_add_f32(ff_mul_f32(p_mid_O[0], c1_w), scO * nsOx),
+                ff_add_f32(ff_mul_f32(p_mid_O[1], c1_w), scO * nsOy),
+                ff_add_f32(ff_mul_f32(p_mid_O[2], c1_w), scO * nsOz),
+              ),
+              (
+                ff_add_f32(ff_mul_f32(p_mid_H1[0], c1_w), scH1 * nsH1x),
+                ff_add_f32(ff_mul_f32(p_mid_H1[1], c1_w), scH1 * nsH1y),
+                ff_add_f32(ff_mul_f32(p_mid_H1[2], c1_w), scH1 * nsH1z),
+              ),
+              (
+                ff_add_f32(ff_mul_f32(p_mid_H2[0], c1_w), scH2 * nsH2x),
+                ff_add_f32(ff_mul_f32(p_mid_H2[1], c1_w), scH2 * nsH2y),
+                ff_add_f32(ff_mul_f32(p_mid_H2[2], c1_w), scH2 * nsH2z),
+              ),
+            )
+
+          p_pre2_O, p_pre2_H1, p_pre2_H2 = jax.lax.cond(
+            kT_any_pos, _apply_w_noise_ff, _zero_w_noise_ff, None
+          )
 
       r_unc2_O = _wrap_ff(
         ff_add(r_con1_O[0], ff_mul_f32(p_pre2_O[0], dt_imO)),
@@ -3973,30 +4240,53 @@ def _pure_jax_baoab_pre_force_fltflt(  # noqa: PLR0913
           )
         )
 
-      nsXx, nsXy = _philox2x32_box_muller_pair(s0_c, s1_c, sX, sX + jnp.int32(0x10000001), jnp.float32)
-      nsXz, _ = _philox2x32_box_muller_pair(s0_c, s1_c, sX, sX + jnp.int32(0x20000002), jnp.float32)
-      scX = c2_c * jnp.sqrt(jnp.maximum(mX * kT_c, zero))
-      p_o_X = (
-        ff_add_f32(ff_mul_f32(p_mid_X[0], c1_c), scX * nsXx),
-        ff_add_f32(ff_mul_f32(p_mid_X[1], c1_c), scX * nsXy),
-        ff_add_f32(ff_mul_f32(p_mid_X[2], c1_c), scX * nsXz),
-      )
-      p_o_H = []
-      for k in range(4):
-        nsHx, nsHy = _philox2x32_box_muller_pair(
-          s0_c, s1_c, sH[k], sH[k] + jnp.int32(0x10000001), jnp.float32
+      def _zero_c_noise_ff(_):
+        poX = (
+          ff_mul_f32(p_mid_X[0], c1_c),
+          ff_mul_f32(p_mid_X[1], c1_c),
+          ff_mul_f32(p_mid_X[2], c1_c),
         )
-        nsHz, _ = _philox2x32_box_muller_pair(
-          s0_c, s1_c, sH[k], sH[k] + jnp.int32(0x20000002), jnp.float32
-        )
-        scH = c2_c * jnp.sqrt(jnp.maximum(mH[k] * kT_c, zero))
-        p_o_H.append(
+        poH = [
           (
-            ff_add_f32(ff_mul_f32(p_mid_H[k][0], c1_c), scH * nsHx),
-            ff_add_f32(ff_mul_f32(p_mid_H[k][1], c1_c), scH * nsHy),
-            ff_add_f32(ff_mul_f32(p_mid_H[k][2], c1_c), scH * nsHz),
+            ff_mul_f32(p_mid_H[k][0], c1_c),
+            ff_mul_f32(p_mid_H[k][1], c1_c),
+            ff_mul_f32(p_mid_H[k][2], c1_c),
           )
-        )
+          for k in range(4)
+        ]
+        return poX, poH
+
+      if not has_dyn_kT:
+        p_o_X, p_o_H = _zero_c_noise_ff(None)
+      else:
+        def _apply_c_noise_ff(_):
+          nsXx, nsXy = _philox2x32_box_muller_pair(s0_c, s1_c, sX, sX + jnp.int32(0x10000001), jnp.float32)
+          nsXz, _ = _philox2x32_box_muller_pair(s0_c, s1_c, sX, sX + jnp.int32(0x20000002), jnp.float32)
+          scX = c2_c * jnp.sqrt(jnp.maximum(mX * kT_c, zero))
+          poX = (
+            ff_add_f32(ff_mul_f32(p_mid_X[0], c1_c), scX * nsXx),
+            ff_add_f32(ff_mul_f32(p_mid_X[1], c1_c), scX * nsXy),
+            ff_add_f32(ff_mul_f32(p_mid_X[2], c1_c), scX * nsXz),
+          )
+          poH = []
+          for k in range(4):
+            nsHx, nsHy = _philox2x32_box_muller_pair(
+              s0_c, s1_c, sH[k], sH[k] + jnp.int32(0x10000001), jnp.float32
+            )
+            nsHz, _ = _philox2x32_box_muller_pair(
+              s0_c, s1_c, sH[k], sH[k] + jnp.int32(0x20000002), jnp.float32
+            )
+            scH = c2_c * jnp.sqrt(jnp.maximum(mH[k] * kT_c, zero))
+            poH.append(
+              (
+                ff_add_f32(ff_mul_f32(p_mid_H[k][0], c1_c), scH * nsHx),
+                ff_add_f32(ff_mul_f32(p_mid_H[k][1], c1_c), scH * nsHy),
+                ff_add_f32(ff_mul_f32(p_mid_H[k][2], c1_c), scH * nsHz),
+              )
+            )
+          return poX, poH
+
+        p_o_X, p_o_H = jax.lax.cond(kT_any_pos, _apply_c_noise_ff, _zero_c_noise_ff, None)
       p_o_X, p_o_H = _rattle_vel_cluster_fltflt_vec3(
         p_o_X, p_o_H, ab1, inv_mX, inv_mH, v_slots, n_iters=6
       )
@@ -4464,7 +4754,27 @@ def _pallas_baoab_pre_force_fltflt_impl(  # noqa: PLR0913
         B, N, W, wi_b, wm_b, am_b, constrained_atom_mask=constrained_atom_mask
       )
 
+  static_zero_kT = _is_static_nonpositive(kT_b)
   has_morton = morton_inv_perm is not None and int(morton_pad) > 0
+  if soa_plan is not None and soa_plan.get("solute_idx") is not None:
+    use_solute_idx = True
+    if has_morton and soa_plan.get("solute_or_ghost_idx") is not None:
+      solute_idx_in = soa_plan["solute_or_ghost_idx"]
+      n_solute_slots = int(soa_plan["n_solute_or_ghost"])
+      n_solute_stride = int(soa_plan["n_solute_or_ghost_eff"])
+      n_blk_sol = int(soa_plan["n_blk_sg"])
+    else:
+      solute_idx_in = soa_plan["solute_idx"]
+      n_solute_slots = int(soa_plan["n_solute_free"])
+      n_solute_stride = int(soa_plan["n_solute_free_eff"])
+      n_blk_sol = int(soa_plan["n_blk_s"])
+  else:
+    use_solute_idx = False
+    solute_idx_in = None
+    n_solute_slots = N
+    n_solute_stride = max(N, 1)
+    n_blk_sol = n_blk_a
+
   N_pad = int(morton_pad) if has_morton else N
   inv_perm_in = (
     jnp.asarray(morton_inv_perm.reshape(B * N), dtype=jnp.int32)
@@ -4767,20 +5077,30 @@ def _pallas_baoab_pre_force_fltflt_impl(  # noqa: PLR0913
     in_st, ro, out_st = refs[:n_mut], refs[n_mut:-n_mut], refs[-n_mut:]
     fx_ref, fy_ref, fz_ref, m_ref, seed_ref, is_w_ref, dt_ref, kT_ref = ro[:8]
     rc_o = 8
+    solute_idx_ref = ro[rc_o] if use_solute_idx else None
+    rc_o += 1 if use_solute_idx else 0
     bx_ref = ro[rc_o] if has_box else None
     rc_o += 1 if has_box else 0
     inv_perm_ref = ro[rc_o] if has_morton else None
     (
-      _b_id, base_a, base_m, m_scratch_slot, zero, one,
+      b_id, base_a, base_m, m_scratch_slot, zero, one,
       dt_val, kT_val, s0, s1, half_dt, c1, c2, _box_xyz,
       px_hi_ref, py_hi_ref, pz_hi_ref, px_m_out_ref, py_m_out_ref, pz_m_out_ref,
       _wrap_pos_ff, _f_slot, _store_pos_mom_ff, _load_pos_ff, _load_mom_ff,
     ) = _common_ff_helpers(in_st, out_st, bx_ref, inv_perm_ref, dt_ref, kT_ref, seed_ref)
 
     a_pid = pl.program_id(1)
-    offs = a_pid * _SETTLE_ATOM_BLOCK + jnp.arange(_SETTLE_ATOM_BLOCK, dtype=jnp.int32)
-    in_a = offs < N
-    safe_local = jnp.minimum(offs, max(N - 1, 0))
+    if use_solute_idx and solute_idx_ref is not None:
+      s_offs = a_pid * _SETTLE_ATOM_BLOCK + jnp.arange(_SETTLE_ATOM_BLOCK, dtype=jnp.int32)
+      in_s = s_offs < n_solute_slots
+      safe_s = b_id * n_solute_stride + jnp.minimum(s_offs, max(n_solute_slots - 1, 0))
+      raw_local = _pl_load(solute_idx_ref, (safe_s,), mask=in_s, other=jnp.int32(-1))
+      in_a = in_s & (raw_local >= 0) & (raw_local < N)
+      safe_local = jnp.where(in_a, jnp.clip(raw_local, 0, max(N - 1, 0)), 0)
+    else:
+      offs = a_pid * _SETTLE_ATOM_BLOCK + jnp.arange(_SETTLE_ATOM_BLOCK, dtype=jnp.int32)
+      in_a = offs < N
+      safe_local = jnp.minimum(offs, max(N - 1, 0))
     safe_a = base_a + safe_local
     w_code = _pl_load(is_w_ref, (safe_a,), mask=in_a, other=jnp.int32(1))
     valid_s = in_a & (w_code == 0)
@@ -4815,8 +5135,6 @@ def _pallas_baoab_pre_force_fltflt_impl(  # noqa: PLR0913
       fy = _pl_load(fy_ref, (f_addr,), mask=valid_s, other=zero)
       fz = _pl_load(fz_ref, (f_addr,), mask=valid_s, other=zero)
       m_a = _pl_load(m_ref, (safe_a,), mask=valid_s, other=one)
-      nsx, nsy = _philox2x32_box_muller_pair(s0, s1, offs, offs + jnp.int32(0x10000001), jnp.float32)
-      nsz, _ = _philox2x32_box_muller_pair(s0, s1, offs, offs + jnp.int32(0x20000002), jnp.float32)
 
       inv_m = one / jnp.maximum(m_a, jnp.asarray(1e-30, dtype=jnp.float32))
       kick_dt = dt_val if fuse_prev_post else half_dt
@@ -4833,11 +5151,31 @@ def _pallas_baoab_pre_force_fltflt_impl(  # noqa: PLR0913
 
       if gamma_f == 0.0:
         px_o, py_o, pz_o = px1, py1, pz1
+      elif static_zero_kT:
+        px_o = ff_mul_f32(px1, c1)
+        py_o = ff_mul_f32(py1, c1)
+        pz_o = ff_mul_f32(pz1, c1)
       else:
-        noise_scale = c2 * jnp.sqrt(jnp.maximum(m_a * kT_val, zero))
-        px_o = ff_add_f32(ff_mul_f32(px1, c1), noise_scale * nsx)
-        py_o = ff_add_f32(ff_mul_f32(py1, c1), noise_scale * nsy)
-        pz_o = ff_add_f32(ff_mul_f32(pz1, c1), noise_scale * nsz)
+        def _add_solute_noise_ff(_):
+          nsx, nsy = _philox2x32_box_muller_pair(
+            s0, s1, safe_local, safe_local + jnp.int32(0x10000001), jnp.float32
+          )
+          nsz, _ = _philox2x32_box_muller_pair(
+            s0, s1, safe_local, safe_local + jnp.int32(0x20000002), jnp.float32
+          )
+          noise_scale = c2 * jnp.sqrt(jnp.maximum(m_a * kT_val, zero))
+          return (
+            ff_add_f32(ff_mul_f32(px1, c1), noise_scale * nsx),
+            ff_add_f32(ff_mul_f32(py1, c1), noise_scale * nsy),
+            ff_add_f32(ff_mul_f32(pz1, c1), noise_scale * nsz),
+          )
+
+        def _zero_solute_noise_ff(_):
+          return (ff_mul_f32(px1, c1), ff_mul_f32(py1, c1), ff_mul_f32(pz1, c1))
+
+        px_o, py_o, pz_o = jax.lax.cond(
+          kT_val > zero, _add_solute_noise_ff, _zero_solute_noise_ff, None
+        )
 
       rx2, ry2, rz2 = _wrap_pos_ff(
         ff_add(rx1, ff_mul_f32(px_o, dt_im)),
@@ -4979,10 +5317,22 @@ def _pallas_baoab_pre_force_fltflt_impl(  # noqa: PLR0913
       )
 
       if project_ou_momentum_rigid:
-        z0, z1 = _philox2x32_box_muller_pair(s0, s1, offs_w, offs_w + jnp.int32(0x30000001), jnp.float32)
-        z2, z3 = _philox2x32_box_muller_pair(s0, s1, offs_w, offs_w + jnp.int32(0x40000002), jnp.float32)
-        z4, z5 = _philox2x32_box_muller_pair(s0, s1, offs_w, offs_w + jnp.int32(0x50000003), jnp.float32)
         z_rel = jnp.zeros_like(r_con1_O[0].hi)
+        if gamma_f == 0.0 or static_zero_kT:
+          z0 = z1 = z2 = z3 = z4 = z5 = z_rel
+        else:
+          def _draw_w_noise_ff(_):
+            dz0, dz1 = _philox2x32_box_muller_pair(s0, s1, offs_w, offs_w + jnp.int32(0x30000001), jnp.float32)
+            dz2, dz3 = _philox2x32_box_muller_pair(s0, s1, offs_w, offs_w + jnp.int32(0x40000002), jnp.float32)
+            dz4, dz5 = _philox2x32_box_muller_pair(s0, s1, offs_w, offs_w + jnp.int32(0x50000003), jnp.float32)
+            return (dz0, dz1, dz2, dz3, dz4, dz5)
+
+          z0, z1, z2, z3, z4, z5 = jax.lax.cond(
+            kT_val > zero,
+            _draw_w_noise_ff,
+            lambda _: (z_rel, z_rel, z_rel, z_rel, z_rel, z_rel),
+            None,
+          )
         rO_rel = (z_rel, z_rel, z_rel)
         rH1_rel = (
           ff_to_f32(ff_sub(r_con1_H1[0], r_con1_O[0])),
@@ -5023,30 +5373,47 @@ def _pallas_baoab_pre_force_fltflt_impl(  # noqa: PLR0913
           p_pre2_H1 = (ff_from_f32(po_H1[0]), ff_from_f32(po_H1[1]), ff_from_f32(po_H1[2]))
           p_pre2_H2 = (ff_from_f32(po_H2[0]), ff_from_f32(po_H2[1]), ff_from_f32(po_H2[2]))
       else:
-        nsOx, nsOy = _philox2x32_box_muller_pair(s0, s1, sO, sO + jnp.int32(0x10000001), jnp.float32)
-        nsOz, _ = _philox2x32_box_muller_pair(s0, s1, sO, sO + jnp.int32(0x20000002), jnp.float32)
-        nsH1x, nsH1y = _philox2x32_box_muller_pair(s0, s1, sH1, sH1 + jnp.int32(0x10000001), jnp.float32)
-        nsH1z, _ = _philox2x32_box_muller_pair(s0, s1, sH1, sH1 + jnp.int32(0x20000002), jnp.float32)
-        nsH2x, nsH2y = _philox2x32_box_muller_pair(s0, s1, sH2, sH2 + jnp.int32(0x10000001), jnp.float32)
-        nsH2z, _ = _philox2x32_box_muller_pair(s0, s1, sH2, sH2 + jnp.int32(0x20000002), jnp.float32)
-        scO = c2 * jnp.sqrt(jnp.maximum(mO_s * kT_val, zero))
-        scH1 = c2 * jnp.sqrt(jnp.maximum(mH1_s * kT_val, zero))
-        scH2 = c2 * jnp.sqrt(jnp.maximum(mH2_s * kT_val, zero))
-        p_pre2_O = (
-          ff_add_f32(ff_mul_f32(p_mid_O[0], c1), scO * nsOx),
-          ff_add_f32(ff_mul_f32(p_mid_O[1], c1), scO * nsOy),
-          ff_add_f32(ff_mul_f32(p_mid_O[2], c1), scO * nsOz),
-        )
-        p_pre2_H1 = (
-          ff_add_f32(ff_mul_f32(p_mid_H1[0], c1), scH1 * nsH1x),
-          ff_add_f32(ff_mul_f32(p_mid_H1[1], c1), scH1 * nsH1y),
-          ff_add_f32(ff_mul_f32(p_mid_H1[2], c1), scH1 * nsH1z),
-        )
-        p_pre2_H2 = (
-          ff_add_f32(ff_mul_f32(p_mid_H2[0], c1), scH2 * nsH2x),
-          ff_add_f32(ff_mul_f32(p_mid_H2[1], c1), scH2 * nsH2y),
-          ff_add_f32(ff_mul_f32(p_mid_H2[2], c1), scH2 * nsH2z),
-        )
+        def _zero_w_noise_ff(_):
+          return (
+            (ff_mul_f32(p_mid_O[0], c1), ff_mul_f32(p_mid_O[1], c1), ff_mul_f32(p_mid_O[2], c1)),
+            (ff_mul_f32(p_mid_H1[0], c1), ff_mul_f32(p_mid_H1[1], c1), ff_mul_f32(p_mid_H1[2], c1)),
+            (ff_mul_f32(p_mid_H2[0], c1), ff_mul_f32(p_mid_H2[1], c1), ff_mul_f32(p_mid_H2[2], c1)),
+          )
+
+        if gamma_f == 0.0 or static_zero_kT:
+          p_pre2_O, p_pre2_H1, p_pre2_H2 = _zero_w_noise_ff(None)
+        else:
+          def _apply_w_noise_ff(_):
+            nsOx, nsOy = _philox2x32_box_muller_pair(s0, s1, sO, sO + jnp.int32(0x10000001), jnp.float32)
+            nsOz, _ = _philox2x32_box_muller_pair(s0, s1, sO, sO + jnp.int32(0x20000002), jnp.float32)
+            nsH1x, nsH1y = _philox2x32_box_muller_pair(s0, s1, sH1, sH1 + jnp.int32(0x10000001), jnp.float32)
+            nsH1z, _ = _philox2x32_box_muller_pair(s0, s1, sH1, sH1 + jnp.int32(0x20000002), jnp.float32)
+            nsH2x, nsH2y = _philox2x32_box_muller_pair(s0, s1, sH2, sH2 + jnp.int32(0x10000001), jnp.float32)
+            nsH2z, _ = _philox2x32_box_muller_pair(s0, s1, sH2, sH2 + jnp.int32(0x20000002), jnp.float32)
+            scO = c2 * jnp.sqrt(jnp.maximum(mO_s * kT_val, zero))
+            scH1 = c2 * jnp.sqrt(jnp.maximum(mH1_s * kT_val, zero))
+            scH2 = c2 * jnp.sqrt(jnp.maximum(mH2_s * kT_val, zero))
+            return (
+              (
+                ff_add_f32(ff_mul_f32(p_mid_O[0], c1), scO * nsOx),
+                ff_add_f32(ff_mul_f32(p_mid_O[1], c1), scO * nsOy),
+                ff_add_f32(ff_mul_f32(p_mid_O[2], c1), scO * nsOz),
+              ),
+              (
+                ff_add_f32(ff_mul_f32(p_mid_H1[0], c1), scH1 * nsH1x),
+                ff_add_f32(ff_mul_f32(p_mid_H1[1], c1), scH1 * nsH1y),
+                ff_add_f32(ff_mul_f32(p_mid_H1[2], c1), scH1 * nsH1z),
+              ),
+              (
+                ff_add_f32(ff_mul_f32(p_mid_H2[0], c1), scH2 * nsH2x),
+                ff_add_f32(ff_mul_f32(p_mid_H2[1], c1), scH2 * nsH2y),
+                ff_add_f32(ff_mul_f32(p_mid_H2[2], c1), scH2 * nsH2z),
+              ),
+            )
+
+          p_pre2_O, p_pre2_H1, p_pre2_H2 = jax.lax.cond(
+            kT_val > zero, _apply_w_noise_ff, _zero_w_noise_ff, None
+          )
 
       r_unc2_O = _wrap_pos_ff(
         ff_add(r_con1_O[0], ff_mul_f32(p_pre2_O[0], dt_imO)),
@@ -5259,26 +5626,49 @@ def _pallas_baoab_pre_force_fltflt_impl(  # noqa: PLR0913
           )
         )
 
-      nsXx, nsXy = _philox2x32_box_muller_pair(s0, s1, sX, sX + jnp.int32(0x10000001), jnp.float32)
-      nsXz, _ = _philox2x32_box_muller_pair(s0, s1, sX, sX + jnp.int32(0x20000002), jnp.float32)
-      scX = c2 * jnp.sqrt(jnp.maximum(mX * kT_val, zero))
-      p_o_X = (
-        ff_add_f32(ff_mul_f32(p_mid_X[0], c1), scX * nsXx),
-        ff_add_f32(ff_mul_f32(p_mid_X[1], c1), scX * nsXy),
-        ff_add_f32(ff_mul_f32(p_mid_X[2], c1), scX * nsXz),
-      )
-      p_o_H = []
-      for k in range(4):
-        nsHx, nsHy = _philox2x32_box_muller_pair(s0, s1, sH[k], sH[k] + jnp.int32(0x10000001), jnp.float32)
-        nsHz, _ = _philox2x32_box_muller_pair(s0, s1, sH[k], sH[k] + jnp.int32(0x20000002), jnp.float32)
-        scH = c2 * jnp.sqrt(jnp.maximum(mH[k] * kT_val, zero))
-        p_o_H.append(
-          (
-            ff_add_f32(ff_mul_f32(p_mid_H[k][0], c1), scH * nsHx),
-            ff_add_f32(ff_mul_f32(p_mid_H[k][1], c1), scH * nsHy),
-            ff_add_f32(ff_mul_f32(p_mid_H[k][2], c1), scH * nsHz),
-          )
+      def _zero_c_noise_ff(_):
+        poX = (
+          ff_mul_f32(p_mid_X[0], c1),
+          ff_mul_f32(p_mid_X[1], c1),
+          ff_mul_f32(p_mid_X[2], c1),
         )
+        poH = [
+          (
+            ff_mul_f32(p_mid_H[k][0], c1),
+            ff_mul_f32(p_mid_H[k][1], c1),
+            ff_mul_f32(p_mid_H[k][2], c1),
+          )
+          for k in range(4)
+        ]
+        return poX, poH
+
+      if gamma_f == 0.0 or static_zero_kT:
+        p_o_X, p_o_H = _zero_c_noise_ff(None)
+      else:
+        def _apply_c_noise_ff(_):
+          nsXx, nsXy = _philox2x32_box_muller_pair(s0, s1, sX, sX + jnp.int32(0x10000001), jnp.float32)
+          nsXz, _ = _philox2x32_box_muller_pair(s0, s1, sX, sX + jnp.int32(0x20000002), jnp.float32)
+          scX = c2 * jnp.sqrt(jnp.maximum(mX * kT_val, zero))
+          poX = (
+            ff_add_f32(ff_mul_f32(p_mid_X[0], c1), scX * nsXx),
+            ff_add_f32(ff_mul_f32(p_mid_X[1], c1), scX * nsXy),
+            ff_add_f32(ff_mul_f32(p_mid_X[2], c1), scX * nsXz),
+          )
+          poH = []
+          for k in range(4):
+            nsHx, nsHy = _philox2x32_box_muller_pair(s0, s1, sH[k], sH[k] + jnp.int32(0x10000001), jnp.float32)
+            nsHz, _ = _philox2x32_box_muller_pair(s0, s1, sH[k], sH[k] + jnp.int32(0x20000002), jnp.float32)
+            scH = c2 * jnp.sqrt(jnp.maximum(mH[k] * kT_val, zero))
+            poH.append(
+              (
+                ff_add_f32(ff_mul_f32(p_mid_H[k][0], c1), scH * nsHx),
+                ff_add_f32(ff_mul_f32(p_mid_H[k][1], c1), scH * nsHy),
+                ff_add_f32(ff_mul_f32(p_mid_H[k][2], c1), scH * nsHz),
+              )
+            )
+          return poX, poH
+
+        p_o_X, p_o_H = jax.lax.cond(kT_val > zero, _apply_c_noise_ff, _zero_c_noise_ff, None)
       p_o_X, p_o_H = _rattle_vel_cluster_fltflt_vec3(
         p_o_X, p_o_H, ab1, inv_mX, inv_mH, v_slots, n_iters=6
       )
@@ -5349,19 +5739,22 @@ def _pallas_baoab_pre_force_fltflt_impl(  # noqa: PLR0913
     tail_ro.append(inv_perm_in)
 
   with fltflt_triton_asm_context(not interp_eff):
-    if n_blk_a > 0:
-      ro_a: list[Any] = [fx_f32, fy_f32, fz_f32, m_f32, seed_flat, is_water_flat, dt_b, kT_b, *tail_ro]
+    if n_blk_sol > 0:
+      ro_a: list[Any] = [fx_f32, fy_f32, fz_f32, m_f32, seed_flat, is_water_flat, dt_b, kT_b]
+      if use_solute_idx and solute_idx_in is not None:
+        ro_a.append(solute_idx_in)
+      ro_a.extend(tail_ro)
       mut_state = tuple(
         pl.pallas_call(
           _pre_solute_ff_kernel,
           out_shape=out_shapes,
           in_specs=[any_spec] * (n_mut + len(ro_a)),
           out_specs=[any_spec] * n_mut,
-          grid=(B, n_blk_a),
+          grid=(B, n_blk_sol),
           input_output_aliases=aliases,
           interpret=interp_eff,
           compiler_params=(
-            resolve_pallas_compiler_params("settle_integrator", grid_blocks=B * n_blk_a)
+            resolve_pallas_compiler_params("settle_integrator", grid_blocks=B * n_blk_sol)
             if not interp_eff
             else None
           ),
@@ -5686,6 +6079,19 @@ def _pallas_baoab_post_force_fltflt_impl(  # noqa: PLR0913
     my_lo = jnp.pad(my_lo, (0, 1))
     mz_lo = jnp.pad(mz_lo, (0, 1))
 
+  if soa_plan is not None and soa_plan.get("solute_idx") is not None:
+    use_post_solute_idx = True
+    solute_idx_post = soa_plan["solute_idx"]
+    n_solute_free_post = int(soa_plan["n_solute_free"])
+    n_solute_free_eff_post = int(soa_plan["n_solute_free_eff"])
+    n_blk_s_post = int(soa_plan["n_blk_s"])
+  else:
+    use_post_solute_idx = False
+    solute_idx_post = None
+    n_solute_free_post = N
+    n_solute_free_eff_post = max(N, 1)
+    n_blk_s_post = n_blk_a
+
   out_len = B * N + (1 if use_scratch else 0)
   out_shapes = [jax.ShapeDtypeStruct((out_len,), jnp.float32) for _ in range(6)]
   aliases_post = {i: i for i in range(6)}
@@ -5697,7 +6103,8 @@ def _pallas_baoab_post_force_fltflt_impl(  # noqa: PLR0913
   def _post_solute_ff_kernel(*refs):
     mx_hi_ref, my_hi_ref, mz_hi_ref, mx_lo_ref, my_lo_ref, mz_lo_ref = refs[0:6]
     fx_ref, fy_ref, fz_ref, is_w_ref, dt_ref = refs[6:11]
-    mx_hi_o, my_hi_o, mz_hi_o, mx_lo_o, my_lo_o, mz_lo_o = refs[11:17]
+    solute_idx_ref = refs[11] if use_post_solute_idx else None
+    mx_hi_o, my_hi_o, mz_hi_o, mx_lo_o, my_lo_o, mz_lo_o = refs[-6:]
 
     b_id = pl.program_id(0)
     a_pid = pl.program_id(1)
@@ -5708,9 +6115,17 @@ def _pallas_baoab_post_force_fltflt_impl(  # noqa: PLR0913
     dt_val = _pl_load(dt_ref, (b_id + jnp.zeros((1,), dtype=jnp.int32),))[0]
     half_dt = half * dt_val
 
-    offs = a_pid * _SETTLE_ATOM_BLOCK + jnp.arange(_SETTLE_ATOM_BLOCK, dtype=jnp.int32)
-    in_a = offs < N
-    safe_local = jnp.minimum(offs, max(N - 1, 0))
+    if use_post_solute_idx and solute_idx_ref is not None:
+      s_offs = a_pid * _SETTLE_ATOM_BLOCK + jnp.arange(_SETTLE_ATOM_BLOCK, dtype=jnp.int32)
+      in_s = s_offs < n_solute_free_post
+      safe_s = b_id * n_solute_free_eff_post + jnp.minimum(s_offs, max(n_solute_free_post - 1, 0))
+      raw_local = _pl_load(solute_idx_ref, (safe_s,), mask=in_s, other=jnp.int32(-1))
+      in_a = in_s & (raw_local >= 0) & (raw_local < N)
+      safe_local = jnp.where(in_a, jnp.clip(raw_local, 0, max(N - 1, 0)), 0)
+    else:
+      offs = a_pid * _SETTLE_ATOM_BLOCK + jnp.arange(_SETTLE_ATOM_BLOCK, dtype=jnp.int32)
+      in_a = offs < N
+      safe_local = jnp.minimum(offs, max(N - 1, 0))
     safe_a = base_a + safe_local
     is_w = _pl_load(is_w_ref, (safe_a,), mask=in_a, other=jnp.int32(1)) > 0
     valid_s = in_a & (~is_w)
@@ -5949,8 +6364,10 @@ def _pallas_baoab_post_force_fltflt_impl(  # noqa: PLR0913
     )
 
   with fltflt_triton_asm_context(not interp_eff):
-    if n_blk_a > 0:
+    if n_blk_s_post > 0:
       ro_pa: list[Any] = [fx_f32, fy_f32, fz_f32, is_water_flat, dt_b]
+      if use_post_solute_idx and solute_idx_post is not None:
+        ro_pa.append(solute_idx_post)
       mut_mom = cast(
         "tuple[Array, Array, Array, Array, Array, Array]",
         tuple(
@@ -5959,11 +6376,11 @@ def _pallas_baoab_post_force_fltflt_impl(  # noqa: PLR0913
             out_shape=out_shapes,
             in_specs=[any_spec] * (6 + len(ro_pa)),
             out_specs=[any_spec] * 6,
-            grid=(B, n_blk_a),
+            grid=(B, n_blk_s_post),
             input_output_aliases=aliases_post,
             interpret=interp_eff,
             compiler_params=(
-              resolve_pallas_compiler_params("settle_integrator", grid_blocks=B * n_blk_a)
+              resolve_pallas_compiler_params("settle_integrator", grid_blocks=B * n_blk_s_post)
               if not interp_eff
               else None
             ),
@@ -6142,6 +6559,13 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
     and (not use_f64_acc)
     and (os.environ.get("PROLIX_BAOAB_F64_INTERNAL", "0") != "1")
   )
+  # GPU mixed-precision runs O(1 A) local-frame SETTLE/RATTLE internal algebra in float32
+  # while keeping float64 state accumulators, linear impulses, quaternion N-R, and RATTLE polish.
+  use_hybrid_f32_math = (
+    (not interp_eff)
+    and (dtype == jnp.float64)
+    and (os.environ.get("PROLIX_BAOAB_F64_INTERNAL", "0") != "1")
+  )
   w_dtype = jnp.float32 if use_f32_math else dtype
 
   if soa_plan is not None:
@@ -6284,6 +6708,7 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
         B, N, W, wi_b, wm_b, am_b, constrained_atom_mask=constrained_atom_mask
       )
 
+  static_zero_kT = _is_static_nonpositive(kT_b)
   has_morton = morton_inv_perm is not None and int(morton_pad) > 0
   N_pad = int(morton_pad) if has_morton else N
   inv_perm_in = (
@@ -6302,6 +6727,24 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
     mz_in = jnp.pad(mz_in, (0, 1))
 
   emit_f32_out = bool(return_pos_f32) and (dtype == jnp.float64) and (not has_morton)
+  if soa_plan is not None and soa_plan.get("solute_idx") is not None:
+    use_solute_idx = True
+    if (emit_f32_out or has_morton) and soa_plan.get("solute_or_ghost_idx") is not None:
+      solute_idx_in = soa_plan["solute_or_ghost_idx"]
+      n_solute_slots = int(soa_plan["n_solute_or_ghost"])
+      n_solute_stride = int(soa_plan["n_solute_or_ghost_eff"])
+      n_blk_sol = int(soa_plan["n_blk_sg"])
+    else:
+      solute_idx_in = soa_plan["solute_idx"]
+      n_solute_slots = int(soa_plan["n_solute_free"])
+      n_solute_stride = int(soa_plan["n_solute_free_eff"])
+      n_blk_sol = int(soa_plan["n_blk_s"])
+  else:
+    use_solute_idx = False
+    solute_idx_in = None
+    n_solute_slots = N
+    n_solute_stride = max(N, 1)
+    n_blk_sol = n_blk_a
   out_len = B * N + (1 if use_scratch else 0)
   m_out_len = B * N_pad + (1 if use_scratch else 0)
 
@@ -6376,12 +6819,14 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
 
     if has_box and bx_ref is not None:
       box_xyz = _load_box_tuple_pallas(bx_ref, b_id, is_triclinic=eff_tri)
+      inv_box_xyz = _inv_box_tuple_pallas(box_xyz)
     else:
       box_xyz = None
+      inv_box_xyz = None
 
     def _wrap_pos(rx, ry, rz):
       if has_box and box_xyz is not None:
-        return _wrap_vec3_std(rx, ry, rz, box_xyz)
+        return _wrap_vec3_std(rx, ry, rz, box_xyz, inv_box_spec=inv_box_xyz)
       return (rx, ry, rz)
 
     def _f_slot(local_idx, mask_v):
@@ -6413,7 +6858,7 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
     return (
       b_id, base_a, base_m, scratch_slot, m_scratch_slot,
       zero, one, zero_f, zero_w, one_w,
-      kT_val, s0, s1, half_dt, dt_w, half_dt_w, kT_w, c1_w, c2_w, c1, c2, box_xyz,
+      kT_val, s0, s1, half_dt, dt_w, half_dt_w, kT_w, c1_w, c2_w, c1, c2, box_xyz, inv_box_xyz,
       px_ref, py_ref, pz_ref, mx_ref, my_ref, mz_ref,
       px_f32_out_ref, py_f32_out_ref, pz_f32_out_ref,
       px_m_out_ref, py_m_out_ref, pz_m_out_ref,
@@ -6424,13 +6869,15 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
     in_st, ro, out_st = refs[:n_mut], refs[n_mut:-n_mut], refs[-n_mut:]
     fx_ref, fy_ref, fz_ref, m_ref, seed_ref, is_w_ref, dt_ref, kT_ref = ro[:8]
     rc_o = 8
+    solute_idx_ref = ro[rc_o] if use_solute_idx else None
+    rc_o += 1 if use_solute_idx else 0
     bx_ref = ro[rc_o] if has_box else None
     rc_o += 1 if has_box else 0
     inv_perm_ref = ro[rc_o] if has_morton else None
     (
-      _b_id, base_a, base_m, scratch_slot, m_scratch_slot,
+      b_id, base_a, base_m, scratch_slot, m_scratch_slot,
       zero, one, zero_f, zero_w, one_w,
-      _kT_val, s0, s1, _half_dt, dt_w, half_dt_w, kT_w, c1_w, c2_w, _c1, _c2, _box_xyz,
+      _kT_val, s0, s1, _half_dt, dt_w, half_dt_w, kT_w, c1_w, c2_w, _c1, _c2, _box_xyz, _inv_box_xyz,
       px_ref, py_ref, pz_ref, mx_ref, my_ref, mz_ref,
       px_f32_out_ref, py_f32_out_ref, pz_f32_out_ref,
       px_m_out_ref, py_m_out_ref, pz_m_out_ref,
@@ -6438,9 +6885,17 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
     ) = _common_pre_helpers(in_st, out_st, bx_ref, inv_perm_ref, dt_ref, kT_ref, seed_ref)
 
     a_pid = pl.program_id(1)
-    offs = a_pid * _SETTLE_ATOM_BLOCK + jnp.arange(_SETTLE_ATOM_BLOCK, dtype=jnp.int32)
-    in_a = offs < N
-    safe_local = jnp.minimum(offs, max(N - 1, 0))
+    if use_solute_idx and solute_idx_ref is not None:
+      s_offs = a_pid * _SETTLE_ATOM_BLOCK + jnp.arange(_SETTLE_ATOM_BLOCK, dtype=jnp.int32)
+      in_s = s_offs < n_solute_slots
+      safe_s = b_id * n_solute_stride + jnp.minimum(s_offs, max(n_solute_slots - 1, 0))
+      raw_local = _pl_load(solute_idx_ref, (safe_s,), mask=in_s, other=jnp.int32(-1))
+      in_a = in_s & (raw_local >= 0) & (raw_local < N)
+      safe_local = jnp.where(in_a, jnp.clip(raw_local, 0, max(N - 1, 0)), 0)
+    else:
+      offs = a_pid * _SETTLE_ATOM_BLOCK + jnp.arange(_SETTLE_ATOM_BLOCK, dtype=jnp.int32)
+      in_a = offs < N
+      safe_local = jnp.minimum(offs, max(N - 1, 0))
     safe_a = base_a + safe_local
     w_code = _pl_load(is_w_ref, (safe_a,), mask=in_a, other=jnp.int32(1))
     valid_s = in_a & (w_code == 0)
@@ -6485,8 +6940,6 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
       fy = _pl_load(fy_ref, (f_addr,), mask=valid_s, other=zero_f).astype(w_dtype)
       fz = _pl_load(fz_ref, (f_addr,), mask=valid_s, other=zero_f).astype(w_dtype)
       m_a = _pl_load(m_ref, (safe_a,), mask=valid_s, other=one).astype(w_dtype)
-      nsx, nsy = _philox2x32_box_muller_pair(s0, s1, offs, offs + jnp.int32(0x10000001), w_dtype)
-      nsz, _ = _philox2x32_box_muller_pair(s0, s1, offs, offs + jnp.int32(0x20000002), w_dtype)
 
       inv_m = one_w / jnp.maximum(m_a, jnp.asarray(1e-30, dtype=w_dtype))
       kick_dt_w = dt_w if fuse_prev_post else half_dt_w
@@ -6500,10 +6953,29 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
         rz + (half_dt_w * (pz1 * inv_m)).astype(dtype),
       )
 
-      noise_scale = c2_w * jnp.sqrt(jnp.maximum(m_a * kT_w, zero_w))
-      px_o = c1_w * px1 + noise_scale * nsx
-      py_o = c1_w * py1 + noise_scale * nsy
-      pz_o = c1_w * pz1 + noise_scale * nsz
+      if gamma_f == 0.0 or static_zero_kT:
+        px_o = c1_w * px1
+        py_o = c1_w * py1
+        pz_o = c1_w * pz1
+      else:
+        def _add_solute_noise(_):
+          nsx, nsy = _philox2x32_box_muller_pair(
+            s0, s1, safe_local, safe_local + jnp.int32(0x10000001), w_dtype
+          )
+          nsz, _ = _philox2x32_box_muller_pair(
+            s0, s1, safe_local, safe_local + jnp.int32(0x20000002), w_dtype
+          )
+          noise_scale = c2_w * jnp.sqrt(jnp.maximum(m_a * kT_w, zero_w))
+          return (
+            c1_w * px1 + noise_scale * nsx,
+            c1_w * py1 + noise_scale * nsy,
+            c1_w * pz1 + noise_scale * nsz,
+          )
+
+        def _zero_solute_noise(_):
+          return (c1_w * px1, c1_w * py1, c1_w * pz1)
+
+        px_o, py_o, pz_o = jax.lax.cond(kT_w > zero_w, _add_solute_noise, _zero_solute_noise, None)
 
       rx2, ry2, rz2 = _wrap_pos(
         rx1 + (half_dt_w * (px_o * inv_m)).astype(dtype),
@@ -6533,12 +7005,13 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
     (
       b_id, base_a, _base_m, _scratch_slot, _m_scratch_slot,
       zero, one, zero_f, zero_w, one_w,
-      kT_val, s0, s1, half_dt, _dt_w, half_dt_w, kT_w, c1_w, c2_w, c1, c2, box_xyz,
+      kT_val, s0, s1, half_dt, _dt_w, half_dt_w, kT_w, c1_w, c2_w, c1, c2, box_xyz, inv_box_xyz,
       px_ref, py_ref, pz_ref, mx_ref, my_ref, mz_ref,
       _px_f32_out_ref, _py_f32_out_ref, _pz_f32_out_ref,
       _px_m_out_ref, _py_m_out_ref, _pz_m_out_ref,
       _wrap_pos, _f_slot, _store_pos_mom,
     ) = _common_pre_helpers(in_st, out_st, bx_ref, inv_perm_ref, dt_ref, kT_ref, seed_ref)
+    inv_half_dt = one / jnp.maximum(half_dt, jnp.asarray(1e-30, dtype=dtype))
 
     w_pid = pl.program_id(1)
     base_w = b_id * W_eff
@@ -6588,6 +7061,28 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
       inv_mH1_w = one_w / jnp.maximum(mH1_s.astype(w_dtype), jnp.asarray(1e-30, dtype=w_dtype))
       inv_mH2_w = one_w / jnp.maximum(mH2_s.astype(w_dtype), jnp.asarray(1e-30, dtype=w_dtype))
 
+      # Unwrap H1/H2 relative to r0_O once and run B1/R1/O/R2 in O(1 A) local coordinates,
+      # eliminating 24 intermediate PBC min_image/wrap calls per water.
+      d0_H1_x = r0_H1[0] - r0_O[0]
+      d0_H1_y = r0_H1[1] - r0_O[1]
+      d0_H1_z = r0_H1[2] - r0_O[2]
+      d0_H2_x = r0_H2[0] - r0_O[0]
+      d0_H2_y = r0_H2[1] - r0_O[1]
+      d0_H2_z = r0_H2[2] - r0_O[2]
+      if has_box and box_xyz is not None:
+        d0_H1 = _min_image_vec3_std(
+          d0_H1_x, d0_H1_y, d0_H1_z, box_xyz, inv_box_spec=inv_box_xyz
+        )
+        d0_H2 = _min_image_vec3_std(
+          d0_H2_x, d0_H2_y, d0_H2_z, box_xyz, inv_box_spec=inv_box_xyz
+        )
+      else:
+        d0_H1 = (d0_H1_x, d0_H1_y, d0_H1_z)
+        d0_H2 = (d0_H2_x, d0_H2_y, d0_H2_z)
+      q0_O = (zero, zero, zero)
+      q0_H1 = d0_H1
+      q0_H2 = d0_H2
+
       if fuse_prev_post:
         p_b2_O = (
           p0_O[0] + (half_dt_w * f0_O[0].astype(w_dtype)).astype(dtype),
@@ -6605,9 +7100,9 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
           p0_H2[2] + (half_dt_w * f0_H2[2].astype(w_dtype)).astype(dtype),
         )
         p0_O, p0_H1, p0_H2 = _settle_vel_and_am_vec3(
-          p_b2_O, p_b2_H1, p_b2_H2, r0_O, r0_H1, r0_H2, mO_s, mH1_s, mH2_s, mO_f, mH_f, valid_w,
-          use_f32_math=use_f32_math,
-          box_xyz=box_xyz,
+          p_b2_O, p_b2_H1, p_b2_H2, q0_O, q0_H1, q0_H2, mO_s, mH1_s, mH2_s, mO_f, mH_f, valid_w,
+          use_f32_math=use_hybrid_f32_math,
+          box_xyz=None,
         )
 
       p_pre1_O = (
@@ -6626,96 +7121,163 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
         (p0_H2[2].astype(w_dtype) + half_dt_w * f0_H2[2].astype(w_dtype)).astype(dtype),
       )
 
-      r_unc1_O = _wrap_pos(
-        r0_O[0] + (half_dt_w * p_pre1_O[0].astype(w_dtype) * inv_mO_w).astype(dtype),
-        r0_O[1] + (half_dt_w * p_pre1_O[1].astype(w_dtype) * inv_mO_w).astype(dtype),
-        r0_O[2] + (half_dt_w * p_pre1_O[2].astype(w_dtype) * inv_mO_w).astype(dtype),
+      q_unc1_O = (
+        (half_dt_w * p_pre1_O[0].astype(w_dtype) * inv_mO_w).astype(dtype),
+        (half_dt_w * p_pre1_O[1].astype(w_dtype) * inv_mO_w).astype(dtype),
+        (half_dt_w * p_pre1_O[2].astype(w_dtype) * inv_mO_w).astype(dtype),
       )
-      r_unc1_H1 = _wrap_pos(
-        r0_H1[0] + (half_dt_w * p_pre1_H1[0].astype(w_dtype) * inv_mH1_w).astype(dtype),
-        r0_H1[1] + (half_dt_w * p_pre1_H1[1].astype(w_dtype) * inv_mH1_w).astype(dtype),
-        r0_H1[2] + (half_dt_w * p_pre1_H1[2].astype(w_dtype) * inv_mH1_w).astype(dtype),
+      q_unc1_H1 = (
+        q0_H1[0] + (half_dt_w * p_pre1_H1[0].astype(w_dtype) * inv_mH1_w).astype(dtype),
+        q0_H1[1] + (half_dt_w * p_pre1_H1[1].astype(w_dtype) * inv_mH1_w).astype(dtype),
+        q0_H1[2] + (half_dt_w * p_pre1_H1[2].astype(w_dtype) * inv_mH1_w).astype(dtype),
       )
-      r_unc1_H2 = _wrap_pos(
-        r0_H2[0] + (half_dt_w * p_pre1_H2[0].astype(w_dtype) * inv_mH2_w).astype(dtype),
-        r0_H2[1] + (half_dt_w * p_pre1_H2[1].astype(w_dtype) * inv_mH2_w).astype(dtype),
-        r0_H2[2] + (half_dt_w * p_pre1_H2[2].astype(w_dtype) * inv_mH2_w).astype(dtype),
+      q_unc1_H2 = (
+        q0_H2[0] + (half_dt_w * p_pre1_H2[0].astype(w_dtype) * inv_mH2_w).astype(dtype),
+        q0_H2[1] + (half_dt_w * p_pre1_H2[1].astype(w_dtype) * inv_mH2_w).astype(dtype),
+        q0_H2[2] + (half_dt_w * p_pre1_H2[2].astype(w_dtype) * inv_mH2_w).astype(dtype),
       )
 
-      r_con1_O, r_con1_H1, r_con1_H2 = _settle_water_vec3(
-        r0_O, r0_H1, r0_H2, r_unc1_O, r_unc1_H1, r_unc1_H2,
-        r_OH_f, r_HH_f, mO_f, mH_f, box_xyz, has_box,
-        use_f32_math=use_f32_math,
+      q_con1_O, q_con1_H1, q_con1_H2 = _settle_water_vec3(
+        q0_O, q0_H1, q0_H2, q_unc1_O, q_unc1_H1, q_unc1_H2,
+        r_OH_f, r_HH_f, mO_f, mH_f, None, False,
+        use_f32_math=use_hybrid_f32_math,
       )
       p_mid_O, p_mid_H1, p_mid_H2 = _r_step_and_am_vec3(
-        r_unc1_O, r_unc1_H1, r_unc1_H2, r_con1_O, r_con1_H1, r_con1_H2,
+        q_unc1_O, q_unc1_H1, q_unc1_H2, q_con1_O, q_con1_H1, q_con1_H2,
         p_pre1_O, p_pre1_H1, p_pre1_H2, mO_s, mH1_s, mH2_s,
-        half_dt, mO_f, mH_f, box_xyz, has_box,
-        use_f32_math=use_f32_math,
+        half_dt, mO_f, mH_f, None, False,
+        use_f32_math=use_hybrid_f32_math,
+        inv_half_dt_in=inv_half_dt,
       )
 
       if project_ou_momentum_rigid:
-        z0, z1 = _philox2x32_box_muller_pair(s0, s1, offs_w, offs_w + jnp.int32(0x30000001), w_dtype)
-        z2, z3 = _philox2x32_box_muller_pair(s0, s1, offs_w, offs_w + jnp.int32(0x40000002), w_dtype)
-        z4, z5 = _philox2x32_box_muller_pair(s0, s1, offs_w, offs_w + jnp.int32(0x50000003), w_dtype)
+        z_zero = (q_con1_O[0] - q_con1_O[0]).astype(w_dtype)
+        if gamma_f == 0.0 or static_zero_kT:
+          z0 = z1 = z2 = z3 = z4 = z5 = z_zero
+        else:
+          def _draw_w_noise(_):
+            dz0, dz1 = _philox2x32_box_muller_pair(s0, s1, offs_w, offs_w + jnp.int32(0x30000001), w_dtype)
+            dz2, dz3 = _philox2x32_box_muller_pair(s0, s1, offs_w, offs_w + jnp.int32(0x40000002), w_dtype)
+            dz4, dz5 = _philox2x32_box_muller_pair(s0, s1, offs_w, offs_w + jnp.int32(0x50000003), w_dtype)
+            return (dz0, dz1, dz2, dz3, dz4, dz5)
+
+          z0, z1, z2, z3, z4, z5 = jax.lax.cond(
+            kT_w > zero_w,
+            _draw_w_noise,
+            lambda _: (z_zero, z_zero, z_zero, z_zero, z_zero, z_zero),
+            None,
+          )
         p_pre2_O, p_pre2_H1, p_pre2_H2 = _water_o_step_vec3(
-          p_mid_O, p_mid_H1, p_mid_H2, r_con1_O, r_con1_H1, r_con1_H2,
+          p_mid_O, p_mid_H1, p_mid_H2, q_con1_O, q_con1_H1, q_con1_H2,
           mO_s, mH1_s, mH2_s, z0, z1, z2, z3, z4, z5, c1, c2, kT_val,
-          use_f32_math=use_f32_math,
+          use_f32_math=use_hybrid_f32_math,
+          skip_noise=(gamma_f == 0.0 or static_zero_kT),
         )
       else:
-        nsOx, nsOy = _philox2x32_box_muller_pair(s0, s1, sO, sO + jnp.int32(0x10000001), w_dtype)
-        nsOz, _ = _philox2x32_box_muller_pair(s0, s1, sO, sO + jnp.int32(0x20000002), w_dtype)
-        nsH1x, nsH1y = _philox2x32_box_muller_pair(s0, s1, sH1, sH1 + jnp.int32(0x10000001), w_dtype)
-        nsH1z, _ = _philox2x32_box_muller_pair(s0, s1, sH1, sH1 + jnp.int32(0x20000002), w_dtype)
-        nsH2x, nsH2y = _philox2x32_box_muller_pair(s0, s1, sH2, sH2 + jnp.int32(0x10000001), w_dtype)
-        nsH2z, _ = _philox2x32_box_muller_pair(s0, s1, sH2, sH2 + jnp.int32(0x20000002), w_dtype)
-        scO = c2_w * jnp.sqrt(jnp.maximum(mO_s.astype(w_dtype) * kT_w, zero_w))
-        scH1 = c2_w * jnp.sqrt(jnp.maximum(mH1_s.astype(w_dtype) * kT_w, zero_w))
-        scH2 = c2_w * jnp.sqrt(jnp.maximum(mH2_s.astype(w_dtype) * kT_w, zero_w))
-        p_pre2_O = (
-          (c1_w * p_mid_O[0].astype(w_dtype) + scO * nsOx).astype(dtype),
-          (c1_w * p_mid_O[1].astype(w_dtype) + scO * nsOy).astype(dtype),
-          (c1_w * p_mid_O[2].astype(w_dtype) + scO * nsOz).astype(dtype),
-        )
-        p_pre2_H1 = (
-          (c1_w * p_mid_H1[0].astype(w_dtype) + scH1 * nsH1x).astype(dtype),
-          (c1_w * p_mid_H1[1].astype(w_dtype) + scH1 * nsH1y).astype(dtype),
-          (c1_w * p_mid_H1[2].astype(w_dtype) + scH1 * nsH1z).astype(dtype),
-        )
-        p_pre2_H2 = (
-          (c1_w * p_mid_H2[0].astype(w_dtype) + scH2 * nsH2x).astype(dtype),
-          (c1_w * p_mid_H2[1].astype(w_dtype) + scH2 * nsH2y).astype(dtype),
-          (c1_w * p_mid_H2[2].astype(w_dtype) + scH2 * nsH2z).astype(dtype),
-        )
+        def _zero_w_noise(_):
+          return (
+            (
+              (c1_w * p_mid_O[0].astype(w_dtype)).astype(dtype),
+              (c1_w * p_mid_O[1].astype(w_dtype)).astype(dtype),
+              (c1_w * p_mid_O[2].astype(w_dtype)).astype(dtype),
+            ),
+            (
+              (c1_w * p_mid_H1[0].astype(w_dtype)).astype(dtype),
+              (c1_w * p_mid_H1[1].astype(w_dtype)).astype(dtype),
+              (c1_w * p_mid_H1[2].astype(w_dtype)).astype(dtype),
+            ),
+            (
+              (c1_w * p_mid_H2[0].astype(w_dtype)).astype(dtype),
+              (c1_w * p_mid_H2[1].astype(w_dtype)).astype(dtype),
+              (c1_w * p_mid_H2[2].astype(w_dtype)).astype(dtype),
+            ),
+          )
 
-      r_unc2_O = _wrap_pos(
-        r_con1_O[0] + (half_dt_w * p_pre2_O[0].astype(w_dtype) * inv_mO_w).astype(dtype),
-        r_con1_O[1] + (half_dt_w * p_pre2_O[1].astype(w_dtype) * inv_mO_w).astype(dtype),
-        r_con1_O[2] + (half_dt_w * p_pre2_O[2].astype(w_dtype) * inv_mO_w).astype(dtype),
+        if gamma_f == 0.0 or static_zero_kT:
+          p_pre2_O, p_pre2_H1, p_pre2_H2 = _zero_w_noise(None)
+        else:
+          def _apply_w_noise(_):
+            nsOx, nsOy = _philox2x32_box_muller_pair(s0, s1, sO, sO + jnp.int32(0x10000001), w_dtype)
+            nsOz, _ = _philox2x32_box_muller_pair(s0, s1, sO, sO + jnp.int32(0x20000002), w_dtype)
+            nsH1x, nsH1y = _philox2x32_box_muller_pair(s0, s1, sH1, sH1 + jnp.int32(0x10000001), w_dtype)
+            nsH1z, _ = _philox2x32_box_muller_pair(s0, s1, sH1, sH1 + jnp.int32(0x20000002), w_dtype)
+            nsH2x, nsH2y = _philox2x32_box_muller_pair(s0, s1, sH2, sH2 + jnp.int32(0x10000001), w_dtype)
+            nsH2z, _ = _philox2x32_box_muller_pair(s0, s1, sH2, sH2 + jnp.int32(0x20000002), w_dtype)
+            scO = c2_w * jnp.sqrt(jnp.maximum(mO_s.astype(w_dtype) * kT_w, zero_w))
+            scH1 = c2_w * jnp.sqrt(jnp.maximum(mH1_s.astype(w_dtype) * kT_w, zero_w))
+            scH2 = c2_w * jnp.sqrt(jnp.maximum(mH2_s.astype(w_dtype) * kT_w, zero_w))
+            return (
+              (
+                (c1_w * p_mid_O[0].astype(w_dtype) + scO * nsOx).astype(dtype),
+                (c1_w * p_mid_O[1].astype(w_dtype) + scO * nsOy).astype(dtype),
+                (c1_w * p_mid_O[2].astype(w_dtype) + scO * nsOz).astype(dtype),
+              ),
+              (
+                (c1_w * p_mid_H1[0].astype(w_dtype) + scH1 * nsH1x).astype(dtype),
+                (c1_w * p_mid_H1[1].astype(w_dtype) + scH1 * nsH1y).astype(dtype),
+                (c1_w * p_mid_H1[2].astype(w_dtype) + scH1 * nsH1z).astype(dtype),
+              ),
+              (
+                (c1_w * p_mid_H2[0].astype(w_dtype) + scH2 * nsH2x).astype(dtype),
+                (c1_w * p_mid_H2[1].astype(w_dtype) + scH2 * nsH2y).astype(dtype),
+                (c1_w * p_mid_H2[2].astype(w_dtype) + scH2 * nsH2z).astype(dtype),
+              ),
+            )
+
+          p_pre2_O, p_pre2_H1, p_pre2_H2 = jax.lax.cond(
+            kT_w > zero_w, _apply_w_noise, _zero_w_noise, None
+          )
+
+      q_unc2_O = (
+        q_con1_O[0] + (half_dt_w * p_pre2_O[0].astype(w_dtype) * inv_mO_w).astype(dtype),
+        q_con1_O[1] + (half_dt_w * p_pre2_O[1].astype(w_dtype) * inv_mO_w).astype(dtype),
+        q_con1_O[2] + (half_dt_w * p_pre2_O[2].astype(w_dtype) * inv_mO_w).astype(dtype),
       )
-      r_unc2_H1 = _wrap_pos(
-        r_con1_H1[0] + (half_dt_w * p_pre2_H1[0].astype(w_dtype) * inv_mH1_w).astype(dtype),
-        r_con1_H1[1] + (half_dt_w * p_pre2_H1[1].astype(w_dtype) * inv_mH1_w).astype(dtype),
-        r_con1_H1[2] + (half_dt_w * p_pre2_H1[2].astype(w_dtype) * inv_mH1_w).astype(dtype),
+      q_unc2_H1 = (
+        q_con1_H1[0] + (half_dt_w * p_pre2_H1[0].astype(w_dtype) * inv_mH1_w).astype(dtype),
+        q_con1_H1[1] + (half_dt_w * p_pre2_H1[1].astype(w_dtype) * inv_mH1_w).astype(dtype),
+        q_con1_H1[2] + (half_dt_w * p_pre2_H1[2].astype(w_dtype) * inv_mH1_w).astype(dtype),
       )
-      r_unc2_H2 = _wrap_pos(
-        r_con1_H2[0] + (half_dt_w * p_pre2_H2[0].astype(w_dtype) * inv_mH2_w).astype(dtype),
-        r_con1_H2[1] + (half_dt_w * p_pre2_H2[1].astype(w_dtype) * inv_mH2_w).astype(dtype),
-        r_con1_H2[2] + (half_dt_w * p_pre2_H2[2].astype(w_dtype) * inv_mH2_w).astype(dtype),
+      q_unc2_H2 = (
+        q_con1_H2[0] + (half_dt_w * p_pre2_H2[0].astype(w_dtype) * inv_mH2_w).astype(dtype),
+        q_con1_H2[1] + (half_dt_w * p_pre2_H2[1].astype(w_dtype) * inv_mH2_w).astype(dtype),
+        q_con1_H2[2] + (half_dt_w * p_pre2_H2[2].astype(w_dtype) * inv_mH2_w).astype(dtype),
       )
 
-      r_con2_O, r_con2_H1, r_con2_H2 = _settle_water_vec3(
-        r_con1_O, r_con1_H1, r_con1_H2, r_unc2_O, r_unc2_H1, r_unc2_H2,
-        r_OH_f, r_HH_f, mO_f, mH_f, box_xyz, has_box,
-        use_f32_math=use_f32_math,
+      q_con2_O, q_con2_H1, q_con2_H2 = _settle_water_vec3(
+        q_con1_O, q_con1_H1, q_con1_H2, q_unc2_O, q_unc2_H1, q_unc2_H2,
+        r_OH_f, r_HH_f, mO_f, mH_f, None, False,
+        use_f32_math=use_hybrid_f32_math,
       )
       p_fin_O, p_fin_H1, p_fin_H2 = _r_step_and_am_vec3(
-        r_unc2_O, r_unc2_H1, r_unc2_H2, r_con2_O, r_con2_H1, r_con2_H2,
+        q_unc2_O, q_unc2_H1, q_unc2_H2, q_con2_O, q_con2_H1, q_con2_H2,
         p_pre2_O, p_pre2_H1, p_pre2_H2, mO_s, mH1_s, mH2_s,
-        half_dt, mO_f, mH_f, box_xyz, has_box,
-        use_f32_math=use_f32_math,
+        half_dt, mO_f, mH_f, None, False,
+        use_f32_math=use_hybrid_f32_math,
+        inv_half_dt_in=inv_half_dt,
       )
+
+      if has_box and box_xyz is not None:
+        r_w_O = _wrap_pos(r0_O[0] + q_unc2_O[0], r0_O[1] + q_unc2_O[1], r0_O[2] + q_unc2_O[2])
+        r_con2_O = (
+          r_w_O[0] + (q_con2_O[0] - q_unc2_O[0]),
+          r_w_O[1] + (q_con2_O[1] - q_unc2_O[1]),
+          r_w_O[2] + (q_con2_O[2] - q_unc2_O[2]),
+        )
+        r_con2_H1 = (
+          r_con2_O[0] + (q_con2_H1[0] - q_con2_O[0]),
+          r_con2_O[1] + (q_con2_H1[1] - q_con2_O[1]),
+          r_con2_O[2] + (q_con2_H1[2] - q_con2_O[2]),
+        )
+        r_con2_H2 = (
+          r_con2_O[0] + (q_con2_H2[0] - q_con2_O[0]),
+          r_con2_O[1] + (q_con2_H2[1] - q_con2_O[1]),
+          r_con2_O[2] + (q_con2_H2[2] - q_con2_O[2]),
+        )
+      else:
+        r_con2_O = (r0_O[0] + q_con2_O[0], r0_O[1] + q_con2_O[1], r0_O[2] + q_con2_O[2])
+        r_con2_H1 = (r0_O[0] + q_con2_H1[0], r0_O[1] + q_con2_H1[1], r0_O[2] + q_con2_H1[2])
+        r_con2_H2 = (r0_O[0] + q_con2_H2[0], r0_O[1] + q_con2_H2[1], r0_O[2] + q_con2_H2[2])
 
       for s_idx, r_v, p_v in (
         (sO, r_con2_O, p_fin_O),
@@ -6744,7 +7306,7 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
     (
       b_id, base_a, _base_m, _scratch_slot, _m_scratch_slot,
       zero, one, zero_f, zero_w, _one_w,
-      _kT_val, s0, s1, half_dt, _dt_w, half_dt_w, kT_w, c1_w, c2_w, _c1, _c2, box_xyz,
+      _kT_val, s0, s1, half_dt, _dt_w, half_dt_w, kT_w, c1_w, c2_w, _c1, _c2, box_xyz, inv_box_xyz,
       px_ref, py_ref, pz_ref, mx_ref, my_ref, mz_ref,
       _px_f32_out_ref, _py_f32_out_ref, _pz_f32_out_ref,
       _px_m_out_ref, _py_m_out_ref, _pz_m_out_ref,
@@ -6811,18 +7373,22 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
       inv_mX = one / jnp.maximum(mX, jnp.asarray(1e-30, dtype=dtype))
       inv_mH = [one / jnp.maximum(mH[k], jnp.asarray(1e-30, dtype=dtype)) for k in range(4)]
       inv_half_dt = one / jnp.maximum(half_dt, jnp.asarray(1e-30, dtype=dtype))
+      cX_dt = mX * inv_half_dt
+      cH_dt = [mH[k] * inv_half_dt for k in range(4)]
 
-      r0_H = []
       ab0 = []
       for k in range(4):
         dx = r0_H_raw[k][0] - r0_X[0]
         dy = r0_H_raw[k][1] - r0_X[1]
         dz = r0_H_raw[k][2] - r0_X[2]
         if has_box and box_xyz is not None:
-          dx, dy, dz = _min_image_vec3_std(dx, dy, dz, box_xyz)
+          dx, dy, dz = _min_image_vec3_std(
+            dx, dy, dz, box_xyz, inv_box_spec=inv_box_xyz
+          )
         ab0.append((dx, dy, dz))
-        r0_H.append((r0_X[0] + dx, r0_X[1] + dy, r0_X[2] + dz))
+      q0_H = ab0
 
+      n_polish = 1 if use_hybrid_f32_math else 0
       if fuse_prev_post:
         pb2_X = (
           p0_X[0] + (half_dt_w * f0_X[0].astype(w_dtype)).astype(dtype),
@@ -6839,7 +7405,7 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
         ]
         p0_X, p0_H = _rattle_vel_cluster_vec3(
           pb2_X, pb2_H, ab0, inv_mX, inv_mH, v_slots,
-          n_iters=6, use_f32_math=use_f32_math,
+          n_iters=6, use_f32_math=use_hybrid_f32_math, n_f64_polish=n_polish,
         )
 
       p1_X = (
@@ -6856,119 +7422,135 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
         for k in range(4)
       ]
 
-      r_unc1_X = (
-        r0_X[0] + half_dt * p1_X[0] * inv_mX,
-        r0_X[1] + half_dt * p1_X[1] * inv_mX,
-        r0_X[2] + half_dt * p1_X[2] * inv_mX,
+      q_unc1_X = (
+        half_dt * p1_X[0] * inv_mX,
+        half_dt * p1_X[1] * inv_mX,
+        half_dt * p1_X[2] * inv_mX,
       )
-      r_unc1_H = [
+      q_unc1_H = [
         (
-          r0_H[k][0] + half_dt * p1_H[k][0] * inv_mH[k],
-          r0_H[k][1] + half_dt * p1_H[k][1] * inv_mH[k],
-          r0_H[k][2] + half_dt * p1_H[k][2] * inv_mH[k],
+          q0_H[k][0] + half_dt * p1_H[k][0] * inv_mH[k],
+          q0_H[k][1] + half_dt * p1_H[k][1] * inv_mH[k],
+          q0_H[k][2] + half_dt * p1_H[k][2] * inv_mH[k],
         )
         for k in range(4)
       ]
-      r_con1_X, r_con1_H = _rattle_shake_cluster_vec3(
-        r_unc1_X, r_unc1_H, ab0, inv_mX, inv_mH, d_sq, v_slots,
-        n_iters=8, use_f32_math=use_f32_math,
+      q_con1_X, q_con1_H = _rattle_shake_cluster_vec3(
+        q_unc1_X, q_unc1_H, ab0, inv_mX, inv_mH, d_sq, v_slots,
+        n_iters=8, use_f32_math=use_hybrid_f32_math, n_f64_polish=n_polish,
       )
-      cX_dt = mX * inv_half_dt
       p_mid_X = (
-        p1_X[0] + cX_dt * (r_con1_X[0] - r_unc1_X[0]),
-        p1_X[1] + cX_dt * (r_con1_X[1] - r_unc1_X[1]),
-        p1_X[2] + cX_dt * (r_con1_X[2] - r_unc1_X[2]),
+        p1_X[0] + cX_dt * (q_con1_X[0] - q_unc1_X[0]),
+        p1_X[1] + cX_dt * (q_con1_X[1] - q_unc1_X[1]),
+        p1_X[2] + cX_dt * (q_con1_X[2] - q_unc1_X[2]),
       )
       p_mid_H = []
       ab1 = []
       for k in range(4):
-        cH_dt = mH[k] * inv_half_dt
         p_mid_H.append(
           (
-            p1_H[k][0] + cH_dt * (r_con1_H[k][0] - r_unc1_H[k][0]),
-            p1_H[k][1] + cH_dt * (r_con1_H[k][1] - r_unc1_H[k][1]),
-            p1_H[k][2] + cH_dt * (r_con1_H[k][2] - r_unc1_H[k][2]),
+            p1_H[k][0] + cH_dt[k] * (q_con1_H[k][0] - q_unc1_H[k][0]),
+            p1_H[k][1] + cH_dt[k] * (q_con1_H[k][1] - q_unc1_H[k][1]),
+            p1_H[k][2] + cH_dt[k] * (q_con1_H[k][2] - q_unc1_H[k][2]),
           )
         )
         ab1.append(
           (
-            r_con1_H[k][0] - r_con1_X[0],
-            r_con1_H[k][1] - r_con1_X[1],
-            r_con1_H[k][2] - r_con1_X[2],
+            q_con1_H[k][0] - q_con1_X[0],
+            q_con1_H[k][1] - q_con1_X[1],
+            q_con1_H[k][2] - q_con1_X[2],
           )
         )
 
-      nsXx, nsXy = _philox2x32_box_muller_pair(s0, s1, sX, sX + jnp.int32(0x10000001), w_dtype)
-      nsXz, _ = _philox2x32_box_muller_pair(s0, s1, sX, sX + jnp.int32(0x20000002), w_dtype)
-      scX = c2_w * jnp.sqrt(jnp.maximum(mX.astype(w_dtype) * kT_w, zero_w))
-      p_o_X = (
-        (c1_w * p_mid_X[0].astype(w_dtype) + scX * nsXx).astype(dtype),
-        (c1_w * p_mid_X[1].astype(w_dtype) + scX * nsXy).astype(dtype),
-        (c1_w * p_mid_X[2].astype(w_dtype) + scX * nsXz).astype(dtype),
-      )
-      p_o_H = []
-      for k in range(4):
-        nsHx, nsHy = _philox2x32_box_muller_pair(s0, s1, sH[k], sH[k] + jnp.int32(0x10000001), w_dtype)
-        nsHz, _ = _philox2x32_box_muller_pair(s0, s1, sH[k], sH[k] + jnp.int32(0x20000002), w_dtype)
-        scH = c2_w * jnp.sqrt(jnp.maximum(mH[k].astype(w_dtype) * kT_w, zero_w))
-        p_o_H.append(
-          (
-            (c1_w * p_mid_H[k][0].astype(w_dtype) + scH * nsHx).astype(dtype),
-            (c1_w * p_mid_H[k][1].astype(w_dtype) + scH * nsHy).astype(dtype),
-            (c1_w * p_mid_H[k][2].astype(w_dtype) + scH * nsHz).astype(dtype),
-          )
+      def _zero_c_noise(_):
+        poX = (
+          (c1_w * p_mid_X[0].astype(w_dtype)).astype(dtype),
+          (c1_w * p_mid_X[1].astype(w_dtype)).astype(dtype),
+          (c1_w * p_mid_X[2].astype(w_dtype)).astype(dtype),
         )
+        poH = [
+          (
+            (c1_w * p_mid_H[k][0].astype(w_dtype)).astype(dtype),
+            (c1_w * p_mid_H[k][1].astype(w_dtype)).astype(dtype),
+            (c1_w * p_mid_H[k][2].astype(w_dtype)).astype(dtype),
+          )
+          for k in range(4)
+        ]
+        return poX, poH
+
+      if gamma_f == 0.0 or static_zero_kT:
+        p_o_X, p_o_H = _zero_c_noise(None)
+      else:
+        def _apply_c_noise(_):
+          nsXx, nsXy = _philox2x32_box_muller_pair(s0, s1, sX, sX + jnp.int32(0x10000001), w_dtype)
+          nsXz, _ = _philox2x32_box_muller_pair(s0, s1, sX, sX + jnp.int32(0x20000002), w_dtype)
+          scX = c2_w * jnp.sqrt(jnp.maximum(mX.astype(w_dtype) * kT_w, zero_w))
+          poX = (
+            (c1_w * p_mid_X[0].astype(w_dtype) + scX * nsXx).astype(dtype),
+            (c1_w * p_mid_X[1].astype(w_dtype) + scX * nsXy).astype(dtype),
+            (c1_w * p_mid_X[2].astype(w_dtype) + scX * nsXz).astype(dtype),
+          )
+          poH = []
+          for k in range(4):
+            nsHx, nsHy = _philox2x32_box_muller_pair(s0, s1, sH[k], sH[k] + jnp.int32(0x10000001), w_dtype)
+            nsHz, _ = _philox2x32_box_muller_pair(s0, s1, sH[k], sH[k] + jnp.int32(0x20000002), w_dtype)
+            scH = c2_w * jnp.sqrt(jnp.maximum(mH[k].astype(w_dtype) * kT_w, zero_w))
+            poH.append(
+              (
+                (c1_w * p_mid_H[k][0].astype(w_dtype) + scH * nsHx).astype(dtype),
+                (c1_w * p_mid_H[k][1].astype(w_dtype) + scH * nsHy).astype(dtype),
+                (c1_w * p_mid_H[k][2].astype(w_dtype) + scH * nsHz).astype(dtype),
+              )
+            )
+          return poX, poH
+
+        p_o_X, p_o_H = jax.lax.cond(kT_w > zero_w, _apply_c_noise, _zero_c_noise, None)
       p_o_X, p_o_H = _rattle_vel_cluster_vec3(
         p_o_X, p_o_H, ab1, inv_mX, inv_mH, v_slots,
-        n_iters=6, use_f32_math=use_f32_math,
+        n_iters=6, use_f32_math=use_hybrid_f32_math, n_f64_polish=n_polish,
       )
 
-      r_unc2_X = (
-        r_con1_X[0] + half_dt * p_o_X[0] * inv_mX,
-        r_con1_X[1] + half_dt * p_o_X[1] * inv_mX,
-        r_con1_X[2] + half_dt * p_o_X[2] * inv_mX,
+      q_unc2_X = (
+        q_con1_X[0] + half_dt * p_o_X[0] * inv_mX,
+        q_con1_X[1] + half_dt * p_o_X[1] * inv_mX,
+        q_con1_X[2] + half_dt * p_o_X[2] * inv_mX,
       )
-      r_unc2_H = [
+      q_unc2_H = [
         (
-          r_con1_H[k][0] + half_dt * p_o_H[k][0] * inv_mH[k],
-          r_con1_H[k][1] + half_dt * p_o_H[k][1] * inv_mH[k],
-          r_con1_H[k][2] + half_dt * p_o_H[k][2] * inv_mH[k],
+          q_con1_H[k][0] + half_dt * p_o_H[k][0] * inv_mH[k],
+          q_con1_H[k][1] + half_dt * p_o_H[k][1] * inv_mH[k],
+          q_con1_H[k][2] + half_dt * p_o_H[k][2] * inv_mH[k],
         )
         for k in range(4)
       ]
-      r_con2_X, r_con2_H = _rattle_shake_cluster_vec3(
-        r_unc2_X, r_unc2_H, ab1, inv_mX, inv_mH, d_sq, v_slots,
-        n_iters=8, use_f32_math=use_f32_math,
+      q_con2_X, q_con2_H = _rattle_shake_cluster_vec3(
+        q_unc2_X, q_unc2_H, ab1, inv_mX, inv_mH, d_sq, v_slots,
+        n_iters=8, use_f32_math=use_hybrid_f32_math, n_f64_polish=n_polish,
       )
       p_fin_X = (
-        p_o_X[0] + cX_dt * (r_con2_X[0] - r_unc2_X[0]),
-        p_o_X[1] + cX_dt * (r_con2_X[1] - r_unc2_X[1]),
-        p_o_X[2] + cX_dt * (r_con2_X[2] - r_unc2_X[2]),
+        p_o_X[0] + cX_dt * (q_con2_X[0] - q_unc2_X[0]),
+        p_o_X[1] + cX_dt * (q_con2_X[1] - q_unc2_X[1]),
+        p_o_X[2] + cX_dt * (q_con2_X[2] - q_unc2_X[2]),
       )
-      p_fin_H = []
-      for k in range(4):
-        cH_dt = mH[k] * inv_half_dt
-        p_fin_H.append(
-          (
-            p_o_H[k][0] + cH_dt * (r_con2_H[k][0] - r_unc2_H[k][0]),
-            p_o_H[k][1] + cH_dt * (r_con2_H[k][1] - r_unc2_H[k][1]),
-            p_o_H[k][2] + cH_dt * (r_con2_H[k][2] - r_unc2_H[k][2]),
-          )
+      p_fin_H = [
+        (
+          p_o_H[k][0] + cH_dt[k] * (q_con2_H[k][0] - q_unc2_H[k][0]),
+          p_o_H[k][1] + cH_dt[k] * (q_con2_H[k][1] - q_unc2_H[k][1]),
+          p_o_H[k][2] + cH_dt[k] * (q_con2_H[k][2] - q_unc2_H[k][2]),
         )
+        for k in range(4)
+      ]
 
-      r_w_X = _wrap_pos(r_con2_X[0], r_con2_X[1], r_con2_X[2])
-      sh_x = r_w_X[0] - r_con2_X[0]
-      sh_y = r_w_X[1] - r_con2_X[1]
-      sh_z = r_w_X[2] - r_con2_X[2]
+      r_w_X = _wrap_pos(r0_X[0] + q_con2_X[0], r0_X[1] + q_con2_X[1], r0_X[2] + q_con2_X[2])
 
       _store_pos_mom(sX, r_w_X[0], r_w_X[1], r_w_X[2], p_fin_X[0], p_fin_X[1], p_fin_X[2], v0)
       for k in range(4):
         vk = v_slots[k]
         _store_pos_mom(
           sH[k],
-          r_con2_H[k][0] + sh_x,
-          r_con2_H[k][1] + sh_y,
-          r_con2_H[k][2] + sh_z,
+          r_w_X[0] + (q_con2_H[k][0] - q_con2_X[0]),
+          r_w_X[1] + (q_con2_H[k][1] - q_con2_X[1]),
+          r_w_X[2] + (q_con2_H[k][2] - q_con2_X[2]),
           p_fin_H[k][0],
           p_fin_H[k][1],
           p_fin_H[k][2],
@@ -6989,19 +7571,22 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
   if has_morton and inv_perm_in is not None:
     tail_ro_std.append(inv_perm_in)
 
-  if n_blk_a > 0:
-    ro_sa: list[Any] = [fx_in, fy_in, fz_in, m_in, seed_flat, is_water_flat, dt_b, kT_b, *tail_ro_std]
+  if n_blk_sol > 0:
+    ro_sa: list[Any] = [fx_in, fy_in, fz_in, m_in, seed_flat, is_water_flat, dt_b, kT_b]
+    if use_solute_idx and solute_idx_in is not None:
+      ro_sa.append(solute_idx_in)
+    ro_sa.extend(tail_ro_std)
     mut_state = tuple(
       pl.pallas_call(
         _pre_solute_kernel,
         out_shape=out_shapes,
         in_specs=[any_spec] * (n_mut + len(ro_sa)),
         out_specs=[any_spec] * n_mut,
-        grid=(B, n_blk_a),
+        grid=(B, n_blk_sol),
         input_output_aliases=aliases,
         interpret=interp_eff,
         compiler_params=(
-          resolve_pallas_compiler_params("settle_integrator", grid_blocks=B * n_blk_a)
+          resolve_pallas_compiler_params("settle_integrator", grid_blocks=B * n_blk_sol)
           if not interp_eff
           else None
         ),
@@ -7214,6 +7799,13 @@ def _pallas_baoab_post_force_batch(  # noqa: PLR0913
     and (not use_f64_acc)
     and (os.environ.get("PROLIX_BAOAB_F64_INTERNAL", "0") != "1")
   )
+  # GPU mixed-precision runs O(1 A) local-frame SETTLE/RATTLE internal algebra in float32
+  # while keeping float64 state accumulators, linear impulses, quaternion N-R, and RATTLE polish.
+  use_hybrid_f32_math = (
+    (not interp_eff)
+    and (dtype == jnp.float64)
+    and (os.environ.get("PROLIX_BAOAB_F64_INTERNAL", "0") != "1")
+  )
   w_dtype = jnp.float32 if use_f32_math else dtype
 
   if soa_plan is not None:
@@ -7355,6 +7947,19 @@ def _pallas_baoab_post_force_batch(  # noqa: PLR0913
     my_in = jnp.pad(my_in, (0, 1))
     mz_in = jnp.pad(mz_in, (0, 1))
 
+  if soa_plan is not None and soa_plan.get("solute_idx") is not None:
+    use_post_solute_idx = True
+    solute_idx_post = soa_plan["solute_idx"]
+    n_solute_free_post = int(soa_plan["n_solute_free"])
+    n_solute_free_eff_post = int(soa_plan["n_solute_free_eff"])
+    n_blk_s_post = int(soa_plan["n_blk_s"])
+  else:
+    use_post_solute_idx = False
+    solute_idx_post = None
+    n_solute_free_post = N
+    n_solute_free_eff_post = max(N, 1)
+    n_blk_s_post = n_blk_a
+
   mO_f = float(mass_oxygen)
   mH_f = float(mass_hydrogen)
   any_spec = pl.BlockSpec(memory_space=pl.ANY)
@@ -7366,7 +7971,8 @@ def _pallas_baoab_post_force_batch(  # noqa: PLR0913
   def _post_solute_kernel(*refs):
     mx_ref, my_ref, mz_ref = refs[0:3]
     fx_ref, fy_ref, fz_ref, is_w_ref, dt_ref = refs[3:8]
-    mx_out_ref, my_out_ref, mz_out_ref = refs[8:11]
+    solute_idx_ref = refs[8] if use_post_solute_idx else None
+    mx_out_ref, my_out_ref, mz_out_ref = refs[-3:]
 
     b_id = pl.program_id(0)
     a_pid = pl.program_id(1)
@@ -7378,9 +7984,17 @@ def _pallas_baoab_post_force_batch(  # noqa: PLR0913
     dt_val = _pl_load(dt_ref, (b_id + jnp.zeros((1,), dtype=jnp.int32),))[0]
     half_dt_w = half_w * dt_val.astype(w_dtype)
 
-    offs = a_pid * _SETTLE_ATOM_BLOCK + jnp.arange(_SETTLE_ATOM_BLOCK, dtype=jnp.int32)
-    in_a = offs < N
-    safe_a = base_a + jnp.minimum(offs, max(N - 1, 0))
+    if use_post_solute_idx and solute_idx_ref is not None:
+      s_offs = a_pid * _SETTLE_ATOM_BLOCK + jnp.arange(_SETTLE_ATOM_BLOCK, dtype=jnp.int32)
+      in_s = s_offs < n_solute_free_post
+      safe_s = b_id * n_solute_free_eff_post + jnp.minimum(s_offs, max(n_solute_free_post - 1, 0))
+      raw_local = _pl_load(solute_idx_ref, (safe_s,), mask=in_s, other=jnp.int32(-1))
+      in_a = in_s & (raw_local >= 0) & (raw_local < N)
+      safe_a = base_a + jnp.where(in_a, jnp.clip(raw_local, 0, max(N - 1, 0)), 0)
+    else:
+      offs = a_pid * _SETTLE_ATOM_BLOCK + jnp.arange(_SETTLE_ATOM_BLOCK, dtype=jnp.int32)
+      in_a = offs < N
+      safe_a = base_a + jnp.minimum(offs, max(N - 1, 0))
     is_w = _pl_load(is_w_ref, (safe_a,), mask=in_a, other=jnp.int32(1)) > 0
     valid_s = in_a & (~is_w)
 
@@ -7429,6 +8043,7 @@ def _pallas_baoab_post_force_batch(  # noqa: PLR0913
       if (has_box_p and bx_ref is not None)
       else None
     )
+    inv_box_xyz = _inv_box_tuple_pallas(box_xyz)
 
     offs_w = w_pid * _SETTLE_WATER_BLOCK + jnp.arange(_SETTLE_WATER_BLOCK, dtype=jnp.int32)
     in_w = offs_w < W
@@ -7481,10 +8096,20 @@ def _pallas_baoab_post_force_batch(  # noqa: PLR0913
         pH2[2] + (half_dt_w * fH2[2].astype(w_dtype)).astype(dtype),
       )
 
+      dh1_x, dh1_y, dh1_z = rH1[0] - rO[0], rH1[1] - rO[1], rH1[2] - rO[2]
+      dh2_x, dh2_y, dh2_z = rH2[0] - rO[0], rH2[1] - rO[1], rH2[2] - rO[2]
+      if has_box_p and box_xyz is not None:
+        qH1 = _min_image_vec3_std(dh1_x, dh1_y, dh1_z, box_xyz, inv_box_spec=inv_box_xyz)
+        qH2 = _min_image_vec3_std(dh2_x, dh2_y, dh2_z, box_xyz, inv_box_spec=inv_box_xyz)
+      else:
+        qH1 = (dh1_x, dh1_y, dh1_z)
+        qH2 = (dh2_x, dh2_y, dh2_z)
+      qO = (zero, zero, zero)
+
       p_out_O, p_out_H1, p_out_H2 = _settle_vel_and_am_vec3(
-        p_b2_O, p_b2_H1, p_b2_H2, rO, rH1, rH2, mO_s, mH1_s, mH2_s, mO_f, mH_f, valid_w,
-        use_f32_math=use_f32_math,
-        box_xyz=box_xyz,
+        p_b2_O, p_b2_H1, p_b2_H2, qO, qH1, qH2, mO_s, mH1_s, mH2_s, mO_f, mH_f, valid_w,
+        use_f32_math=use_hybrid_f32_math,
+        box_xyz=None,
       )
 
       for s_idx, p_v in ((sO, p_out_O), (sH1, p_out_H1), (sH2, p_out_H2)):
@@ -7524,6 +8149,7 @@ def _pallas_baoab_post_force_batch(  # noqa: PLR0913
       if (has_box_p and bx_ref is not None)
       else None
     )
+    inv_box_xyz = _inv_box_tuple_pallas(box_xyz)
 
     offs_c = c_pid * _SETTLE_RATTLE_BLOCK + jnp.arange(_SETTLE_RATTLE_BLOCK, dtype=jnp.int32)
     in_c = offs_c < C
@@ -7587,11 +8213,11 @@ def _pallas_baoab_post_force_batch(  # noqa: PLR0913
         dy = rH[k][1] - rX[1]
         dz = rH[k][2] - rX[2]
         if box_xyz is not None:
-          dx, dy, dz = _min_image_vec3_std(dx, dy, dz, box_xyz)
+          dx, dy, dz = _min_image_vec3_std(dx, dy, dz, box_xyz, inv_box_spec=inv_box_xyz)
         ab_cur.append((dx, dy, dz))
       p_out_X, p_out_H = _rattle_vel_cluster_vec3(
         p_b2_X, p_b2_H, ab_cur, inv_mX, inv_mH, v_slots,
-        n_iters=8, use_f32_math=use_f32_math,
+        n_iters=8, use_f32_math=use_hybrid_f32_math, n_f64_polish=(1 if use_hybrid_f32_math else 0),
       )
 
       destX = jnp.where(v0, base_a + sX, scratch_slot) if use_scratch else (base_a + sX)
@@ -7613,8 +8239,10 @@ def _pallas_baoab_post_force_batch(  # noqa: PLR0913
       None,
     )
 
-  if n_blk_a > 0:
+  if n_blk_s_post > 0:
     ro_psa: list[Any] = [fx_in, fy_in, fz_in, is_water_flat, dt_b]
+    if use_post_solute_idx and solute_idx_post is not None:
+      ro_psa.append(solute_idx_post)
     mut_mom = cast(
       "tuple[Array, Array, Array]",
       tuple(
@@ -7623,11 +8251,11 @@ def _pallas_baoab_post_force_batch(  # noqa: PLR0913
           out_shape=out_shapes,
           in_specs=[any_spec] * (3 + len(ro_psa)),
           out_specs=[any_spec] * 3,
-          grid=(B, n_blk_a),
+          grid=(B, n_blk_s_post),
           input_output_aliases=aliases_post,
           interpret=interp_eff,
           compiler_params=(
-            resolve_pallas_compiler_params("settle_integrator", grid_blocks=B * n_blk_a)
+            resolve_pallas_compiler_params("settle_integrator", grid_blocks=B * n_blk_s_post)
             if not interp_eff
             else None
           ),
@@ -8273,6 +8901,48 @@ def build_baoab_soa_static_plan(
       B, N, W, wi_b, wm_b, am_b, constrained_atom_mask=constrained_atom_mask
     )
 
+  def _pack_compact_indices(iw_act: np.ndarray, include_ghosts: bool) -> tuple[int, int, int, Array]:
+    if N_act <= 0:
+      return 0, 1, 0, jnp.full((B, 1), -1, dtype=jnp.int32).reshape(B * 1)
+    cond = (iw_act == 0) | (iw_act == 3) if include_ghosts else (iw_act == 0)
+    lists = [np.flatnonzero(cond[b]).astype(np.int32) for b in range(B)]
+    n_items = max((len(lst) for lst in lists), default=0)
+    n_eff = max(n_items, 1)
+    idx_np = np.full((B, n_eff), -1, dtype=np.int32)
+    for b, lst in enumerate(lists):
+      if len(lst) > 0:
+        idx_np[b, : len(lst)] = lst
+    n_blk = (n_items + _SETTLE_ATOM_BLOCK - 1) // _SETTLE_ATOM_BLOCK if n_items > 0 else 0
+    return n_items, n_eff, n_blk, jnp.asarray(idx_np.reshape(B * n_eff), dtype=jnp.int32)
+
+  solute_idx: Array | None = None
+  solute_or_ghost_idx: Array | None = None
+  n_solute_free = N_act
+  n_solute_free_eff = max(N_act, 1)
+  n_blk_s = n_blk_a
+  n_solute_or_ghost = N_act
+  n_solute_or_ghost_eff = max(N_act, 1)
+  n_blk_sg = n_blk_a
+  if not isinstance(is_water_flat, jax.core.Tracer):
+    try:
+      iw_act_np = np.asarray(is_water_flat, dtype=np.int32).reshape(B, N)[:, :N_act]
+      n_solute_free, n_solute_free_eff, n_blk_s, solute_idx = _pack_compact_indices(
+        iw_act_np, include_ghosts=False
+      )
+      has_active_ghosts = N_act > 0 and bool(np.any(iw_act_np == 3))
+      if has_active_ghosts:
+        n_solute_or_ghost, n_solute_or_ghost_eff, n_blk_sg, solute_or_ghost_idx = _pack_compact_indices(
+          iw_act_np, include_ghosts=True
+        )
+      else:
+        n_solute_or_ghost = n_solute_free
+        n_solute_or_ghost_eff = n_solute_free_eff
+        n_blk_sg = n_blk_s
+        solute_or_ghost_idx = solute_idx
+    except (TypeError, ValueError):
+      solute_idx = None
+      solute_or_ghost_idx = None
+
   return {
     "B": B,
     "N": N,
@@ -8285,6 +8955,14 @@ def build_baoab_soa_static_plan(
     "n_blk_a": n_blk_a,
     "n_blk_w": n_blk_w,
     "n_blk_c": n_blk_c,
+    "n_blk_s": n_blk_s,
+    "n_solute_free": n_solute_free,
+    "n_solute_free_eff": n_solute_free_eff,
+    "solute_idx": solute_idx,
+    "n_blk_sg": n_blk_sg,
+    "n_solute_or_ghost": n_solute_or_ghost,
+    "n_solute_or_ghost_eff": n_solute_or_ghost_eff,
+    "solute_or_ghost_idx": solute_or_ghost_idx,
     "m_in": jnp.asarray(m_b.reshape(B * N), dtype=dtype),
     "am_in": jnp.asarray(am_b.reshape(B * N), dtype=jnp.int32),
     "am_b": am_b,

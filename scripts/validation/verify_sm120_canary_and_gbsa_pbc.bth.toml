@@ -1,0 +1,38 @@
+[experiment]
+hypothesis = """
+On NVIDIA Blackwell (sm_120, RTX PRO 6000), the land/v3.9 atomic_add Triton canary
+passes with zero captured constants, native Triton GPU dispatch is active
+(triton_gpu_available = true), and GB/ACE, SASA, Born-radii flags, and 2-pass GBSA
+tile kernels preserve PBC minimum-image box vectors and custom_vjp gradients.
+"""
+
+[outcomes.pass]
+condition = "gpu_detected = true AND triton_gpu_available = true AND atomic_canary_passed = true AND gbsa_pbc_passed = true AND pytest_returncode = 0 AND all_passed = true"
+decision = "Close debt #3784: sm120 atomic_add canary and GB/SASA PBC-box fix verified on Blackwell GPU under bathos."
+reasoning = """
+GPU platform detected, live Triton atomic_add canary enabled native GPU kernels,
+live GPU GB/SASA PBC energy/grad/Born-radii checks matched reference within tolerance,
+and all targeted pytest suites exited 0.
+"""
+
+[outcomes.fail]
+condition = "gpu_detected != true OR triton_gpu_available != true OR atomic_canary_passed != true OR gbsa_pbc_passed != true OR pytest_returncode != 0 OR all_passed != true"
+decision = "Keep debt #3784 open; inspect pytest_tail, gb_pbc_max_err, and atomic_canary_passed in output JSON."
+reasoning = """
+Either GPU/Triton hardware initialization failed or one of the canary/GBSA-PBC gates failed.
+"""
+is_residual = true
+
+[result_schema]
+gpu_detected = "bool"
+device_kind = "str"
+triton_gpu_available = "bool"
+gb_pbc_max_err = "float"
+sasa_pbc_rel_err = "float"
+born_radii_max_err = "float"
+gbsa_tile_pbc_max_err = "float"
+gbsa_pbc_passed = "bool"
+pytest_returncode = "int"
+atomic_canary_passed = "bool"
+all_passed = "bool"
+total_wall_s = "float"

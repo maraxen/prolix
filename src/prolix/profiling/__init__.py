@@ -1,0 +1,73 @@
+"""Prolix kernel probe specifications and parity/export verification bridge."""
+
+from __future__ import annotations
+
+from prolix.profiling.loop import (
+    KernelCycleResult,
+    run_kernel_probe_cycle,
+    run_ratchet_compare,
+)
+from prolix.profiling.parity import (
+    FORBIDDEN_SUBSTRINGS,
+    KernelParityEvaluation,
+    check_stablehlo_export_guardrail,
+    evaluate_spec_parity,
+)
+from prolix.profiling.specs import (
+    KERNEL_PROBE_SPECS,
+    SYSTEM_NAME_TO_IDX,
+    SYSTEM_PRESETS,
+    KernelProbeSpec,
+    ScaleConfig,
+    decode_scale,
+    encode_scale,
+    get_kernel_probe_spec,
+    inputs_baoab_interstep,
+    inputs_bonded_all_fused,
+    inputs_e2e_explicit_step,
+    inputs_gbsa_tile,
+    inputs_morton_tile_pairs,
+    inputs_ragged_tile_pairs,
+    inputs_spme_spread_gather,
+    list_kernel_probe_specs,
+    run_baoab_interstep,
+    run_bonded_all_fused,
+    run_e2e_explicit_step,
+    run_gbsa_tile,
+    run_morton_tile_pairs,
+    run_ragged_tile_pairs,
+    run_spme_spread_gather,
+)
+
+__all__ = [
+    "FORBIDDEN_SUBSTRINGS",
+    "KERNEL_PROBE_SPECS",
+    "SYSTEM_NAME_TO_IDX",
+    "SYSTEM_PRESETS",
+    "KernelCycleResult",
+    "KernelParityEvaluation",
+    "KernelProbeSpec",
+    "ScaleConfig",
+    "check_stablehlo_export_guardrail",
+    "decode_scale",
+    "encode_scale",
+    "evaluate_spec_parity",
+    "get_kernel_probe_spec",
+    "inputs_baoab_interstep",
+    "inputs_bonded_all_fused",
+    "inputs_e2e_explicit_step",
+    "inputs_gbsa_tile",
+    "inputs_morton_tile_pairs",
+    "inputs_ragged_tile_pairs",
+    "inputs_spme_spread_gather",
+    "list_kernel_probe_specs",
+    "run_baoab_interstep",
+    "run_bonded_all_fused",
+    "run_e2e_explicit_step",
+    "run_gbsa_tile",
+    "run_kernel_probe_cycle",
+    "run_morton_tile_pairs",
+    "run_ragged_tile_pairs",
+    "run_ratchet_compare",
+    "run_spme_spread_gather",
+]

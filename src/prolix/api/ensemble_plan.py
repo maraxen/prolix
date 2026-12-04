@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import contextlib as _contextlib
 import dataclasses
+import functools
 import inspect
 import math
 import os
@@ -120,6 +121,11 @@ from prolix.physics.pme import (
     spme_self_energy,
 )
 from prolix.physics.pme_pallas import _gather_pallas_soa, _spread_charges_pallas_soa
+from prolix.physics.prolate_splitting import (
+    prolate_p1_dc_coeff,
+    prolate_p1_influence_function,
+    prolate_p1_self_energy_coeff,
+)
 from prolix.physics.settle import (
     _pallas_baoab_post_soa,
     _pallas_baoab_pre_force_batch,
@@ -852,6 +858,7 @@ def _compute_morton_npt_vol_constants(
     use_dispersion_correction: bool = True,
     do_pme: bool = True,
     pme_alpha: float = 0.34,
+    is_prolate_pme: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Precompute volume-invariant NPT barostat constants ``(c_tail_b, c_net_q_b)``.
 
@@ -873,11 +880,18 @@ def _compute_morton_npt_vol_constants(
         tail_kwargs["combining_rule"] = str(combining_rule)
 
     alpha_f = float(pme_alpha)
-    bg_prefactor = (
-        -(math.pi * float(COULOMB_CONSTANT) / (2.0 * alpha_f * alpha_f))
-        if (do_pme and alpha_f > 0.0)
-        else 0.0
-    )
+    if is_prolate_pme:
+        bg_prefactor = (
+            float(COULOMB_CONSTANT) * float(prolate_p1_dc_coeff(float(cutoff)))
+            if do_pme
+            else 0.0
+        )
+    else:
+        bg_prefactor = (
+            -(math.pi * float(COULOMB_CONSTANT) / (2.0 * alpha_f * alpha_f))
+            if (do_pme and alpha_f > 0.0)
+            else 0.0
+        )
 
     tail_dt = jnp.float64 if bool(jax.config.read("jax_enable_x64")) else jnp.float32
     for b in range(B):
@@ -900,13 +914,39 @@ def _compute_morton_npt_vol_constants(
                 )
             )
             c_tail[b] = e_t0 * v0
-        if do_pme and alpha_f > 0.0:
+        if do_pme and (is_prolate_pme or alpha_f > 0.0):
             q_np = np.asarray(q_b[b], dtype=np.float64)
             m_np = np.asarray(am_b[b], dtype=bool)
             q_net = float(np.sum(np.where(m_np, q_np, 0.0)))
             c_net_q[b] = bg_prefactor * (q_net * q_net)
 
     return c_tail, c_net_q
+
+
+@functools.lru_cache(maxsize=64)
+def _cached_host_prolate_p1_influence_function_np(
+    grid_dims: tuple[int, int, int],
+    box_key: tuple[float, ...],
+    box_shape: tuple[int, ...],
+    box_dtype_str: str,
+    r_c: float,
+    order: int = 4,
+    deconv_mode: str = "ik_rms16",
+    is_triclinic: bool = False,
+) -> np.ndarray:
+    with jax.ensure_compile_time_eval():
+        box_arr = jnp.asarray(
+            np.asarray(box_key, dtype=np.dtype(box_dtype_str)).reshape(box_shape)
+        )
+        g = prolate_p1_influence_function(
+            grid_dims,
+            box_arr,
+            float(r_c),
+            order=order,
+            deconv_mode=cast("Any", deconv_mode),
+            is_triclinic=is_triclinic,
+        )
+        return np.asarray(g)
 
 
 def _compute_mc_barostat_dh(
@@ -1289,7 +1329,18 @@ class EnsemblePlan:
             n_active_atoms=n_act, n_active_waters=n_waters_real,
         )
 
-        cutoff = _cached_bundle_cutoff(bundles[0], 9.0)
+        ks_nb = self.knob_surface.nonbonded if self.knob_surface is not None else None
+        cutoff = (
+            float(ks_nb.cutoff_angstrom)
+            if (
+                ks_nb is not None
+                and (
+                    abs(float(ks_nb.cutoff_angstrom) - 9.0) > 1e-12
+                    or getattr(bundles[0], "cutoff_distance", None) is None
+                )
+            )
+            else _cached_bundle_cutoff(bundles[0], 9.0)
+        )
         nlc = getattr(nb_cfg, "neighbor_list", None) if nb_cfg is not None else None
         eff_skin = max(float(nlc.skin) if nlc is not None else 2.0, 2.0)
         thresh_sq = float((0.5 * eff_skin) ** 2)
@@ -1395,6 +1446,8 @@ class EnsemblePlan:
             if ks_nb is not None
             else bundle_nb_raw
         )
+        is_prolate_pme = elec_method_raw in ("prolate_pme", "prolate")
+        electrostatic_splitting = "prolate_p1" if is_prolate_pme else "ewald"
         use_lj_pme_flag = (
             bool(getattr(ks_nb, "use_lj_pme", False))
             if ks_nb is not None
@@ -1402,7 +1455,7 @@ class EnsemblePlan:
         )
         is_lj_pme = (
             elec_method_raw in ("lj_pme", "ljpme")
-            or (use_lj_pme_flag and elec_method_raw in ("pme", "spme"))
+            or (use_lj_pme_flag and elec_method_raw in ("pme", "spme", "prolate_pme", "prolate"))
             or (ks_nb is None and bundle_nb_raw in ("lj_pme", "ljpme"))
         )
         if elec_method_raw in ("reaction_field", "rf", "cutoff_periodic", "cutoffperiodic") and not is_lj_pme:
@@ -1427,6 +1480,14 @@ class EnsemblePlan:
         ):
             do_pme = False
             pme_alpha = 0.0
+            rf_diel = None
+        elif is_prolate_pme:
+            if float(cutoff) <= 0.0 or float(cutoff) >= 1.0e15:
+                raise ValueError(
+                    f"nonbonded_method={elec_method_raw!r} requires a finite positive cutoff, got {cutoff!r}."
+                )
+            pme_alpha = 0.0
+            do_pme = True
             rf_diel = None
         else:
             pme_alpha = pme_alpha_raw
@@ -1479,23 +1540,50 @@ class EnsemblePlan:
                 else tuple(float(x) for x in box0_np)
             )
             box_g_shape = (3, 3) if is_triclinic else (3,)
-            G_init = jnp.broadcast_to(
-                jnp.asarray(
-                    _cached_host_influence_function_np(
-                        grid_dims,
-                        box_g_tuple,
-                        box_g_shape,
-                        "float32",
-                        pme_alpha,
-                        4,
-                    ),
-                    dtype=jnp.float32,
-                )[None, ...],
-                (B, grid_dims[0], grid_dims[1], grid_dims[2] // 2 + 1),
-            )
-            n_grid_f = float(grid_dims[0] * grid_dims[1] * grid_dims[2])
-            pme_force_scale = -float(COULOMB_CONSTANT) * n_grid_f
-            e_self_b = spme_self_energy(q_b, am_b, alpha=pme_alpha).astype(jnp.float32)
+            if is_prolate_pme:
+                G_init = jnp.broadcast_to(
+                    jnp.asarray(
+                        _cached_host_prolate_p1_influence_function_np(
+                            grid_dims,
+                            box_g_tuple,
+                            box_g_shape,
+                            "float32",
+                            float(cutoff),
+                            4,
+                            "ik_rms16",
+                            is_triclinic,
+                        ),
+                        dtype=jnp.float32,
+                    )[None, ...],
+                    (B, grid_dims[0], grid_dims[1], grid_dims[2] // 2 + 1),
+                )
+                n_grid_f = float(grid_dims[0] * grid_dims[1] * grid_dims[2])
+                pme_force_scale = -float(COULOMB_CONSTANT) * n_grid_f
+                c_self_p1 = prolate_p1_self_energy_coeff(jnp.asarray(cutoff, dtype=jnp.float32))
+                q_m_p1 = q_b * am_b.astype(jnp.float32)
+                e_self_b = (
+                    jnp.asarray(COULOMB_CONSTANT, dtype=jnp.float32)
+                    * c_self_p1
+                    * jnp.sum(q_m_p1 * q_m_p1, axis=-1)
+                ).astype(jnp.float32)
+            else:
+                G_init = jnp.broadcast_to(
+                    jnp.asarray(
+                        _cached_host_influence_function_np(
+                            grid_dims,
+                            box_g_tuple,
+                            box_g_shape,
+                            "float32",
+                            pme_alpha,
+                            4,
+                        ),
+                        dtype=jnp.float32,
+                    )[None, ...],
+                    (B, grid_dims[0], grid_dims[1], grid_dims[2] // 2 + 1),
+                )
+                n_grid_f = float(grid_dims[0] * grid_dims[1] * grid_dims[2])
+                pme_force_scale = -float(COULOMB_CONSTANT) * n_grid_f
+                e_self_b = spme_self_energy(q_b, am_b, alpha=pme_alpha).astype(jnp.float32)
         else:
             grid_dims = (8, 8, 8)
             G_init = jnp.zeros((B, 1, 1, 1), dtype=jnp.float32)
@@ -1616,7 +1704,7 @@ class EnsemblePlan:
                 n_act=n_act,
                 n_act_blocks=n_act_blocks,
                 max_pairs=max_pairs,
-                pme_alpha=(pme_alpha if do_pme else 0.0),
+                pme_alpha=(pme_alpha if (do_pme and not is_prolate_pme) else 0.0),
                 cutoff=cutoff,
                 lj_switch_width=eff_lj_sw,
                 include_pme_excl_erf=do_pme,
@@ -1631,6 +1719,12 @@ class EnsemblePlan:
                 deterministic_forces=det_forces,
                 is_triclinic=is_triclinic,
                 interpret=interpret,
+                pair_chunk_mask=(
+                    None
+                    if tp_st.pair_chunk_mask is None
+                    else tp_st.pair_chunk_mask.reshape(B * max_pairs)
+                ),
+                electrostatic_splitting=electrostatic_splitting,
             )
             e_tot = e_dir
             fx_tot, fy_tot, fz_tot = fx_d, fy_d, fz_d
@@ -1709,6 +1803,7 @@ class EnsemblePlan:
                 use_dispersion_correction=use_disp,
                 do_pme=do_pme,
                 pme_alpha=pme_alpha,
+                is_prolate_pme=is_prolate_pme,
             )
         else:
             c_tail_np = np.zeros((B,), dtype=np.float64)
@@ -1910,9 +2005,20 @@ class EnsemblePlan:
                             v_new = jnp.prod(bx_prop, axis=-1)
                         pos_prop = jnp.where(am_b[:, :, None], pos_wrapped, pos_cur)
                         G_prop = (
-                            jax.vmap(lambda b_one: influence_function(grid_dims, b_one, pme_alpha, 4))(
-                                bx_prop.astype(jnp.float32)
-                            ).astype(jnp.float32)
+                            jax.vmap(
+                                lambda b_one: (
+                                    prolate_p1_influence_function(
+                                        grid_dims,
+                                        b_one,
+                                        float(cutoff),
+                                        order=4,
+                                        deconv_mode="ik_rms16",
+                                        is_triclinic=is_triclinic,
+                                    )
+                                    if is_prolate_pme
+                                    else influence_function(grid_dims, b_one, pme_alpha, 4)
+                                )
+                            )(bx_prop.astype(jnp.float32)).astype(jnp.float32)
                             if do_pme
                             else G_b
                         )
@@ -2018,6 +2124,7 @@ class EnsemblePlan:
             "lj_grid_dims": lj_grid_dims,
             "deterministic_forces": det_forces,
             "is_triclinic": is_triclinic,
+            "electrostatic_splitting": electrostatic_splitting,
             "water_settle_params": (w_roh, w_rhh, w_mo, w_mh),
         }
 
