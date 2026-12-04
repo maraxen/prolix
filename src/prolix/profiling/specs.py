@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import functools
 import math
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -65,6 +66,7 @@ from prolix.physics.pme_op import (
 )
 from prolix.physics.pme_pallas import gather_pallas, spread_charges_pallas
 from prolix.physics.prolate_splitting import (
+    compute_prolate_p1_grid_dims,
     prolate_p1_influence_function,
     prolate_p1_long_range_value_and_d_dr2,
 )
@@ -205,6 +207,49 @@ class KernelProbeSpec:
 
 _CUTOFF_A = 9.0
 _SKIN_A = 1.5
+
+
+def _probe_cutoff_a() -> float:
+    """Resolve optional probe cutoff override from ``PROLIX_PROBE_CUTOFF_A``."""
+    raw = os.environ.get("PROLIX_PROBE_CUTOFF_A", "").strip()
+    if not raw:
+        return _CUTOFF_A
+    val = float(raw)
+    if val <= 0.0:
+        raise ValueError(f"PROLIX_PROBE_CUTOFF_A must be positive, got {raw!r}")
+    return val
+
+
+def _probe_use_pair_chunk_mask() -> bool:
+    """Resolve optional fixed-quarter ``pair_chunk_mask`` override from ``PROLIX_PROBE_PAIR_CHUNK_MASK``."""
+    raw = os.environ.get("PROLIX_PROBE_PAIR_CHUNK_MASK", "").strip().lower()
+    if not raw or raw in ("auto", "default", "0", "false", "off", "no"):
+        return False
+    if raw in ("1", "true", "on", "yes"):
+        return True
+    raise ValueError(f"Unsupported PROLIX_PROBE_PAIR_CHUNK_MASK={raw!r}")
+
+
+def _probe_prolate_grid_dims(
+    preset_dims: tuple[int, int, int],
+    box: Any,
+    cutoff_a: float,
+) -> tuple[int, int, int]:
+    """Resolve optional Prolate SPME grid dims from ``PROLIX_PROBE_PROLATE_GRID``."""
+    raw = os.environ.get("PROLIX_PROBE_PROLATE_GRID", "").strip().lower()
+    if not raw or raw == "preset":
+        return preset_dims
+    if raw in ("prolate_c1", "auto"):
+        return compute_prolate_p1_grid_dims(box, cutoff_a, oversample=2.0)
+    parts = [tok.strip() for tok in raw.split(",") if tok.strip()]
+    if len(parts) != 3:
+        raise ValueError(
+            f"PROLIX_PROBE_PROLATE_GRID must be 'preset', 'prolate_c1', or 'Kx,Ky,Kz', got {raw!r}"
+        )
+    dims = tuple(int(p) for p in parts)
+    if any(d <= 0 for d in dims):
+        raise ValueError(f"PROLATE grid dims must be positive, got {dims!r}")
+    return (dims[0], dims[1], dims[2])
 _PME_ALPHA = 0.34
 _DT_AKMA = 0.04  # ~1.956 fs
 _GAMMA_AKMA = 0.2
@@ -711,6 +756,7 @@ def inputs_morton_tile_pairs(scale: int) -> tuple[tuple[Any, ...], dict[str, Any
     box = jnp.asarray(sys_d["box"], dtype=jnp.float32)
     is_tri = bool(sys_d["preset"].is_triclinic)
     n_act = int(sys_d["n_bucket"])
+    cutoff_a = _probe_cutoff_a()
 
     tp = build_tile_pair_neighbor_list(
         pos,
@@ -723,12 +769,12 @@ def inputs_morton_tile_pairs(scale: int) -> tuple[tuple[Any, ...], dict[str, Any
         excl_scales_vdw=sys_d["excl_sv"],
         excl_scales_elec=sys_d["excl_se"],
         n_act=n_act,
-        cutoff=_CUTOFF_A,
+        cutoff=cutoff_a,
         skin=_SKIN_A,
         is_triclinic=is_tri,
         interpret=(not _triton_gpu_available()),
     )
-    args = (
+    args: tuple[Any, ...] = (
         pos,
         q,
         sig,
@@ -748,6 +794,8 @@ def inputs_morton_tile_pairs(scale: int) -> tuple[tuple[Any, ...], dict[str, Any
         tp.n_valid_pairs,
         tp.ref_positions,
     )
+    if _probe_use_pair_chunk_mask() and tp.pair_chunk_mask is not None:
+        args = (*args, tp.pair_chunk_mask)
     return args, {}
 
 
@@ -757,6 +805,7 @@ def _unpack_morton_tp_state(args: tuple[Any, ...]) -> MortonTilePairState:
     n_act_blocks = max(1, (n_act + 31) // 32)
     pair_ti = args[12]
     max_pairs = int(pair_ti.shape[1])
+    chunk_mask = args[18] if len(args) >= 19 else None
     return MortonTilePairState(
         perm=args[6],
         inv_perm=args[7],
@@ -773,6 +822,7 @@ def _unpack_morton_tp_state(args: tuple[Any, ...]) -> MortonTilePairState:
         n_act=n_act,
         n_act_blocks=n_act_blocks,
         max_pairs=max_pairs,
+        pair_chunk_mask=chunk_mask,
     )
 
 
@@ -796,9 +846,10 @@ def run_morton_tile_pairs(  # noqa: PLR0913
     excl_14_bits: jax.Array,
     n_valid_pairs: jax.Array,
     ref_positions: jax.Array,
+    pair_chunk_mask: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Execute ``pallas_morton_tile_pairs_forces(..., return_energy=True)``."""
-    args = (
+    args: tuple[Any, ...] = (
         positions,
         charges,
         sigmas,
@@ -818,10 +869,13 @@ def run_morton_tile_pairs(  # noqa: PLR0913
         n_valid_pairs,
         ref_positions,
     )
+    if pair_chunk_mask is not None:
+        args = (*args, pair_chunk_mask)
     tp = _unpack_morton_tp_state(args)
     B = int(positions.shape[0])
     is_tri = _infer_tri_flag(box, B)
     interp = (not _triton_gpu_available()) or in_export_context()
+    cutoff_a = _probe_cutoff_a()
     res = pallas_morton_tile_pairs_forces(
         positions,
         charges,
@@ -832,7 +886,7 @@ def run_morton_tile_pairs(  # noqa: PLR0913
         tile_state=tp,
         n_act=tp.n_act,
         pme_alpha=_PME_ALPHA,
-        cutoff=_CUTOFF_A,
+        cutoff=cutoff_a,
         include_pme_excl_erf=True,
         scale_14_vdw=_SCALE_14_VDW,
         scale_14_elec=_SCALE_14_ELEC,
@@ -854,6 +908,8 @@ def _nonbonded_ref_energy_and_forces_per_replica(
     e14_b: jax.Array,
     box6_b: jax.Array,
     n_valid_b: jax.Array,
+    *,
+    cutoff_a: float = _CUTOFF_A,
 ) -> tuple[jax.Array, jax.Array]:
     """Evaluate ``_nonbonded_tile_pairs_ragged_reference`` replica-by-replica to bound VRAM."""
     B = int(pos_b.shape[0])
@@ -894,7 +950,7 @@ def _nonbonded_ref_energy_and_forces_per_replica(
                 s14v_1,
                 s14e_1,
                 has_box=True,
-                cutoff=_CUTOFF_A,
+                cutoff=cutoff_a,
                 pme_alpha=_PME_ALPHA,
                 coulomb_constant=COULOMB_CONSTANT,
                 lj_switch_width=0.0,
@@ -959,6 +1015,7 @@ def _reference_morton_tile_pairs(*args: Any) -> tuple[jax.Array, jax.Array]:
         tp.excl_14_bits,
         box6,
         tp.n_valid_pairs,
+        cutoff_a=_probe_cutoff_a(),
     )
     f_atom = jnp.take_along_axis(f_m, tp.inv_perm[:, :, None], axis=1)
     return e_vec.astype(dtype), f_atom.astype(dtype)
@@ -970,8 +1027,60 @@ def _reference_morton_tile_pairs(*args: Any) -> tuple[jax.Array, jax.Array]:
 
 
 def inputs_prolate_tile_pairs(scale: int) -> tuple[tuple[Any, ...], dict[str, Any]]:
-    """Build plain-array inputs for ``run_prolate_tile_pairs``."""
-    return inputs_morton_tile_pairs(scale)
+    """Build plain-array inputs for ``run_prolate_tile_pairs`` (single & mixed)."""
+    cfg = decode_scale(scale)
+    if cfg.precision == "single":
+        return inputs_morton_tile_pairs(scale)
+    sys_d = _build_offline_system(cfg)
+    pos = jnp.asarray(sys_d["pos"], dtype=jnp.float64)
+    q = jnp.asarray(sys_d["q"], dtype=jnp.float32)
+    sig = jnp.asarray(sys_d["sig"], dtype=jnp.float32)
+    eps = jnp.asarray(sys_d["eps"], dtype=jnp.float32)
+    mask = jnp.asarray(sys_d["mask"], dtype=jnp.bool_)
+    box = jnp.asarray(sys_d["box"], dtype=jnp.float32)
+    is_tri = bool(sys_d["preset"].is_triclinic)
+    n_act = int(sys_d["n_bucket"])
+    cutoff_a = _probe_cutoff_a()
+
+    tp = build_tile_pair_neighbor_list(
+        pos.astype(jnp.float32),
+        box,
+        charges=q,
+        sigmas=sig,
+        epsilons=eps,
+        atom_mask=mask,
+        excl_indices=sys_d["excl_idx"],
+        excl_scales_vdw=sys_d["excl_sv"],
+        excl_scales_elec=sys_d["excl_se"],
+        n_act=n_act,
+        cutoff=cutoff_a,
+        skin=_SKIN_A,
+        is_triclinic=is_tri,
+        interpret=(not _triton_gpu_available()),
+    )
+    args: tuple[Any, ...] = (
+        pos,
+        q,
+        sig,
+        eps,
+        box,
+        mask,
+        tp.perm,
+        tp.inv_perm,
+        tp.q_m,
+        tp.sig_m,
+        tp.eps_m,
+        tp.mask_m,
+        tp.pair_ti,
+        tp.pair_tj,
+        tp.excl_full_bits,
+        tp.excl_14_bits,
+        tp.n_valid_pairs,
+        tp.ref_positions,
+    )
+    if _probe_use_pair_chunk_mask() and tp.pair_chunk_mask is not None:
+        args = (*args, tp.pair_chunk_mask)
+    return args, {}
 
 
 @_jit_unless_export
@@ -994,9 +1103,10 @@ def run_prolate_tile_pairs(  # noqa: PLR0913
     excl_14_bits: jax.Array,
     n_valid_pairs: jax.Array,
     ref_positions: jax.Array,
+    pair_chunk_mask: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Execute ``pallas_morton_tile_pairs_forces(..., electrostatic_splitting='prolate_p1', return_energy=True)``."""
-    args = (
+    args: tuple[Any, ...] = (
         positions,
         charges,
         sigmas,
@@ -1016,10 +1126,13 @@ def run_prolate_tile_pairs(  # noqa: PLR0913
         n_valid_pairs,
         ref_positions,
     )
+    if pair_chunk_mask is not None:
+        args = (*args, pair_chunk_mask)
     tp = _unpack_morton_tp_state(args)
     B = int(positions.shape[0])
     is_tri = _infer_tri_flag(box, B)
     interp = (not _triton_gpu_available()) or in_export_context()
+    cutoff_a = _probe_cutoff_a()
     res = pallas_morton_tile_pairs_forces(
         positions,
         charges,
@@ -1030,7 +1143,7 @@ def run_prolate_tile_pairs(  # noqa: PLR0913
         tile_state=tp,
         n_act=tp.n_act,
         pme_alpha=0.0,
-        cutoff=_CUTOFF_A,
+        cutoff=cutoff_a,
         include_pme_excl_erf=True,
         scale_14_vdw=_SCALE_14_VDW,
         scale_14_elec=_SCALE_14_ELEC,
@@ -1053,6 +1166,8 @@ def _prolate_tile_pairs_ref_energy_and_forces_per_replica(
     e14_b: jax.Array,
     box6_b: jax.Array,
     n_valid_b: jax.Array,
+    *,
+    cutoff_a: float = _CUTOFF_A,
 ) -> tuple[jax.Array, jax.Array]:
     """Pure-JAX Prolate P=1 tile-pair reference energy and forces per replica."""
     B, N, _ = pos_b.shape
@@ -1068,7 +1183,7 @@ def _prolate_tile_pairs_ref_energy_and_forces_per_replica(
     one = jnp.asarray(1.0, dtype=dtype)
     half = jnp.asarray(0.5, dtype=dtype)
     four = jnp.asarray(4.0, dtype=dtype)
-    cut_sq = jnp.asarray(_CUTOFF_A * _CUTOFF_A, dtype=dtype)
+    cut_sq = jnp.asarray(cutoff_a * cutoff_a, dtype=dtype)
     s14_v = jnp.asarray(_SCALE_14_VDW, dtype=dtype)
     s14_e = jnp.asarray(_SCALE_14_ELEC, dtype=dtype)
     coul_c = jnp.asarray(COULOMB_CONSTANT, dtype=dtype)
@@ -1090,9 +1205,9 @@ def _prolate_tile_pairs_ref_energy_and_forces_per_replica(
     ) -> tuple[jax.Array, jax.Array]:
         def _energy_1(p_in: jax.Array) -> jax.Array:
             pos_1 = p_in[0]
-            q_i = q_1[0]
-            sig_i = sig_1[0]
-            eps_i = eps_1[0]
+            q_i = q_1[0].astype(dtype)
+            sig_i = sig_1[0].astype(dtype)
+            eps_i = eps_1[0].astype(dtype)
             msk_i = m_1[0].astype(jnp.bool_)
             tp_i = tp_1[0]
             ef_i = ef_1[0]
@@ -1158,7 +1273,7 @@ def _prolate_tile_pairs_ref_energy_and_forces_per_replica(
 
                 qq = coul_c * q_i[oi][:, None] * q_i[oj][None, :]
                 r2_safe = jnp.where(act, raw_r2, cut_sq)
-                l1, _ = prolate_p1_long_range_value_and_d_dr2(r2_safe, _CUTOFF_A)
+                l1, _ = prolate_p1_long_range_value_and_d_dr2(r2_safe, cutoff_a)
                 e_coul = qq * (w_e * inv_d - l1)
                 return jnp.sum(jnp.where(act, e_lj + e_coul, zero))
 
@@ -1212,6 +1327,7 @@ def _reference_prolate_tile_pairs(*args: Any) -> tuple[jax.Array, jax.Array]:
         tp.excl_14_bits,
         box6,
         tp.n_valid_pairs,
+        cutoff_a=_probe_cutoff_a(),
     )
     f_atom = jnp.take_along_axis(f_m, tp.inv_perm[:, :, None], axis=1)
     return e_vec.astype(dtype), f_atom.astype(dtype)
@@ -2329,6 +2445,7 @@ def inputs_e2e_explicit_step(scale: int) -> tuple[tuple[Any, ...], dict[str, Any
     a_msk = jnp.ones((sol["a_idx"].shape[0],), dtype=jnp.bool_) if sol["a_idx"].shape[0] else jnp.zeros((1,), dtype=jnp.bool_)
 
     is_tri = bool(preset.is_triclinic)
+    cutoff_a = _probe_cutoff_a()
     tp = build_tile_pair_neighbor_list(
         pos.astype(jnp.float32),
         box_f32,
@@ -2340,7 +2457,7 @@ def inputs_e2e_explicit_step(scale: int) -> tuple[tuple[Any, ...], dict[str, Any
         excl_scales_vdw=sys_d["excl_sv"],
         excl_scales_elec=sys_d["excl_se"],
         n_act=int(sys_d["n_bucket"]),
-        cutoff=_CUTOFF_A,
+        cutoff=cutoff_a,
         skin=_SKIN_A,
         is_triclinic=is_tri,
         interpret=(not _triton_gpu_available()),
@@ -2348,7 +2465,7 @@ def inputs_e2e_explicit_step(scale: int) -> tuple[tuple[Any, ...], dict[str, Any
     G_grid = influence_function(grid_dims, box_f32, _PME_ALPHA, order=4).astype(jnp.float32)
     theta_template = jnp.zeros((B, *grid_dims), dtype=jnp.float32)
 
-    args = (
+    args: tuple[Any, ...] = (
         pos,
         mom,
         force,
@@ -2387,11 +2504,14 @@ def inputs_e2e_explicit_step(scale: int) -> tuple[tuple[Any, ...], dict[str, Any
         G_grid,
         theta_template,
     )
+    if _probe_use_pair_chunk_mask() and tp.pair_chunk_mask is not None:
+        args = (*args, tp.pair_chunk_mask)
     return args, {}
 
 
 def _e2e_unpack(args: tuple[Any, ...]) -> tuple[Any, ...]:
-    tp = _unpack_morton_tp_state((args[0], args[5], args[6], args[7], args[9], args[8], *args[23:35]))
+    tp_tail = (*args[23:35], args[37]) if len(args) >= 38 else args[23:35]
+    tp = _unpack_morton_tp_state((args[0], args[5], args[6], args[7], args[9], args[8], *tp_tail))
     return (*args[:23], tp, args[35], args[36])
 
 
@@ -2493,7 +2613,7 @@ def run_e2e_explicit_step(*args: Any) -> tuple[jax.Array, jax.Array, jax.Array]:
             bonded=bonded_bufs,
             n_act=tp.n_act,
             pme_alpha=_PME_ALPHA,
-            cutoff=_CUTOFF_A,
+            cutoff=_probe_cutoff_a(),
             include_pme_excl_erf=True,
             scale_14_vdw=_SCALE_14_VDW,
             scale_14_elec=_SCALE_14_ELEC,
@@ -2625,6 +2745,7 @@ def _reference_e2e_explicit_step(*args: Any) -> tuple[jax.Array, jax.Array, jax.
         tp.excl_14_bits,
         box6,
         tp.n_valid_pairs,
+        cutoff_a=_probe_cutoff_a(),
     )
     f_dir = jnp.take_along_axis(f_dir_m, tp.inv_perm[:, :, None], axis=1)
 
@@ -2739,18 +2860,24 @@ def inputs_e2e_prolate_step(scale: int) -> tuple[tuple[Any, ...], dict[str, Any]
     args, kwargs = inputs_e2e_explicit_step(scale)
     cfg = decode_scale(scale)
     preset = _preset_for(cfg.system_idx)
-    grid_dims = preset.grid_dims
+    cutoff_a = _probe_cutoff_a()
     is_tri = bool(preset.is_triclinic)
     box_f32 = args[9].astype(jnp.float32)
+    grid_dims = _probe_prolate_grid_dims(preset.grid_dims, box_f32, cutoff_a)
     G_prolate = prolate_p1_influence_function(
         grid_dims,
         box_f32,
-        _CUTOFF_A,
+        cutoff_a,
         order=4,
         deconv_mode="ik_rms16",
         is_triclinic=is_tri,
     ).astype(jnp.float32)
-    return (*args[:35], G_prolate, args[36]), kwargs
+    B = int(args[0].shape[0])
+    theta_template = jnp.zeros((B, *grid_dims), dtype=jnp.float32)
+    out_args: tuple[Any, ...] = (*args[:35], G_prolate, theta_template)
+    if len(args) >= 38:
+        out_args = (*out_args, args[37])
+    return out_args, kwargs
 
 
 @_jit_unless_export
@@ -2849,7 +2976,7 @@ def run_e2e_prolate_step(*args: Any) -> tuple[jax.Array, jax.Array, jax.Array]:
             bonded=bonded_bufs,
             n_act=tp.n_act,
             pme_alpha=0.0,
-            cutoff=_CUTOFF_A,
+            cutoff=_probe_cutoff_a(),
             include_pme_excl_erf=True,
             scale_14_vdw=_SCALE_14_VDW,
             scale_14_elec=_SCALE_14_ELEC,
@@ -2978,6 +3105,7 @@ def _reference_e2e_prolate_step(*args: Any) -> tuple[jax.Array, jax.Array, jax.A
         tp.excl_14_bits,
         box6,
         tp.n_valid_pairs,
+        cutoff_a=_probe_cutoff_a(),
     )
     f_dir = jnp.take_along_axis(f_dir_m, tp.inv_perm[:, :, None], axis=1)
 
@@ -3246,13 +3374,14 @@ KERNEL_PROBE_SPECS: dict[str, KernelProbeSpec] = {
         gpu_default_scale=encode_scale(2, 1, "single"),
         extent_axis="positions",
         known_labels=frozenset({"morton_tile_pairs_direct", "morton_bonded_groups", "pallas_bonded_and_tile_pairs_fused"}),
-        supports_mixed=False,
+        supports_mixed=True,
         supports_batch_scaling=True,
         n_atoms_fn=_n_atoms_mask_at(5),
         bucket_capacity_fn=_bucket_cap_pos0,
         vjp_kernel_builder=None,
         export_check_fn=None,
         default_max_rel_err=1e-4,
+        mixed_max_rel_err=1e-4,
     ),
     "e2e_prolate_step": KernelProbeSpec(
         name="e2e_prolate_step",

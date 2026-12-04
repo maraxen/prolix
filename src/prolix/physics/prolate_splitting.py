@@ -58,6 +58,7 @@ from prolix.physics.pme import (
     _is_triclinic_box_array,
     compute_openmm_pme_params,
     resolve_use_pallas_pme,
+    snap_fft_dim,
     spread_charges,
 )
 from prolix.physics.pme_pallas import make_gather_op
@@ -79,6 +80,7 @@ __all__ = [
     "prolate_p1_self_energy_coeff",
     "prolate_p6_self_energy_coeff",
     "prolate_p1_dc_coeff",
+    "compute_prolate_p1_grid_dims",
     "prolate_p1_influence_function",
     "prolate_spme_electrostatics",
     "prolate_dispersion_pme",
@@ -1097,6 +1099,40 @@ def _reciprocal_k2_and_vol(
     mz = nz / box_arr[2]
     m_sq = mx[:, None, None] ** 2 + my[None, :, None] ** 2 + mz[None, None, :] ** 2
     return four_pi2 * m_sq, box_arr[0] * box_arr[1] * box_arr[2]
+
+
+def compute_prolate_p1_grid_dims(
+    box_size: jnp.ndarray | np.ndarray,
+    r_c: float,
+    *,
+    oversample: float = 2.0,
+    min_dim: int = 8,
+) -> tuple[int, int, int]:
+    """Compute 5-smooth SPME FFT grid dimensions from Prolate bandwidth ``PROLATE_C1 = 10.75``.
+
+    Uses ``k_max = PROLATE_C1 / r_c`` and ``K_d = snap_fft_dim(ceil(oversample * k_max * L_d / pi))``
+    so Nyquist (``oversample = 1.0``) covers ``k_max`` and ``oversample = 2.0`` gives 2x
+    B-spline oversampling.
+    """
+    cut = float(r_c)
+    if cut <= 0.0:
+        raise ValueError(f"r_c must be positive, got {r_c!r}")
+    over = float(oversample)
+    if over <= 0.0:
+        raise ValueError(f"oversample must be positive, got {oversample!r}")
+    box_np = np.asarray(box_size, dtype=np.float64)
+    if box_np.ndim == 3:
+        box_diag = np.diag(box_np[0])
+    elif box_np.ndim == 2:
+        box_diag = np.diag(box_np) if _is_triclinic_box_array(box_np) else box_np[0]
+    else:
+        box_diag = box_np
+    k_max = PROLATE_C1 / cut
+    dims = [
+        snap_fft_dim(math.ceil(over * k_max * float(box_diag[d]) / math.pi), min_dim=min_dim)
+        for d in range(3)
+    ]
+    return (dims[0], dims[1], dims[2])
 
 
 def prolate_p1_influence_function(

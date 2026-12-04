@@ -400,7 +400,29 @@ def _write_summary(out_path: Path, payload: dict[str, Any]) -> None:
   out_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
+def _apply_probe_env_overrides(args: argparse.Namespace) -> dict[str, str]:
+  """Propagate optional cutoff/grid/chunk-mask probe overrides to worker subprocesses."""
+  extra_cfg: dict[str, str] = {}
+  if args.cutoff is not None:
+    os.environ["PROLIX_PROBE_CUTOFF_A"] = str(float(args.cutoff))
+    extra_cfg["cutoff_a"] = str(float(args.cutoff))
+  else:
+    os.environ.pop("PROLIX_PROBE_CUTOFF_A", None)
+  if args.prolate_grid is not None:
+    os.environ["PROLIX_PROBE_PROLATE_GRID"] = str(args.prolate_grid)
+    extra_cfg["prolate_grid"] = str(args.prolate_grid)
+  else:
+    os.environ.pop("PROLIX_PROBE_PROLATE_GRID", None)
+  if args.pair_chunk_mask != "auto":
+    os.environ["PROLIX_PROBE_PAIR_CHUNK_MASK"] = str(args.pair_chunk_mask)
+    extra_cfg["pair_chunk_mask"] = str(args.pair_chunk_mask)
+  else:
+    os.environ.pop("PROLIX_PROBE_PAIR_CHUNK_MASK", None)
+  return extra_cfg
+
+
 def _run_controls_mode(args: argparse.Namespace, t_start: float) -> tuple[dict[str, Any], int]:
+  extra_cfg = _apply_probe_env_overrides(args)
   gpu_tag, device_kind = _resolve_hardware_tags(args.gpu_tag, args.cpu_smoke)
   neg_report = run_negative_controls(batch_sizes=(4, 16))
   work_drop = _verify_work_drop_control()
@@ -430,6 +452,7 @@ def _run_controls_mode(args: argparse.Namespace, t_start: float) -> tuple[dict[s
       check_vjp=not args.no_vjp,
       check_export=not args.no_export,
       isolate_passes=(not args.cpu_smoke),
+      extra_config=(extra_cfg or None),
       repo_root=ROOT,
       telemetry_log_dir=args.telemetry_log_dir,
     )
@@ -589,6 +612,7 @@ def _run_live_compare_self_check(
 
 
 def _run_baseline_mode(args: argparse.Namespace, t_start: float) -> tuple[dict[str, Any], int]:
+  extra_cfg = _apply_probe_env_overrides(args)
   gpu_tag, device_kind = _resolve_hardware_tags(args.gpu_tag, args.cpu_smoke)
   spec_map = _spec_lookup()
   kernels = _resolve_kernels(args.kernels, spec_map)
@@ -625,6 +649,7 @@ def _run_baseline_mode(args: argparse.Namespace, t_start: float) -> tuple[dict[s
       check_vjp=not args.no_vjp,
       check_export=not args.no_export,
       isolate_passes=(not args.cpu_smoke),
+      extra_config=(extra_cfg or None),
       repo_root=ROOT,
       telemetry_log_dir=args.telemetry_log_dir,
     )
@@ -829,6 +854,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
   parser.add_argument("--triage-category", default=None)
   parser.add_argument("--allow-dirty", action="store_true")
   parser.add_argument("--gpu-tag", default="auto")
+  parser.add_argument("--cutoff", type=float, default=None)
+  parser.add_argument("--prolate-grid", default=None)
+  parser.add_argument("--pair-chunk-mask", choices=("auto", "on", "off"), default="auto")
   return parser
 
 
