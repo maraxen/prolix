@@ -2,7 +2,7 @@
 
 **Date**: 2026-11-30  
 **Target Hardware**: NVIDIA L40S (`46068 MiB` VRAM, `sm_89` Ada Lovelace, 1:64 FP64:FP32 throughput ratio)  
-**Branch / Worktree**: `feat/kernel-opt-loop-harness` (`/home/marielle/projects/prolix/.claude/worktrees/kernel-opt-loop-prolix`)  
+**Branch**: `feat/kernel-opt-loop-harness`  
 **Software Stack**: `jax==0.10.2`, `jaxlib==0.10.2`, `xtrax==0.4.1b11`, `ptxas` from `nvidia-cuda-nvcc-cu12` (`PTXAS` resolved on cluster)  
 **Bathos Campaign**: `a5e20901-6504-47c2-a771-8fa8385d15f3`
 
@@ -35,17 +35,17 @@ We completed closed-loop GPU baseline profiling and verification across all **7 
 | Job 2 | `baseline` (all 7 kernels, 21 Stage-2 cells) | `31117929` | `261130-d9785d` | `node3005`, NVIDIA L40S (`46068 MiB`) | `5c841b98619ca7e969008a1642a52deb9be81fb2` | `f41cbe76-e022-4be3-84b6-6d3d74aa455d` | 19/21 cells passed, wall `2577.70 s` (`exit_code=1` due to 2 probe-calibration failures) |
 | Job 3 | `baseline` re-verification (`bonded_all_fused`, `baoab_interstep` — 4 cells) | `31141852` | `261130-f24b5e` | `node3302`, NVIDIA L40S (`46068 MiB`) | `94bbf73bf3ed25b5293db5e932c33a6ce8b699b5` | `f0238f9c-db25-4ad1-ad0c-0cc64c12ca09` | `COMPLETED` (`exit_code=0`, `gpu_baseline_complete`), wall `569.84 s`, `4/4` passed |
 
-- **Artifact directory**: [outputs/profiling/l40s/](file:///home/marielle/projects/prolix/.claude/worktrees/kernel-opt-loop-prolix/outputs/profiling/l40s/)
-  - Controls summary: [l40s_controls_summary.json](file:///home/marielle/projects/prolix/.claude/worktrees/kernel-opt-loop-prolix/outputs/profiling/l40s/l40s_controls_summary.json)
-  - Full 21-cell baseline summary (Job 2): [l40s_baseline_summary.json](file:///home/marielle/projects/prolix/.claude/worktrees/kernel-opt-loop-prolix/outputs/profiling/l40s/l40s_baseline_summary.json)
-  - Targeted 4-cell re-verification summary (Job 3): [l40s_reverify_summary.json](file:///home/marielle/projects/prolix/.claude/worktrees/kernel-opt-loop-prolix/outputs/profiling/l40s/l40s_reverify_summary.json)
+- **Artifact directory**: `outputs/profiling/l40s/`
+  - Controls summary: `outputs/profiling/l40s/l40s_controls_summary.json`
+  - Full 21-cell baseline summary (Job 2): `outputs/profiling/l40s/l40s_baseline_summary.json`
+  - Targeted 4-cell re-verification summary (Job 3): `outputs/profiling/l40s/l40s_reverify_summary.json`
   - Bathos local catalog synced via `bth sync engaging --pull` (`0` quarantined events).
 
 ---
 
 ## 3. Complete 21-Cell Stage-2 L40S Baseline Table
 
-All values below reflect the current pulled [baselines/*.prod.json](file:///home/marielle/projects/prolix/.claude/worktrees/kernel-opt-loop-prolix/outputs/profiling/l40s/baselines/) and [diagnostics/*.diag.json](file:///home/marielle/projects/prolix/.claude/worktrees/kernel-opt-loop-prolix/outputs/profiling/l40s/diagnostics/) records (`17` cells at `5c841b98` from Job 2 + `4` re-verified `bonded_all_fused` / `baoab_interstep` cells at `94bbf73b` from Job 3). Every cell has `non_degeneracy_status=pass`, `corruption_control_status=pass`, `export_guardrail_status=pass`, `ptx_spill_source=ptxas`, and non-empty Pass B scopes.
+All values below reflect the current pulled `outputs/profiling/l40s/baselines/*.prod.json` and `outputs/profiling/l40s/diagnostics/*.diag.json` records (`17` cells at `5c841b98` from Job 2 + `4` re-verified `bonded_all_fused` / `baoab_interstep` cells at `94bbf73b` from Job 3). Every cell has `non_degeneracy_status=pass`, `corruption_control_status=pass`, `export_guardrail_status=pass`, `ptx_spill_source=ptxas`, and non-empty Pass B scopes.
 
 | Probe ID | SHA | Parity / VJP | Step (ms) | Device (ms) | Host (ms) | VRAM (MB) | Parity Rel Err | `ptxas` Regs | `ptxas` Spill (B) | Top Pass B Scopes (Diag) |
 | :--- | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
@@ -109,13 +109,13 @@ Investigation of the two Job 2 (`31117929`) parity failures confirmed that **nei
 
 1. **`bonded_all_fused.dhfr_24k.B1.single` (`parity_vjp_rel_err`: `1.0` -> `1.73e-7`)**:
    - On `dhfr_24k`, `10 / 11` inexact inputs (coordinates and all 9 bonded/1-4/CMAP/softcore parameters) already matched `jax.vjp(_reference_bonded_all_fused)` to `<= 9.15e-7`; only arg 22 (`box6`, shape `(1, 6)`) differed (`rel_l2 = 1.0`).
-   - `_pallas_bonded_all_fused_bwd` in [pallas_bonded.py](file:///home/marielle/projects/prolix/.claude/worktrees/kernel-opt-loop-prolix/src/prolix/physics/pallas_bonded.py#L5665-L5693) intentionally returns zeros (`z(22)`) for periodic `box`. On `1uao_2k`, `0 / 137` bonds and `0 / 135` 1-4 pairs straddle PBC (`dE/dbox == 0`). On `dhfr_24k`, `113 / 2488` bonds and `49 / 2486` 1-4 pairs straddle PBC (`round(dx / box) != 0`), causing JAX AD through `_min_image` to emit non-zero `box` derivatives.
-   - Fix in [specs.py](file:///home/marielle/projects/prolix/.claude/worktrees/kernel-opt-loop-prolix/src/prolix/profiling/specs.py#L1251-L1266): wrapped `args[22]` (`box`) in `jax.lax.stop_gradient` inside `_reference_bonded_all_fused`. Job 3 verified `vjp_parity_status = "pass"` on both `1uao_2k` (`2.32e-7`) and `dhfr_24k` (`1.73e-7`).
+   - `_pallas_bonded_all_fused_bwd` in [pallas_bonded.py](../../src/prolix/physics/pallas_bonded.py#L5665-L5693) intentionally returns zeros (`z(22)`) for periodic `box`. On `1uao_2k`, `0 / 137` bonds and `0 / 135` 1-4 pairs straddle PBC (`dE/dbox == 0`). On `dhfr_24k`, `113 / 2488` bonds and `49 / 2486` 1-4 pairs straddle PBC (`round(dx / box) != 0`), causing JAX AD through `_min_image` to emit non-zero `box` derivatives.
+   - Fix in [specs.py](../../src/prolix/profiling/specs.py#L1251-L1266): wrapped `args[22]` (`box`) in `jax.lax.stop_gradient` inside `_reference_bonded_all_fused`. Job 3 verified `vjp_parity_status = "pass"` on both `1uao_2k` (`2.32e-7`) and `dhfr_24k` (`1.73e-7`).
 
 2. **`baoab_interstep.dhfr_24k.B1.single` (`parity_rel_err`: `9.88e-3` vs `3e-3` -> `pass` under `1.5e-2`)**:
    - CPU breakdown on `dhfr_24k.B1.single` showed unconstrained solute atoms agree to `0.0` position / `2.98e-8` momentum and RATTLE atoms to `7.63e-6 A` / `1.85e-3` momentum, while SETTLE water positions differ by `3.05e-5 A` (~4 `float32` ULPs at `~62 A` box coordinates, `pos_rel = 1.17e-7`). The SETTLE momentum impulse `m_O * (r_con - r_unc) / (dt / 2)` amplifies `3.05e-5 A` by `m_O / (dt / 2) ≈ 800x` (`15.999 / 0.02 = 799.95`) into `0.01248` momentum rounding noise (`4.89e-3` CPU, `9.88e-3` GPU).
    - Evaluated against a **`float64` oracle**, `pallas_baoab_interstep` (`float32`) is slightly *closer* to exact `float64` than the pure-JAX `float32` reference (`pos_rel = 9.29e-8`, `mom_rel = 3.63e-3`, `mom_max = 8.27e-3` vs `1.15e-7`, `4.81e-3`, `1.18e-2`), and `mixed` precision passes at **`1.55e-11`**.
-   - Fix in [specs.py](file:///home/marielle/projects/prolix/.claude/worktrees/kernel-opt-loop-prolix/src/prolix/profiling/specs.py#L186-L195) and [parity.py](file:///home/marielle/projects/prolix/.claude/worktrees/kernel-opt-loop-prolix/src/prolix/profiling/parity.py#L157): added precision-aware `max_rel_err_for_scale` (`baoab_interstep`: `1.5e-2` single / `1e-5` mixed; `e2e_explicit_step`: `3e-3` single / `1e-4` mixed) and scaled `_corrupt_pos_mom` cleanly (`p0 * 1.05 + 1.0`, giving `corruption_rel_err = 0.0663` at `62 A`).
+   - Fix in [specs.py](../../src/prolix/profiling/specs.py#L186-L195) and [parity.py](../../src/prolix/profiling/parity.py#L157): added precision-aware `max_rel_err_for_scale` (`baoab_interstep`: `1.5e-2` single / `1e-5` mixed; `e2e_explicit_step`: `3e-3` single / `1e-4` mixed) and scaled `_corrupt_pos_mom` cleanly (`p0 * 1.05 + 1.0`, giving `corruption_rel_err = 0.0663` at `62 A`).
 
 ---
 
@@ -125,9 +125,9 @@ All 4 isolated optimization branches are currently branched off `371c8ceb` and m
 
 | Priority | Triage Target & L40S Evidence | Prepared Worktree / Branch (Commit) | Key Changes Implemented |
 | :---: | :--- | :--- | :--- |
-| **1** | **`spme_spread_gather` & `e2e_explicit_step` (`255` regs, `4088–4092 B` LMEM spill)** | [pme_pallas.py](file:///home/marielle/projects/prolix/.claude/worktrees/opt-spme-pallas/src/prolix/physics/pme_pallas.py) (`feat/opt-spme-pallas` @ `f6c235ec`) | Power-of-2 bitmask grid wrap (`remsi` `21->2` spread, `8->2` gather on `64^3`), empty X-plane skip in `_brick_spread`, trimmed live `(32, 16)` registers in `_gather_kernel` |
-| **2** | **`baoab_interstep` mixed FP64 saturation (`6.47×` device / `3.46×` step slowdown, `232` regs) & `bonded_all_fused` host/launch efficiency** | [settle.py](file:///home/marielle/projects/prolix/.claude/worktrees/opt-settle-bonded/src/prolix/physics/settle.py) & [pallas_bonded.py](file:///home/marielle/projects/prolix/.claude/worktrees/opt-settle-bonded/src/prolix/physics/pallas_bonded.py) (`feat/opt-settle-bonded` @ `71346539`) | `kT == 0` Box-Muller skip, compact unconstrained `solute_idx` in `build_baoab_soa_static_plan` / `_pre_solute*`, hoisted `_load_box_b()`, `jax.vmap` param-grad BWD *(plus candidate follow-up: compensated/FP32-assisted SETTLE path for ADA `1:64` GPUs)* |
-| **3** | **`ragged_tile_pairs` host-heavy scaling (`eta_rep = 2.771`, `host_share = 119.5%`) & tile load redundancy** | [pallas_ragged_queue.py](file:///home/marielle/projects/prolix/.claude/worktrees/opt-ragged-tile-pairs/src/prolix/physics/pallas_ragged_queue.py) (`feat/opt-ragged-tile-pairs` @ `a8048280`) | `i`-tile caching/flush across sorted CTAs, per-CTA energy partials (`segment_sum`), guarded `tp_i`/`tp_j` loads, unpadded GPU path |
-| **4** | **`gbsa_tile` implicit-solvent kernel throughput (`0.2419 ms` step / `0.1685 ms` device, `192` regs)** | [pallas_gbsa_tile.py](file:///home/marielle/projects/prolix/.claude/worktrees/opt-gbsa-tile/src/prolix/physics/pallas_gbsa_tile.py) & [generalized_born.py](file:///home/marielle/projects/prolix/.claude/worktrees/opt-gbsa-tile/src/prolix/physics/generalized_born.py) (`feat/opt-gbsa-tile` @ `ba4694d2`) | Empty-tile `lax.cond` skips, per-CTA energy partials, deduplicated force products, reciprocal mults |
+| **1** | **`spme_spread_gather` & `e2e_explicit_step` (`255` regs, `4088–4092 B` LMEM spill)** | [pme_pallas.py](../../src/prolix/physics/pme_pallas.py) (`feat/opt-spme-pallas` @ `f6c235ec`) | Power-of-2 bitmask grid wrap (`remsi` `21->2` spread, `8->2` gather on `64^3`), empty X-plane skip in `_brick_spread`, trimmed live `(32, 16)` registers in `_gather_kernel` |
+| **2** | **`baoab_interstep` mixed FP64 saturation (`6.47×` device / `3.46×` step slowdown, `232` regs) & `bonded_all_fused` host/launch efficiency** | [settle.py](../../src/prolix/physics/settle.py) & [pallas_bonded.py](../../src/prolix/physics/pallas_bonded.py) (`feat/opt-settle-bonded` @ `71346539`) | `kT == 0` Box-Muller skip, compact unconstrained `solute_idx` in `build_baoab_soa_static_plan` / `_pre_solute*`, hoisted `_load_box_b()`, `jax.vmap` param-grad BWD *(plus candidate follow-up: compensated/FP32-assisted SETTLE path for ADA `1:64` GPUs)* |
+| **3** | **`ragged_tile_pairs` host-heavy scaling (`eta_rep = 2.771`, `host_share = 119.5%`) & tile load redundancy** | [pallas_ragged_queue.py](../../src/prolix/physics/pallas_ragged_queue.py) (`feat/opt-ragged-tile-pairs` @ `a8048280`) | `i`-tile caching/flush across sorted CTAs, per-CTA energy partials (`segment_sum`), guarded `tp_i`/`tp_j` loads, unpadded GPU path |
+| **4** | **`gbsa_tile` implicit-solvent kernel throughput (`0.2419 ms` step / `0.1685 ms` device, `192` regs)** | [pallas_gbsa_tile.py](../../src/prolix/physics/pallas_gbsa_tile.py) & [generalized_born.py](../../src/prolix/physics/generalized_born.py) (`feat/opt-gbsa-tile` @ `ba4694d2`) | Empty-tile `lax.cond` skips, per-CTA energy partials, deduplicated force products, reciprocal mults |
 
 *(Additional high-impact finding outside the initial 4 branches: `morton_tile_pairs.dhfr_24k.B16.single` consumes `8.1452 ms` / `90.5%` of `e2e_explicit_step` `B=16` single device time (`1019.01 MB` VRAM) and `1uao_2k` shows `eta_rep = 3.612`, nominating `pallas_tile_pairs.py` as the next Tier-3 candidate target.)*
