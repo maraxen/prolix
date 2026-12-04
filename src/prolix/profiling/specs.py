@@ -1203,23 +1203,31 @@ def _prolate_tile_pairs_ref_energy_and_forces_per_replica(
         bx_1: jax.Array,
         nv_1: jax.Array,
     ) -> tuple[jax.Array, jax.Array]:
-        def _energy_1(p_in: jax.Array) -> jax.Array:
+        q_i = q_1[0].astype(dtype)
+        sig_i = sig_1[0].astype(dtype)
+        eps_i = eps_1[0].astype(dtype)
+        msk_i = m_1[0].astype(jnp.bool_)
+        tp_i = tp_1[0]
+        ef_i = ef_1[0]
+        e14_i = e14_1[0]
+        bx_i = bx_1[0]
+        nv_i = nv_1[0].astype(jnp.int32)
+        if pad_n > 0:
+            q_i = jnp.pad(q_i, (0, pad_n))
+            sig_i = jnp.pad(sig_i, (0, pad_n), constant_values=1.0)
+            eps_i = jnp.pad(eps_i, (0, pad_n))
+            msk_i = jnp.pad(msk_i, (0, pad_n), constant_values=False)
+
+        def _chunk_e(
+            p_in: jax.Array,
+            p_idx_c: jax.Array,
+            tp_c: jax.Array,
+            ef_c: jax.Array,
+            e14_c: jax.Array,
+        ) -> jax.Array:
             pos_1 = p_in[0]
-            q_i = q_1[0].astype(dtype)
-            sig_i = sig_1[0].astype(dtype)
-            eps_i = eps_1[0].astype(dtype)
-            msk_i = m_1[0].astype(jnp.bool_)
-            tp_i = tp_1[0]
-            ef_i = ef_1[0]
-            e14_i = e14_1[0]
-            bx_i = bx_1[0]
-            nv_i = nv_1[0].astype(jnp.int32)
             if pad_n > 0:
                 pos_1 = jnp.pad(pos_1, ((0, pad_n), (0, 0)))
-                q_i = jnp.pad(q_i, (0, pad_n))
-                sig_i = jnp.pad(sig_i, (0, pad_n), constant_values=1.0)
-                eps_i = jnp.pad(eps_i, (0, pad_n))
-                msk_i = jnp.pad(msk_i, (0, pad_n), constant_values=False)
 
             def _pair_e(p_idx, tp_entry, ef_bits, e14_bits):
                 ti, tj = tp_entry[0], tp_entry[1]
@@ -1277,9 +1285,36 @@ def _prolate_tile_pairs_ref_energy_and_forces_per_replica(
                 e_coul = qq * (w_e * inv_d - l1)
                 return jnp.sum(jnp.where(act, e_lj + e_coul, zero))
 
-            return jnp.sum(jax.vmap(_pair_e)(jnp.arange(M_pairs, dtype=jnp.int32), tp_i, ef_i, e14_i))
+            return jnp.sum(jax.vmap(_pair_e)(p_idx_c, tp_c, ef_c, e14_c))
 
-        e_val, g_pos = jax.value_and_grad(_energy_1)(p_1)
+        chunk_size = min(512, M_pairs)
+        n_chunks = (M_pairs + chunk_size - 1) // chunk_size
+        m_pad = n_chunks * chunk_size - M_pairs
+        p_idx_all = jnp.arange(M_pairs, dtype=jnp.int32)
+        if m_pad > 0:
+            p_idx_all = jnp.pad(p_idx_all, (0, m_pad), constant_values=M_pairs)
+            tp_i = jnp.pad(tp_i, ((0, m_pad), (0, 0)), constant_values=0)
+            ef_i = jnp.pad(ef_i, ((0, m_pad), (0, 0)), constant_values=0)
+            e14_i = jnp.pad(e14_i, ((0, m_pad), (0, 0)), constant_values=0)
+        p_idx_chunks = p_idx_all.reshape((n_chunks, chunk_size))
+        tp_chunks = tp_i.reshape((n_chunks, chunk_size, 2))
+        ef_chunks = ef_i.reshape((n_chunks, chunk_size, 32))
+        e14_chunks = e14_i.reshape((n_chunks, chunk_size, 32))
+
+        def _scan_chunk(
+            carry: tuple[jax.Array, jax.Array],
+            chunk: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+        ) -> tuple[tuple[jax.Array, jax.Array], None]:
+            e_acc, g_acc = carry
+            p_idx_c, tp_c, ef_c, e14_c = chunk
+            e_c, g_c = jax.value_and_grad(_chunk_e)(p_1, p_idx_c, tp_c, ef_c, e14_c)
+            return (e_acc + e_c, g_acc + g_c), None
+
+        (e_val, g_pos), _ = jax.lax.scan(
+            _scan_chunk,
+            (zero, jnp.zeros_like(p_1)),
+            (p_idx_chunks, tp_chunks, ef_chunks, e14_chunks),
+        )
         return e_val.astype(dtype), (-g_pos[0]).astype(dtype)
 
     if B == 1:
