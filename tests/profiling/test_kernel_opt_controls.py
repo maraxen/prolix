@@ -136,6 +136,7 @@ def _run_xtrax_profile_subprocess(
     )
 
 
+@pytest.mark.slow
 def test_negative_controls_hold_at_batch_sizes_4_and_16() -> None:
     report = run_negative_controls(batch_sizes=(4, 16))
     assert report.held is True, report.reasons
@@ -239,6 +240,7 @@ def test_hold_fixed_config_drift_rejects_unverifiable() -> None:
     assert v_missing.promotable is False
 
 
+@pytest.mark.slow
 def test_xtrax_profile_triage_compare_shadow_and_telemetry_summary_subprocesses(
     tmp_path: Path,
 ) -> None:

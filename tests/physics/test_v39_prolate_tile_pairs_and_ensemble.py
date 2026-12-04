@@ -172,6 +172,7 @@ def _make_prolate_cluster(
     return pos, q, sig, eps, box, excl_idx, excl_sv, excl_se
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("shape_kind", ["orthorhombic", "rhombic_dodecahedron"])
 @pytest.mark.parametrize("include_pme_excl_erf", [True, False])
 def test_prolate_p1_tile_pairs_energy_forces_and_vjp_vs_fd(
@@ -555,6 +556,8 @@ def _build_explicit_solvent_openmm_system(
     return sys_omm, pos * 0.1, box_a
 
 
+@pytest.mark.slow
+@pytest.mark.integration
 @pytest.mark.parametrize("cutoff_a", [7.0, 9.0])
 @pytest.mark.parametrize("method_name", ["prolate_pme", "prolate"])
 @pytest.mark.parametrize("is_triclinic", [False, True])
@@ -711,6 +714,7 @@ def test_ensemble_plan_prolate_pme_total_parity_and_rollout(
         assert np.all(np.isfinite(np.asarray(traj_npt.observable_values["box"])))
 
 
+@pytest.mark.slow
 def test_prolate_p1_with_pair_chunk_mask_synergy() -> None:
     """Verify stacked Track A (pair_chunk_mask) + Track C (prolate_p1) energy, forces, VJP, and export."""
     prev_x64 = bool(jax.config.read("jax_enable_x64"))

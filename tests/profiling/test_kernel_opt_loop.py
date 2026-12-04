@@ -247,6 +247,7 @@ def test_run_kernel_probe_cycle_prod_only(tmp_path: Path) -> None:
         setattr(disk_prod, field_name, "mutated")
 
 
+@pytest.mark.slow
 def test_run_kernel_probe_cycle_with_diag_subprocess(tmp_path: Path) -> None:
     result = _invoke_cycle("bonded_all_fused", tmp_path, run_diag=True)
     assert isinstance(result, KernelCycleResult)
@@ -497,6 +498,7 @@ def test_ratchet_compare_keep_mismatch_and_rejected_sidecars(tmp_path: Path) -> 
     assert json.loads(ptr.read_text(encoding="utf-8"))["git_sha"] == SHA_B
 
 
+@pytest.mark.slow
 def test_run_kernel_opt_probe_cli_cpu_smoke(tmp_path: Path) -> None:
     script_path = REPO_ROOT / "scripts" / "benchmarks" / "run_kernel_opt_probe.py"
     assert script_path.is_file(), f"Missing benchmark driver {script_path}"
@@ -617,6 +619,7 @@ def test_run_kernel_opt_probe_cli_cpu_smoke(tmp_path: Path) -> None:
     assert 0.0 < float(rec.metrics["active_work_ratio"]) <= 1.0
 
 
+@pytest.mark.slow
 def test_run_kernel_probe_cycle_isolate_passes_uses_parity_worker(tmp_path: Path) -> None:
     result = _invoke_cycle(
         "bonded_all_fused",
@@ -660,6 +663,7 @@ def test_run_ratchet_compare_direct_initialize_and_advance(tmp_path: Path) -> No
     assert json.loads(ptr.read_text(encoding="utf-8"))["git_sha"] == SHA_B
 
 
+@pytest.mark.slow
 def test_baseline_cli_fails_when_cycle_fails_parity(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

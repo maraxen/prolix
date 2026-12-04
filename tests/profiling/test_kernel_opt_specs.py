@@ -139,6 +139,7 @@ def test_check_stablehlo_export_guardrail_clean_fn() -> None:
     assert metrics["export_artifact_bytes"] > 0.0
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("spec_name", EXPECTED_SPEC_NAMES)
 def test_spec_inputs_parity_export_and_corruption_control(spec_name: str) -> None:
     spec = get_kernel_probe_spec(spec_name)
@@ -205,6 +206,7 @@ def test_corrupt_scalar_or_vec_rejects_large_dhfr_scale_energy() -> None:
     assert not res.ok, "Fixed +1.0 would have passed at 4e5; scale-relative corruption must fail"
 
 
+@pytest.mark.slow
 def test_bonded_all_fused_vjp_and_x64_restoration() -> None:
     spec = get_kernel_probe_spec("bonded_all_fused")
     jax.config.update("jax_enable_x64", False)
@@ -310,6 +312,7 @@ def test_corrupt_pos_mom_rejects_dhfr_scale_coordinates() -> None:
     assert rel_err >= 0.05
 
 
+@pytest.mark.slow
 def test_bonded_all_fused_vjp_parity_ignores_pbc_straddling_box_grad() -> None:
     from xtrax.testing.kernel_parity import vjp_parity
 

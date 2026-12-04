@@ -163,6 +163,7 @@ def test_fixed_quarter_aabbs_shapes_and_bounds():
     assert tp.pair_chunk_mask.dtype == jnp.int32
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("triclinic", [False, True])
 @pytest.mark.parametrize(
     "pme_alpha,include_excl,comb_rule,soft_core_lambda",
@@ -352,6 +353,7 @@ def test_soa_direct_precompute_and_hoisted_masks_match_separate_and_fused():
     assert np.array_equal(np.asarray(fx_sep), np.asarray(fx_0xf))
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("triclinic", [False, True])
 @pytest.mark.parametrize("comb_rule", ["lorentz_berthelot", "geometric"])
 def test_grad_wrt_pos_q_sig_eps_matches_finite_difference(

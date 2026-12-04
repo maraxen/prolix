@@ -235,7 +235,7 @@ class DedupExclEdges(NamedTuple):
 class MortonTilePairState:
     """Dynamic GPU-resident Morton 32x32 tile-pair neighbor state for ``EnsemblePlan``."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         perm: jax.Array,
         inv_perm: jax.Array,
