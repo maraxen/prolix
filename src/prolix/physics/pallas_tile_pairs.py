@@ -20,6 +20,19 @@ from jax.scipy.special import erf, erfc
 
 from prolix.constants import PROLATE_P1_BETAS
 from prolix.export import in_export_context, resolve_pallas_compiler_params
+from prolix.ffi.nonbonded import (
+    ELEC_MODE_COULOMB,
+    ELEC_MODE_EWALD,
+    ELEC_MODE_PROLATE_P1,
+    ELEC_MODE_RF,
+    FLAG_COMPUTE_ENERGY,
+    FLAG_HAS_CHUNK_MASK,
+    FLAG_INCLUDE_EXCL_ERF,
+    FLAG_IS_GEOM,
+    FLAG_UNIT_LAM,
+    can_use_ffi_nonbonded,
+    ffi_nonbonded_tile_pairs_fwd,
+)
 from prolix.physics.optimization import _lj_switch_weight_and_deriv
 from prolix.physics.pallas_bonded import (
     _add3,
@@ -1894,7 +1907,11 @@ def _pallas_bonded_and_tile_pairs_soa(  # noqa: PLR0913
     splitting_norm = _normalize_electrostatic_splitting(electrostatic_splitting)
     is_prolate_p1 = splitting_norm == "prolate_p1"
     eff_tri = bool(is_triclinic)
-    unit_lam = bool(is_unit_lam)
+    unit_lam = bool(is_unit_lam) or (
+        (not isinstance(lam_flat, jax.core.Tracer))
+        and int(lam_flat.size) > 0
+        and bool(np.all(np.asarray(lam_flat) == 1.0))
+    )
     lj_alpha_f = float(lj_pme_alpha)
     has_ljpme = lj_alpha_f > 0.0
     inc_ljpme_ex = bool(include_ljpme_excl)
@@ -2752,7 +2769,6 @@ def _pallas_bonded_and_tile_pairs_soa(  # noqa: PLR0913
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
     n_f_planes = 6 if det_f else 3
     f_plane_dtype = jnp.int32 if det_f else dtype
-    f_init_planes = tuple(jnp.zeros((B * n_act_pad,), dtype=f_plane_dtype) for _ in range(n_f_planes))
     f_shape_structs = [jax.ShapeDtypeStruct((B * n_act_pad,), f_plane_dtype) for _ in range(n_f_planes)]
     bonded_args = (
         bonded.b_i, bonded.b_j, bonded.b_r0.astype(dtype), bonded.b_k.astype(dtype), bonded.b_msk.astype(dtype),
@@ -2763,7 +2779,112 @@ def _pallas_bonded_and_tile_pairs_soa(  # noqa: PLR0913
         bonded.c_0, bonded.c_1, bonded.c_2, bonded.c_3, bonded.c_4, bonded.c_midx, bonded.c_coeffs.astype(dtype), bonded.c_msk.astype(dtype),
     )
 
-    if sep_b:
+    def _run_bonded_groups(f_in_planes: tuple[jax.Array, ...]) -> tuple[jax.Array, tuple[jax.Array, ...]]:
+        e_bnd_dim = total_bonded_blocks if compute_energy else 1
+
+        def _bonded_groups_kernel(*refs):
+            px_r, py_r, pz_r, inv_r, box_r, lam_r = refs[:6]
+            b_refs = refs[6:46]
+            e_out_r = refs[46 + n_f_planes]
+            f_out_refs = refs[46 + n_f_planes + 1 :]
+            b_id = pl.program_id(0)
+            b_pid = pl.program_id(1)
+            es = _eval_bonded_cta(
+                b_pid, b_id, px_r, py_r, pz_r, inv_r, box_r, lam_r, *b_refs, f_out_refs=f_out_refs
+            )
+            if compute_energy:
+                z_idx = jnp.zeros((1,), dtype=jnp.int32)
+                _pl_store(e_out_r, (b_id * e_bnd_dim + b_pid + z_idx,), es[None])
+
+        bnd_out = pl.pallas_call(
+            _bonded_groups_kernel,
+            out_shape=[jax.ShapeDtypeStruct((B * e_bnd_dim,), dtype), *f_shape_structs],
+            in_specs=[any_spec] * (46 + n_f_planes),
+            out_specs=[any_spec] * (1 + n_f_planes),
+            grid=(B, total_bonded_blocks),
+            input_output_aliases={46 + k: 1 + k for k in range(n_f_planes)},
+            interpret=interpret,
+            compiler_params=_tile_pairs_compiler_params(B * total_bonded_blocks) if not interpret else None,
+            name="morton_bonded_groups",
+        )(
+            px_m, py_m, pz_m, inv_perm_flat, box_flat, lam_flat,
+            *bonded_args,
+            *f_in_planes,
+        )
+        return bnd_out[0], tuple(bnd_out[1:])
+
+    if is_prolate_p1:
+        elec_mode = ELEC_MODE_PROLATE_P1
+    elif float(pme_alpha) > 0.0:
+        elec_mode = ELEC_MODE_EWALD
+    elif has_rf:
+        elec_mode = ELEC_MODE_RF
+    else:
+        elec_mode = ELEC_MODE_COULOMB
+
+    use_ffi = can_use_ffi_nonbonded(
+        interpret=interpret,
+        in_export=in_exp,
+        det_f=det_f,
+        dtype=dtype,
+        is_triclinic=eff_tri,
+        unit_lam=unit_lam,
+        has_ljpme=has_ljpme,
+        lj_switch_width=float(lj_switch_width),
+        elec_mode=elec_mode,
+    )
+
+    if use_ffi:
+        ffi_flags = FLAG_UNIT_LAM
+        if compute_energy:
+            ffi_flags |= FLAG_COMPUTE_ENERGY
+        if bool(include_pme_excl_erf):
+            ffi_flags |= FLAG_INCLUDE_EXCL_ERF
+        if is_geom:
+            ffi_flags |= FLAG_IS_GEOM
+        if has_chunk_mask:
+            ffi_flags |= FLAG_HAS_CHUNK_MASK
+
+        e_nb, fx_nb, fy_nb, fz_nb = ffi_nonbonded_tile_pairs_fwd(
+            px_m, py_m, pz_m, q_m, sig_eff_m, sq_eps_m, mask_m,
+            tp_i_flat, tp_j_flat, ef_flat, e14_flat, n_valid_flat, box_flat, lam_flat, cmask_flat,
+            B=B,
+            n_act_pad=n_act_pad,
+            n_act_blocks=n_act_blocks,
+            max_pairs=max_pairs,
+            tp_group=eff_tp_group,
+            s_q=s_q,
+            s_sig=s_sig,
+            s_eps=s_eps,
+            s_msk=s_msk,
+            s_box=s_box,
+            s_lam=s_lam,
+            elec_mode=elec_mode,
+            flags=ffi_flags,
+            pme_alpha=float(pme_alpha),
+            cutoff=float(cutoff),
+            coulomb_constant=float(coulomb_constant),
+            lj_switch_width=float(lj_switch_width),
+            softcore_alpha=float(softcore_alpha),
+            softcore_exponent=int(softcore_exponent),
+            lj_pme_alpha=lj_alpha_f,
+            scale_14_vdw=float(scale_14_vdw),
+            scale_14_elec=float(scale_14_elec),
+            k_rf=float(k_rf_f),
+            c_rf=float(c_rf_f),
+        )
+        f_planes: tuple[jax.Array, ...] = (fx_nb, fy_nb, fz_nb)
+        if total_bonded_blocks > 0:
+            e_bnd_blk, f_planes = _run_bonded_groups(f_planes)
+            e_sum = (
+                e_nb + jnp.sum(e_bnd_blk.reshape(B, total_bonded_blocks), axis=-1)
+                if compute_energy
+                else jnp.zeros((B,), dtype=dtype)
+            )
+        else:
+            e_sum = e_nb if compute_energy else jnp.zeros((B,), dtype=dtype)
+    elif sep_b:
+        f_init_planes = tuple(jnp.zeros((B * n_act_pad,), dtype=f_plane_dtype) for _ in range(n_f_planes))
         e_tp_dim = n_tp_blocks if compute_energy else 1
 
         def _tile_pairs_kernel(*refs):
@@ -2799,42 +2920,11 @@ def _pallas_bonded_and_tile_pairs_soa(  # noqa: PLR0913
             *f_init_planes,
         )
         e_tp_blk = tp_out[0]
-        f_planes = tp_out[1:]
+        f_planes = tuple(tp_out[1:])
 
         if total_bonded_blocks > 0:
-            e_bnd_dim = total_bonded_blocks if compute_energy else 1
-
-            def _bonded_groups_kernel(*refs):
-                px_r, py_r, pz_r, inv_r, box_r, lam_r = refs[:6]
-                b_refs = refs[6:46]
-                e_out_r = refs[46 + n_f_planes]
-                f_out_refs = refs[46 + n_f_planes + 1 :]
-                b_id = pl.program_id(0)
-                b_pid = pl.program_id(1)
-                es = _eval_bonded_cta(
-                    b_pid, b_id, px_r, py_r, pz_r, inv_r, box_r, lam_r, *b_refs, f_out_refs=f_out_refs
-                )
-                if compute_energy:
-                    z_idx = jnp.zeros((1,), dtype=jnp.int32)
-                    _pl_store(e_out_r, (b_id * e_bnd_dim + b_pid + z_idx,), es[None])
-
-            bnd_out = pl.pallas_call(
-                _bonded_groups_kernel,
-                out_shape=[jax.ShapeDtypeStruct((B * e_bnd_dim,), dtype), *f_shape_structs],
-                in_specs=[any_spec] * (46 + n_f_planes),
-                out_specs=[any_spec] * (1 + n_f_planes),
-                grid=(B, total_bonded_blocks),
-                input_output_aliases={46 + k: 1 + k for k in range(n_f_planes)},
-                interpret=interpret,
-                compiler_params=_tile_pairs_compiler_params(B * total_bonded_blocks) if not interpret else None,
-                name="morton_bonded_groups",
-            )(
-                px_m, py_m, pz_m, inv_perm_flat, box_flat, lam_flat,
-                *bonded_args,
-                *f_planes,
-            )
-            e_bnd_blk = bnd_out[0]
-            f_planes = bnd_out[1:]
+            e_bnd_dim = total_bonded_blocks
+            e_bnd_blk, f_planes = _run_bonded_groups(f_planes)
             e_all_blk = (
                 jnp.concatenate(
                     [e_tp_blk.reshape(B, e_tp_dim), e_bnd_blk.reshape(B, e_bnd_dim)],
@@ -2847,6 +2937,7 @@ def _pallas_bonded_and_tile_pairs_soa(  # noqa: PLR0913
             e_all_blk = e_tp_blk.reshape(B, e_tp_dim)
         e_sum = jnp.sum(e_all_blk, axis=-1) if compute_energy else jnp.zeros((B,), dtype=dtype)
     else:
+        f_init_planes = tuple(jnp.zeros((B * n_act_pad,), dtype=f_plane_dtype) for _ in range(n_f_planes))
         e_out_dim = total_blocks if compute_energy else 1
 
         def _fused_kernel(*refs):
