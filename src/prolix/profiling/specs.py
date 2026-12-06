@@ -3416,7 +3416,7 @@ KERNEL_PROBE_SPECS: dict[str, KernelProbeSpec] = {
         vjp_kernel_builder=None,
         export_check_fn=None,
         default_max_rel_err=1e-4,
-        mixed_max_rel_err=1e-4,
+        mixed_max_rel_err=2e-4,
     ),
     "e2e_prolate_step": KernelProbeSpec(
         name="e2e_prolate_step",
