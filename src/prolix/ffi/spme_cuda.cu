@@ -162,11 +162,26 @@ bool EnsureCufftLoadedLocked(std::string* err_out) {
   return false;
 }
 
+int32_t ResolveEffectiveDeviceOrdinal(int32_t device_ordinal) {
+  int dev_count = 0;
+  const cudaError_t cnt_err = cudaGetDeviceCount(&dev_count);
+  if (device_ordinal >= 0 && (cnt_err != cudaSuccess || device_ordinal < dev_count)) {
+    return device_ordinal;
+  }
+  int cur_dev = 0;
+  if (cudaGetDevice(&cur_dev) == cudaSuccess && cur_dev >= 0 &&
+      (cnt_err != cudaSuccess || cur_dev < dev_count)) {
+    return static_cast<int32_t>(cur_dev);
+  }
+  return 0;
+}
+
 CachedSpmePlan* FindSpmePlan(
     int32_t device_ordinal, int32_t B, int32_t kx, int32_t ky, int32_t kz) {
+  const int32_t eff_dev = ResolveEffectiveDeviceOrdinal(device_ordinal);
   std::lock_guard<std::mutex> lock(GetSpmeMutex());
   auto& map = GetPlanMap();
-  auto it = map.find(SpmePlanKey{device_ordinal, B, kx, ky, kz});
+  auto it = map.find(SpmePlanKey{eff_dev, B, kx, ky, kz});
   return (it != map.end()) ? it->second.get() : nullptr;
 }
 
@@ -177,9 +192,10 @@ ffi::Error GetOrCreateSpmePlan(
     int32_t ky,
     int32_t kz,
     CachedSpmePlan** out_plan) {
+  const int32_t eff_dev = ResolveEffectiveDeviceOrdinal(device_ordinal);
   std::lock_guard<std::mutex> lock(GetSpmeMutex());
   auto& map = GetPlanMap();
-  const SpmePlanKey key{device_ordinal, B, kx, ky, kz};
+  const SpmePlanKey key{eff_dev, B, kx, ky, kz};
   auto it = map.find(key);
   if (it != map.end()) {
     *out_plan = it->second.get();
@@ -194,11 +210,12 @@ ffi::Error GetOrCreateSpmePlan(
 
   int prev_dev = 0;
   const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
-  if (!have_prev || prev_dev != device_ordinal) {
-    cudaError_t set_err = cudaSetDevice(device_ordinal);
+  if (!have_prev || prev_dev != eff_dev) {
+    cudaError_t set_err = cudaSetDevice(eff_dev);
     if (set_err != cudaSuccess) {
-      return ffi::Error::Internal(std::string("cudaSetDevice failed: ") +
-                                  cudaGetErrorString(set_err));
+      return ffi::Error::Internal("cudaSetDevice(" + std::to_string(eff_dev) +
+                                  ", raw=" + std::to_string(device_ordinal) +
+                                  ") failed: " + cudaGetErrorString(set_err));
     }
   }
   struct DeviceRestoreGuard {
@@ -209,7 +226,7 @@ ffi::Error GetOrCreateSpmePlan(
         (void)cudaSetDevice(prev_dev);
       }
     }
-  } dev_guard{have_prev && prev_dev != device_ordinal, prev_dev};
+  } dev_guard{have_prev && prev_dev != eff_dev, prev_dev};
 
   auto plan = std::make_unique<CachedSpmePlan>();
   bool has_r2c = false;

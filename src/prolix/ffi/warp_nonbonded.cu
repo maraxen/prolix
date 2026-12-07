@@ -239,13 +239,13 @@ WarpNonbondedTilePairsKernel(
         dz -= bz * nearbyintf(dz * inv_bz);
         const float r2_raw = dx * dx + dy * dy + dz * dz;
 
-        // Preserves _stamp_excl_bitmasks_gpu upper-triangular self-tile invariant (i < j).
+        // Preserves _stamp_excl_bitmasks_gpu upper-triangular self-tile invariant (i < j)
+        // and gates all interactions (including excluded erf terms) by r2_raw < cut_sq.
         const bool geom_ok = (!is_diag) || (t < j_lane);
         const bool is_full = ((ef_mask >> j_lane) & 1u) != 0u;
         const bool is_14 = ((e14_mask >> j_lane) & 1u) != 0u;
         const bool in_cut = r2_raw < cut_sq;
-        const bool valid_ij = (mi != 0) && geom_ok && (r2_raw > 1e-10f);
-        const bool active_pair = valid_ij && ((in_cut && !is_full) || (kKeepExcl && is_full));
+        const bool active_pair = (mi != 0) && geom_ok && in_cut && (kKeepExcl || !is_full);
 
         if (__ballot_sync(kFullMask, active_pair) == 0u) {
           continue;
