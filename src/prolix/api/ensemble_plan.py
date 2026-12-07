@@ -1540,6 +1540,17 @@ class EnsemblePlan:
                 else tuple(float(x) for x in box0_np)
             )
             box_g_shape = (3, 3) if is_triclinic else (3,)
+            pme_order = int(
+                getattr(
+                    ks_nb,
+                    "pme_order",
+                    getattr(bundles[0], "pme_order", getattr(bundles[0], "order", 4)),
+                )
+                if ks_nb is not None
+                else getattr(bundles[0], "pme_order", getattr(bundles[0], "order", 4))
+            )
+            if pme_order not in (3, 4):
+                raise ValueError(f"pme_order must be 3 or 4, got {pme_order!r}")
             if is_prolate_pme:
                 G_init = jnp.broadcast_to(
                     jnp.asarray(
@@ -1549,7 +1560,7 @@ class EnsemblePlan:
                             box_g_shape,
                             "float32",
                             float(cutoff),
-                            4,
+                            pme_order,
                             "ik_rms16",
                             is_triclinic,
                         ),
@@ -1575,7 +1586,7 @@ class EnsemblePlan:
                             box_g_shape,
                             "float32",
                             pme_alpha,
-                            4,
+                            pme_order,
                         ),
                         dtype=jnp.float32,
                     )[None, ...],
@@ -1585,6 +1596,7 @@ class EnsemblePlan:
                 pme_force_scale = -float(COULOMB_CONSTANT) * n_grid_f
                 e_self_b = spme_self_energy(q_b, am_b, alpha=pme_alpha).astype(jnp.float32)
         else:
+            pme_order = 4
             grid_dims = (8, 8, 8)
             G_init = jnp.zeros((B, 1, 1, 1), dtype=jnp.float32)
             n_grid_f = 1.0
@@ -1735,6 +1747,7 @@ class EnsemblePlan:
                     B, (True, True, True, True), px_m, py_m, pz_m, q_mf, m_mf,
                     box_f32_flat, grid_dims, n_act_pad, n_act_pad, interpret,
                     is_triclinic=is_triclinic,
+                    order=pme_order,
                 )
                 q_hat = jnp.fft.rfftn(mesh, s=grid_dims, axes=(-3, -2, -1))
                 theta = jnp.fft.irfftn(q_hat * G_b_cur, s=grid_dims, axes=(-3, -2, -1)).astype(jnp.float32)
@@ -1743,6 +1756,7 @@ class EnsemblePlan:
                     box_f32_flat, theta.reshape(-1), grid_dims, n_act_pad, n_act_pad, n_act_blocks, interpret,
                     force_scale=pme_force_scale, force_accum=(fx_tot, fy_tot, fz_tot),
                     is_triclinic=is_triclinic,
+                    order=pme_order,
                 )
                 if compute_energy:
                     e_rec = 0.5 * float(COULOMB_CONSTANT) * jnp.sum(mesh * theta, axis=(-3, -2, -1)) * n_grid_f + e_self_b
@@ -2011,12 +2025,12 @@ class EnsemblePlan:
                                         grid_dims,
                                         b_one,
                                         float(cutoff),
-                                        order=4,
+                                        order=pme_order,
                                         deconv_mode="ik_rms16",
                                         is_triclinic=is_triclinic,
                                     )
                                     if is_prolate_pme
-                                    else influence_function(grid_dims, b_one, pme_alpha, 4)
+                                    else influence_function(grid_dims, b_one, pme_alpha, pme_order)
                                 )
                             )(bx_prop.astype(jnp.float32)).astype(jnp.float32)
                             if do_pme
@@ -2931,12 +2945,14 @@ class EnsemblePlan:
             conv_exc_pbc = bool(getattr(first_conv, "exceptions_use_pbc", False))
             conv_sw_width = float(getattr(first_conv, "lj_switch_width", 0.0))
             conv_disp_corr = bool(getattr(first_conv, "use_dispersion_correction", True))
+            conv_pme_order = int(getattr(first_conv, "pme_order", 4))
             if (
                 conv_nb_method in ("lj_pme", "ljpme")
                 or conv_comb != "lorentz_berthelot"
                 or conv_exc_pbc
                 or conv_sw_width > 0.0
                 or not conv_disp_corr
+                or conv_pme_order != 4
             ):
                 eff_ks = KnobSurface(
                     nonbonded=NonbondedControls(
@@ -2946,6 +2962,7 @@ class EnsemblePlan:
                         ewald_error_tolerance=float(getattr(first_conv, "ewald_error_tolerance", 5e-4)),
                         pme_alpha=float(_host_float(getattr(bundles[0], "pme_alpha", 0.34), 0.34)),
                         pme_grid_dims=getattr(first_conv, "pme_grid_dims", None),
+                        pme_order=conv_pme_order,
                         dispersion_correction=conv_disp_corr,
                         reaction_field_dielectric=float(getattr(first_conv, "reaction_field_dielectric", 78.3)),
                         lj_combining_rule=conv_comb,

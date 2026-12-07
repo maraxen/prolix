@@ -1070,6 +1070,7 @@ class ProlixSimulation(app.Simulation):
                 dispersion_follows_parameters=ctx._dispersion_follows_parameters,
                 lj_pme_alpha=eff_lj_pme_alpha,
                 lj_pme_grid_dims=eff_lj_pme_dims,
+                pme_order=int(ctx._config.pme_order),
             )
             return e_sys + _constraint_penalty_energy_akma(
                 p_eval,
@@ -1169,6 +1170,7 @@ class ProlixSimulation(app.Simulation):
                 dispersion_follows_parameters=ctx._dispersion_follows_parameters,
                 lj_pme_alpha=eff_lj_pme_alpha,
                 lj_pme_grid_dims=eff_lj_pme_dims,
+                pme_order=int(ctx._config.pme_order),
             )
             return e_sys + _constraint_penalty_energy_akma(
                 p_eval,
@@ -1664,6 +1666,7 @@ def _vmapped_batch_energy_and_forces_akma(  # noqa: PLR0913
     dispersion_follows_parameters: bool,
     lj_pme_alpha: float | None = None,
     lj_pme_grid_dims: tuple[int, int, int] | None = None,
+    pme_order: int = 4,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """Single-compile `jax.vmap` energy (kcal/mol) and forces (kcal/(mol*Å)) across `B` replicas."""
 
@@ -1727,6 +1730,7 @@ def _vmapped_batch_energy_and_forces_akma(  # noqa: PLR0913
                 dispersion_follows_parameters=dispersion_follows_parameters,
                 lj_pme_alpha=lj_pme_alpha,
                 lj_pme_grid_dims=lj_pme_grid_dims,
+                pme_order=pme_order,
             )
 
         pe, grad = jax.value_and_grad(_e_fn)(eval_p)
@@ -2620,6 +2624,7 @@ class ProlixBatchSimulation:
             ewald_error_tolerance=float(ewald_tol),
             pme_alpha=float(eff_alpha) if eff_alpha is not None else 0.0,
             pme_grid_dims=cs0.pme_grid_dims,
+            pme_order=int(self.config.pme_order),
             dispersion_correction=use_disp,
             reaction_field_dielectric=float(cs0.reaction_field_dielectric),
             lj_combining_rule=str(cs0.lj_combining_rule),
@@ -3506,6 +3511,7 @@ class ProlixBatchSimulation:
                     dispersion_follows_parameters=_ctx._dispersion_follows_parameters,
                     lj_pme_alpha=_lpa,
                     lj_pme_grid_dims=_lpd,
+                    pme_order=int(_ctx._config.pme_order),
                 )
                 return e_sys + _constraint_penalty_energy_akma(
                     p_eval,
@@ -4561,6 +4567,7 @@ class ProlixBatchSimulation:
                         lj_pme_grid_dims=_resolve_cs_lj_pme_grid_dims(
                             cs, self.config, box_i
                         ),
+                        pme_order=int(self.config.pme_order),
                     )
                     if getForces:
                         forces_omm = np.asarray(f_akma, dtype=np.float64) * FORCE_AKMA_TO_OMM
@@ -4795,6 +4802,7 @@ class ProlixBatchSimulation:
                     dispersion_follows_parameters=_ctx._dispersion_follows_parameters,
                     lj_pme_alpha=_lpa,
                     lj_pme_grid_dims=_ctx._converted_system.lj_pme_grid_dims,
+                    pme_order=int(_ctx._config.pme_order),
                 )
                 return u_kcal * KCAL_PER_MOL_TO_KJ_PER_MOL
 
@@ -5219,6 +5227,7 @@ class ProlixBatchSimulation:
                 lj_pme_grid_dims=_resolve_cs_lj_pme_grid_dims(
                     cs, self.config, box_i
                 ),
+                pme_order=int(self.config.pme_order),
             )
             if cs.virtual_sites is not None:
                 f_akma_i = cs.redistribute_virtual_site_forces(f_akma_i, pos_i)

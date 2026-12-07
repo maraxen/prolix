@@ -53,6 +53,7 @@ class NonbondedControls:
     ewald_error_tolerance: float = 5e-4
     pme_alpha: float = 0.34
     pme_grid_dims: tuple[int, int, int] | None = None
+    pme_order: int = 4
     dispersion_correction: bool = True
     reaction_field_dielectric: float = 78.3
     dsf_alpha: float | None = None

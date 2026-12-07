@@ -12,6 +12,7 @@ import jax.numpy as jnp
 import numpy as np
 from xtrax.intent import Context
 
+from prolix.constants import C2OSPLINE3_S_COEFFS
 from prolix.export import in_export_context
 from prolix.pallas_kernels import _triton_gpu_available
 from prolix.physics.pbc import box_volume, invert_box_lower_triangular
@@ -124,7 +125,7 @@ def _spread_charges_reference(
     """Spread charges onto the PME mesh in plain JAX."""
 
     def _spread_single(pos_1, q_1, mask_1, box_1):
-        st = _bspline4_stencil(pos_1, q_1, mask_1, box_1, grid_dims, order)
+        st = _bspline_stencil(pos_1, q_1, mask_1, box_1, grid_dims, order)
         Q_1 = jnp.zeros(grid_dims, dtype=st["work_dtype"])
         with jax.named_scope("pme_charge_spread"):
             Q_1 = Q_1.at[st["ix"], st["iy"], st["iz"]].add(st["w"])
@@ -170,14 +171,19 @@ def _gather_reference(
     def _gather_single(pos_1, q_1, mask_1, box_1, theta_1):
         dtype = pos_1.dtype
         box_arr = jnp.asarray(box_1, dtype=dtype)
-        st = _bspline4_stencil(pos_1, q_1, mask_1, box_arr, grid_dims, order)
+        st = _bspline_stencil(pos_1, q_1, mask_1, box_arr, grid_dims, order)
         K_arr = st["K_arr"]
         wx, wy, wz = st["wx"], st["wy"], st["wz"]
         ox, oy, oz = st["ox"], st["oy"], st["oz"]
         u = st["u"]
-        dwx = _bspline4_deriv(u[:, 0])
-        dwy = _bspline4_deriv(u[:, 1])
-        dwz = _bspline4_deriv(u[:, 2])
+        if order == 3:
+            dwx = _c2ospline3_deriv(u[:, 0])
+            dwy = _c2ospline3_deriv(u[:, 1])
+            dwz = _c2ospline3_deriv(u[:, 2])
+        else:
+            dwx = _bspline4_deriv(u[:, 0])
+            dwy = _bspline4_deriv(u[:, 1])
+            dwz = _bspline4_deriv(u[:, 2])
         q_masked = st["q"].astype(dtype)
         f_scale = jnp.asarray(f_scale_f, dtype=dtype)
         q_scale = jnp.asarray(q_scale_f, dtype=dtype)
@@ -270,6 +276,29 @@ def _bspline4_deriv(u: jnp.ndarray) -> jnp.ndarray:
     dw2 = (3.0 + 6.0*u - 9.0*u2) / 6.0
     dw3 = (3.0*u2) / 6.0
     return jnp.stack([dw0, dw1, dw2, dw3])
+
+
+def _c2ospline3(u: jnp.ndarray) -> jnp.ndarray:
+    """Evaluate degree-10 C2OSpline<3> basis at fractional offsets u in [0, 1)."""
+    c3, c4, c5 = C2OSPLINE3_S_COEFFS
+    s = u * (1.0 - u)
+    g = s * (-0.5 + s * (-0.5 + s * (c3 + s * (c4 + c5 * s))))
+    w0 = 0.5 * (1.0 - u) + g
+    w2 = 0.5 * u + g
+    w1 = 1.0 - w0 - w2
+    return jnp.stack([w0, w1, w2])
+
+
+def _c2ospline3_deriv(u: jnp.ndarray) -> jnp.ndarray:
+    """Evaluate derivative of degree-10 C2OSpline<3> basis with respect to u."""
+    c3, c4, c5 = C2OSPLINE3_S_COEFFS
+    s = u * (1.0 - u)
+    q_poly = -0.5 + s * (-1.0 + s * (3.0 * c3 + s * (4.0 * c4 + 5.0 * c5 * s)))
+    dg = (1.0 - 2.0 * u) * q_poly
+    dw0 = -0.5 + dg
+    dw1 = -2.0 * dg
+    dw2 = 0.5 + dg
+    return jnp.stack([dw0, dw1, dw2])
 
 
 def _factorizable(n: int) -> bool:
@@ -392,14 +421,13 @@ def compute_pme_grid_dims(
 # SPME Kernels
 # ===========================================================================
 
-def _bspline4_stencil(positions, charges, atom_mask, box_size, grid_dims, order: int = 4):
-    """Order-4 B-spline stencil: indices and weights with shape (N, order**3).
+def _bspline_stencil(positions, charges, atom_mask, box_size, grid_dims, order: int = 4):
+    """Order-3 (C2OSpline<3>) or order-4 B-spline stencil with shape (N, order**3).
 
-    Shared by charge spread (scatter-add) and the custom VJP gather. ``order``
-    must be 4; modulation and the cubic basis are order-4 only.
+    Shared by charge spread (scatter-add) and the custom VJP gather.
     """
-    if order != 4:
-        raise NotImplementedError("vectorized SPME stencil is order-4 only")
+    if order not in (3, 4):
+        raise NotImplementedError(f"vectorized SPME stencil supports order in (3, 4), got {order}")
     Kx, Ky, Kz = grid_dims
     work_dtype = positions.dtype
     K_arr = jnp.array([Kx, Ky, Kz], dtype=work_dtype)
@@ -411,11 +439,19 @@ def _bspline4_stencil(positions, charges, atom_mask, box_size, grid_dims, order:
         frac = s_wrap * K_arr
     else:
         frac = (positions / box_arr) * K_arr
-    grid_idx = jnp.floor(frac).astype(jnp.int32)
-    u = frac - grid_idx.astype(work_dtype)
-    wx = _bspline4(u[:, 0])
-    wy = _bspline4(u[:, 1])
-    wz = _bspline4(u[:, 2])
+    if order == 3:
+        half = jnp.asarray(0.5, dtype=work_dtype)
+        grid_idx = jnp.floor(frac + half).astype(jnp.int32)
+        u = frac - grid_idx.astype(work_dtype) + half
+        wx = _c2ospline3(u[:, 0])
+        wy = _c2ospline3(u[:, 1])
+        wz = _c2ospline3(u[:, 2])
+    else:
+        grid_idx = jnp.floor(frac).astype(jnp.int32)
+        u = frac - grid_idx.astype(work_dtype)
+        wx = _bspline4(u[:, 0])
+        wy = _bspline4(u[:, 1])
+        wz = _bspline4(u[:, 2])
     q = charges * atom_mask.astype(charges.dtype)
     ox, oy, oz = jnp.meshgrid(
         jnp.arange(order), jnp.arange(order), jnp.arange(order), indexing="ij"
@@ -444,6 +480,9 @@ def _bspline4_stencil(positions, charges, atom_mask, box_size, grid_dims, order:
         "K_arr": K_arr,
         "work_dtype": work_dtype,
     }
+
+
+_bspline4_stencil = _bspline_stencil
 
 
 def resolve_use_pallas_pme(
@@ -563,8 +602,33 @@ def _bspline_modulation(
     order: int,
     deconv_mode: DeconvMode = "euler",
 ) -> jnp.ndarray:
-    if order != 4:
-        raise NotImplementedError(f"SPME B-spline modulation supports order=4 only, got {order}")
+    if order not in (3, 4):
+        raise NotImplementedError(
+            f"SPME B-spline modulation supports order in (3, 4), got {order}"
+        )
+    if order == 3:
+        if deconv_mode == "euler":
+            m_vals = _c2ospline3(jnp.asarray([0.5], dtype=freq_frac.dtype))[:, 0]
+            k_indices = jnp.arange(3, dtype=freq_frac.dtype)
+            phases = jnp.exp(2j * jnp.pi * freq_frac[:, None] * k_indices[None, :])
+            mod = jnp.maximum(
+                jnp.abs(jnp.sum(m_vals[None, :] * phases, axis=-1)),
+                jnp.asarray(1e-6, dtype=freq_frac.dtype),
+            )
+            if K % 2 == 0 and freq_frac.shape[0] > K // 2:
+                mod = mod.at[K // 2].set(mod[K // 2 - 1])
+            return mod
+        if deconv_mode == "ik_rms16":
+            u_offsets = jnp.arange(16, dtype=freq_frac.dtype) / jnp.asarray(
+                16.0, dtype=freq_frac.dtype
+            )
+            w_sub = jnp.transpose(_c2ospline3(u_offsets), (1, 0))
+            k_indices = jnp.arange(3, dtype=freq_frac.dtype)
+            phases = jnp.exp(2j * jnp.pi * freq_frac[:, None] * k_indices[None, :])
+            dft = jnp.sum(phases[:, None, :] * w_sub[None, :, :], axis=-1)
+            rms = jnp.sqrt(jnp.mean(jnp.abs(dft) ** 2, axis=-1))
+            return jnp.maximum(rms, jnp.asarray(1e-6, dtype=freq_frac.dtype))
+        raise ValueError(f"Unsupported deconv_mode={deconv_mode!r}; expected 'euler' or 'ik_rms16'")
     if deconv_mode == "euler":
         m_vals = jnp.array([1.0 / 6.0, 4.0 / 6.0, 1.0 / 6.0, 0.0], dtype=freq_frac.dtype)
         k_indices = jnp.arange(order, dtype=freq_frac.dtype)

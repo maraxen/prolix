@@ -2463,7 +2463,7 @@ def from_openmm_system(
             ewald_error_tolerance=ewald_error_tolerance,
             explicit_pme_alpha=explicit_pme_alpha,
             pme_grid_dims=pme_grid_dims,
-            pme_order=4,
+            pme_order=int(config.pme_order),
             barostat=barostat_info,
             remove_com_motion=remove_com_motion,
             com_motion_frequency=com_frequency,

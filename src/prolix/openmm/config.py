@@ -101,6 +101,7 @@ class ProlixOpenMMConfig:
 
     # --- PME & LJ Parameters (Lengths in Å) ---
     pme_grid_spacing: float = DEFAULT_PME_GRID_SPACING
+    pme_order: int = 4
     ewald_error_tolerance: float = 5e-4
     lj_switch_width: float = 1.5
     use_dispersion_correction: bool = True
@@ -196,6 +197,10 @@ class ProlixOpenMMConfig:
         ):
             raise ValueError(
                 f"pme_grid_spacing must be positive and finite, got {self.pme_grid_spacing} Å."
+            )
+        if isinstance(self.pme_order, bool) or self.pme_order not in (3, 4):
+            raise ValueError(
+                f"pme_order must be 3 or 4, got {self.pme_order!r}."
             )
         if (
             not isinstance(self.ewald_error_tolerance, (int, float))
@@ -453,6 +458,7 @@ _FIELD_PARSERS: dict[str, Any] = {
     "disable_pme_stream": _parse_bool,
     "device_index": _parse_opt_str,
     "pme_grid_spacing": _parse_float,
+    "pme_order": _parse_int,
     "ewald_error_tolerance": _parse_float,
     "lj_switch_width": _parse_float,
     "use_dispersion_correction": _parse_bool,
@@ -500,6 +506,7 @@ _CANONICAL_NAMES: dict[str, str] = {
     "disable_pme_stream": "DisablePmeStream",
     "device_index": "DeviceIndex",
     "pme_grid_spacing": "PmeGridSpacing",
+    "pme_order": "PmeOrder",
     "ewald_error_tolerance": "EwaldErrorTolerance",
     "lj_switch_width": "LjSwitchWidth",
     "use_dispersion_correction": "UseDispersionCorrection",
@@ -563,6 +570,7 @@ _EXTRA_ALIASES: dict[str, str] = {
     "updateevery": "nl_update_every",
     "pmegridspacing": "pme_grid_spacing",
     "gridspacing": "pme_grid_spacing",
+    "pmeorder": "pme_order",
     "ewalderrortolerance": "ewald_error_tolerance",
     "ljswitchwidth": "lj_switch_width",
     "switchwidth": "lj_switch_width",
