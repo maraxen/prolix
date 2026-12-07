@@ -19,6 +19,7 @@ from prolix.ffi.nonbonded import (
     can_use_ffi_nonbonded,
     ffi_available,
     ffi_enabled,
+    ffi_last_error,
     ffi_nonbonded_tile_pairs_fwd,
 )
 
@@ -39,5 +40,6 @@ __all__ = [
     "can_use_ffi_nonbonded",
     "ffi_available",
     "ffi_enabled",
+    "ffi_last_error",
     "ffi_nonbonded_tile_pairs_fwd",
 ]

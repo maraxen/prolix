@@ -23,6 +23,7 @@ from prolix.ffi import (
     can_use_ffi_nonbonded,
     ffi_available,
     ffi_enabled,
+    ffi_last_error,
     ffi_nonbonded_tile_pairs_fwd,
 )
 from prolix.physics.pallas_tile_pairs import (
@@ -621,3 +622,9 @@ def test_gpu_ffi_vjp_grad_parity(monkeypatch, splitting: str, pme_alpha: float):
 
     for arr_ffi, arr_ref in zip(g_ffi, g_ref, strict=True):
         np.testing.assert_allclose(np.asarray(arr_ffi), np.asarray(arr_ref), rtol=1e-5, atol=1e-5)
+
+
+def test_gpu_ffi_loaded_when_env_enabled():
+    """Fail loudly (never silently skip) if PROLIX_FFI_NONBONDED=1 on GPU and FFI fails to load."""
+    if jax.default_backend() == "gpu" and ffi_enabled():
+        assert ffi_available(), f"FFI enabled on GPU but failed to load: {ffi_last_error()}"

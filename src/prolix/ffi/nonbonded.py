@@ -7,6 +7,7 @@ import os
 import sys
 import sysconfig
 import threading
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,8 @@ _FFI_STATE: dict[str, Any] = {
     "so_path": None,
     "cdll": None,
     "registered": False,
+    "last_error": None,
+    "warned": False,
 }
 
 
@@ -60,20 +63,29 @@ def _find_cuda_ffi_so() -> Path | None:
     return None
 
 
+def ffi_last_error() -> str | None:
+    """Return the most recent FFI shared-library load/registration error, if any."""
+    err = _FFI_STATE.get("last_error")
+    return str(err) if err is not None else None
+
+
 def _load_cuda_ffi_cdll() -> ctypes.CDLL | None:
     """Lazily load ``_prolix_ffi_cuda*.so`` via ``ctypes.CDLL``, returning None if unavailable."""
     with _FFI_LOCK:
         so_path = _find_cuda_ffi_so()
         if so_path is None:
+            _FFI_STATE["last_error"] = "Compiled _prolix_ffi_cuda*.so not found"
             return None
         if _FFI_STATE["cdll"] is not None and _FFI_STATE["so_path"] == so_path:
             return _FFI_STATE["cdll"]
         try:
             lib = ctypes.CDLL(str(so_path), mode=ctypes.RTLD_LOCAL)
-        except OSError:
+        except OSError as exc:
+            _FFI_STATE["last_error"] = f"ctypes.CDLL({so_path}) failed: {exc}"
             return None
         _FFI_STATE["so_path"] = so_path
         _FFI_STATE["cdll"] = lib
+        _FFI_STATE["last_error"] = None
         return lib
 
 
@@ -89,14 +101,20 @@ def _ensure_ffi_registered() -> bool:
             return True
         sym = getattr(lib, _FFI_SYMBOL_NAME, None)
         if sym is None:
+            _FFI_STATE["last_error"] = f"Missing symbol {_FFI_SYMBOL_NAME!r} in {_FFI_STATE['so_path']}"
             return False
-        jax.ffi.register_ffi_target(
-            FFI_TARGET_NAME,
-            jax.ffi.pycapsule(sym),
-            platform="CUDA",
-            api_version=1,
-        )
+        try:
+            jax.ffi.register_ffi_target(
+                FFI_TARGET_NAME,
+                jax.ffi.pycapsule(sym),
+                platform="CUDA",
+                api_version=1,
+            )
+        except Exception as exc:
+            _FFI_STATE["last_error"] = f"jax.ffi.register_ffi_target failed: {exc}"
+            return False
         _FFI_STATE["registered"] = True
+        _FFI_STATE["last_error"] = None
         return True
 
 
@@ -115,7 +133,16 @@ def ffi_available() -> bool:
             return False
     except Exception:
         return False
-    return _ensure_ffi_registered()
+    ok = _ensure_ffi_registered()
+    if (not ok) and ffi_enabled() and (not _FFI_STATE["warned"]):
+        _FFI_STATE["warned"] = True
+        warnings.warn(
+            f"PROLIX_FFI_NONBONDED is enabled on GPU, but FFI failed to load "
+            f"({ffi_last_error()}); falling back to Pallas.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    return ok
 
 
 def can_use_ffi_nonbonded(

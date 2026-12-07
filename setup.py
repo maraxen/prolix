@@ -116,6 +116,19 @@ class OptionalCudaBuildExt(build_ext):
         ptx_arch = "90" if "90" in archs else archs[-1]
         gencodes.append(f"-gencode=arch=compute_{ptx_arch},code=compute_{ptx_arch}")
 
+        libstdcxx_dir: str | None = None
+        for cxx in (os.environ.get("CXX", "").strip(), shutil.which("g++")):
+            if cxx:
+                try:
+                    out = subprocess.check_output(  # noqa: S603
+                        [cxx, "-print-file-name=libstdc++.so.6"], text=True
+                    ).strip()
+                    if Path(out).is_file():
+                        libstdcxx_dir = str(Path(out).resolve().parent)
+                        break
+                except (OSError, subprocess.SubprocessError):
+                    pass
+
         for ext in self.extensions:
             out_path = Path(self.get_ext_fullpath(ext.name))
             out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -134,10 +147,26 @@ class OptionalCudaBuildExt(build_ext):
                 "-o",
                 str(out_path),
             ]
-            try:
-                subprocess.run([*base_cmd, "-cudart", "static"], check=True)  # noqa: S603
-            except subprocess.CalledProcessError:
-                subprocess.run([*base_cmd, "-cudart", "shared"], check=True)  # noqa: S603
+            profiles: list[list[str]] = [
+                ["-Xcompiler", "-static-libstdc++", "-Xcompiler", "-static-libgcc", "-cudart", "static"],
+            ]
+            if libstdcxx_dir:
+                profiles.append(["-Xlinker", f"-rpath,{libstdcxx_dir}", "-cudart", "static"])
+            profiles.append(
+                ["-Xcompiler", "-static-libstdc++", "-Xcompiler", "-static-libgcc", "-cudart", "shared"]
+            )
+            if libstdcxx_dir:
+                profiles.append(["-Xlinker", f"-rpath,{libstdcxx_dir}", "-cudart", "shared"])
+            last_exc: Exception | None = None
+            for rt_flags in profiles:
+                try:
+                    subprocess.run([*base_cmd, *rt_flags], check=True)  # noqa: S603
+                    last_exc = None
+                    break
+                except subprocess.CalledProcessError as exc:
+                    last_exc = exc
+            if last_exc is not None:
+                raise last_exc
 
 
 _EXT_MODULES: list[Extension] = []

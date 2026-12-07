@@ -3,7 +3,7 @@
 
 Avoids ``setuptools`` so it can build cleanly inside Engaging's lock-keyed
 runtime virtualenv, locating ``nvcc``, CUDA headers, and ``jax.ffi.include_dir()``
-automatically.
+automatically and verifying clean ``dlopen`` without ambient ``LD_LIBRARY_PATH``.
 """
 
 from __future__ import annotations
@@ -114,6 +114,78 @@ def find_cuda_include_and_lib_dirs(nvcc: str) -> tuple[list[Path], list[Path]]:
     return inc_dirs, lib_dirs
 
 
+def find_libstdcxx_dir(nvcc: str) -> str | None:
+    """Locate host ``g++``'s ``libstdc++.so.6`` parent directory for rpath fallback."""
+    candidates: list[str] = []
+    for compiler in (os.environ.get("CXX", "").strip(), shutil.which("g++")):
+        if compiler:
+            candidates.append(compiler)
+    nvcc_bin_gxx = Path(nvcc).resolve().parent / "g++"
+    if nvcc_bin_gxx.is_file():
+        candidates.append(str(nvcc_bin_gxx))
+    for cxx in candidates:
+        try:
+            out = subprocess.check_output([cxx, "-print-file-name=libstdc++.so.6"], text=True).strip()
+        except (OSError, subprocess.SubprocessError):
+            continue
+        cand_path = Path(out)
+        if cand_path.is_file():
+            return str(cand_path.resolve().parent)
+    return None
+
+
+def verify_stripped_env_dlopen(so_path: Path) -> str | None:
+    """Verify ``ctypes.CDLL`` + symbol lookup in a minimal stripped-env subprocess."""
+    probe_code = (
+        "import ctypes, sys; "
+        "lib = ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_LOCAL); "
+        "sym = getattr(lib, 'ProlixWarpNonbondedFwdF32', None); "
+        "assert sym is not None, 'Missing ProlixWarpNonbondedFwdF32 symbol'"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_code, str(so_path)],
+        env={"PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 0:
+        return None
+    return (proc.stderr or proc.stdout).strip() or f"dlopen exited {proc.returncode}"
+
+
+def build_link_profiles(libstdcxx_dir: str | None, cuda_libs: list[Path]) -> list[tuple[str, list[str]]]:
+    """Return ordered link-flag profiles prioritizing static ``libstdc++`` & ``cudart``."""
+    profiles: list[tuple[str, list[str]]] = [
+        (
+            "static-libstdc++ + cudart static",
+            ["-Xcompiler", "-static-libstdc++", "-Xcompiler", "-static-libgcc", "-cudart", "static"],
+        )
+    ]
+    if libstdcxx_dir:
+        profiles.append(
+            (
+                f"rpath({libstdcxx_dir}) + cudart static",
+                ["-Xlinker", f"-rpath,{libstdcxx_dir}", "-cudart", "static"],
+            )
+        )
+    profiles.append(
+        (
+            "static-libstdc++ + cudart shared",
+            ["-Xcompiler", "-static-libstdc++", "-Xcompiler", "-static-libgcc", "-cudart", "shared"],
+        )
+    )
+    rpath_dirs = ([libstdcxx_dir] if libstdcxx_dir else []) + [str(d) for d in cuda_libs]
+    if rpath_dirs:
+        profiles.append(
+            (
+                "rpath(libstdc++/cuda) + cudart shared",
+                [*(f"-Xlinker" if i % 2 == 0 else f"-rpath,{rpath_dirs[i // 2]}" for i in range(len(rpath_dirs) * 2)), "-cudart", "shared"],
+            )
+        )
+    return profiles
+
+
 def build_ffi_cuda() -> Path:
     """Compile ``src/prolix/ffi/warp_nonbonded.cu`` into ``_prolix_ffi_cuda<EXT_SUFFIX>``."""
     import jax.ffi
@@ -140,6 +212,7 @@ def build_ffi_cuda() -> Path:
     cuda_incs, cuda_libs = find_cuda_include_and_lib_dirs(nvcc)
     inc_flags = [f"-I{jax_inc}", *(f"-I{d}" for d in cuda_incs)]
     lib_flags = [f"-L{d}" for d in cuda_libs]
+    libstdcxx_dir = find_libstdcxx_dir(nvcc)
 
     out_so.parent.mkdir(parents=True, exist_ok=True)
     base_cmd = [
@@ -159,16 +232,24 @@ def build_ffi_cuda() -> Path:
         str(out_so),
     ]
     print(f"Building {out_so.name} with nvcc {nvcc_ver[0]}.{nvcc_ver[1]} archs={archs}")
-    for rt_flags in (["-cudart", "static"], ["-cudart", "shared"]):
+    errors: list[str] = []
+    for label, rt_flags in build_link_profiles(libstdcxx_dir, cuda_libs):
         proc = subprocess.run([*base_cmd, *rt_flags], capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            err_msg = (proc.stderr or proc.stdout).strip()
+            errors.append(f"[{label}] compile exit {proc.returncode}: {err_msg}")
+            continue
+        dl_err = verify_stripped_env_dlopen(out_so)
+        if dl_err is not None:
+            errors.append(f"[{label}] stripped-env dlopen failed: {dl_err}")
+            continue
         if proc.stdout:
             print(proc.stdout.rstrip())
         if proc.stderr:
             print(proc.stderr.rstrip(), file=sys.stderr)
-        if proc.returncode == 0:
-            print(f"Built {out_so} ({out_so.stat().st_size} bytes)")
-            return out_so
-    raise RuntimeError(f"nvcc build failed (exit {proc.returncode})")
+        print(f"Built & dlopen-verified ({label}): {out_so} ({out_so.stat().st_size} bytes)")
+        return out_so
+    raise RuntimeError("nvcc/dlopen failed across all link profiles:\n" + "\n".join(errors))
 
 
 if __name__ == "__main__":
