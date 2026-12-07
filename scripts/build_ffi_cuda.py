@@ -139,8 +139,8 @@ def verify_stripped_env_dlopen(so_path: Path) -> str | None:
     probe_code = (
         "import ctypes, sys; "
         "lib = ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_LOCAL); "
-        "sym = getattr(lib, 'ProlixWarpNonbondedFwdF32', None); "
-        "assert sym is not None, 'Missing ProlixWarpNonbondedFwdF32 symbol'"
+        "syms = ('ProlixWarpNonbondedFwdF32', 'ProlixSpmeFusedInstantiateF32', 'ProlixSpmeFusedExecuteF32'); "
+        "[getattr(lib, s) for s in syms]"
     )
     proc = subprocess.run(
         [sys.executable, "-c", probe_code, str(so_path)],
@@ -187,13 +187,14 @@ def build_link_profiles(libstdcxx_dir: str | None, cuda_libs: list[Path]) -> lis
 
 
 def build_ffi_cuda() -> Path:
-    """Compile ``src/prolix/ffi/warp_nonbonded.cu`` into ``_prolix_ffi_cuda<EXT_SUFFIX>``."""
+    """Compile ``warp_nonbonded.cu`` and ``spme_cuda.cu`` into ``_prolix_ffi_cuda<EXT_SUFFIX>``."""
     import jax.ffi
 
     repo_root = Path(__file__).resolve().parent.parent
-    src_cu = repo_root / "src" / "prolix" / "ffi" / "warp_nonbonded.cu"
+    ffi_dir = repo_root / "src" / "prolix" / "ffi"
+    src_cus = [ffi_dir / "warp_nonbonded.cu", ffi_dir / "spme_cuda.cu"]
     ext_suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
-    out_so = repo_root / "src" / "prolix" / "ffi" / f"_prolix_ffi_cuda{ext_suffix}"
+    out_so = ffi_dir / f"_prolix_ffi_cuda{ext_suffix}"
 
     nvcc = find_nvcc()
     if nvcc is None:
@@ -226,8 +227,9 @@ def build_ffi_cuda() -> Path:
         "-fPIC",
         *inc_flags,
         *gencodes,
-        str(src_cu),
+        *(str(src) for src in src_cus),
         *lib_flags,
+        "-ldl",
         "-o",
         str(out_so),
     ]

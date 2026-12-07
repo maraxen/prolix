@@ -20,6 +20,9 @@ from prolix.export import export_context
 from prolix.ffi import (
     ELEC_MODE_EWALD,
     ELEC_MODE_PROLATE_P1,
+    FLAG_COMPUTE_ENERGY,
+    FLAG_INCLUDE_EXCL_ERF,
+    FLAG_UNIT_LAM,
     can_use_ffi_nonbonded,
     ffi_available,
     ffi_enabled,
@@ -155,10 +158,12 @@ def test_ffi_leaf_has_zero_prolix_imports():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     graph = mod.build(_REPO_ROOT / "src" / "prolix")
-    assert graph.top.get("prolix.ffi", set()) <= {"prolix.ffi.nonbonded"}
+    assert graph.top.get("prolix.ffi", set()) <= {"prolix.ffi.nonbonded", "prolix.ffi.spme"}
     assert graph.lazy.get("prolix.ffi", []) == []
     assert graph.top.get("prolix.ffi.nonbonded", set()) == set()
     assert graph.lazy.get("prolix.ffi.nonbonded", []) == []
+    assert graph.top.get("prolix.ffi.spme", set()) == set()
+    assert graph.lazy.get("prolix.ffi.spme", []) == []
 
 
 def test_ffi_env_and_fallback_gates(monkeypatch):
@@ -628,3 +633,202 @@ def test_gpu_ffi_loaded_when_env_enabled():
     """Fail loudly (never silently skip) if PROLIX_FFI_NONBONDED=1 on GPU and FFI fails to load."""
     if jax.default_backend() == "gpu" and ffi_enabled():
         assert ffi_available(), f"FFI enabled on GPU but failed to load: {ffi_last_error()}"
+
+
+@pytest.mark.skipif(
+    jax.default_backend() != "gpu" or not ffi_available(),
+    reason="Requires CUDA GPU and built _prolix_ffi_cuda extension",
+)
+@pytest.mark.parametrize("cmask_bits", [0x1, 0x5, 0xA, 0xF, 0x0])
+def test_gpu_ffi_chunk_mask_parity(monkeypatch, cmask_bits: int):
+    """Partial pair_chunk_mask octant masks match Pallas reference to < 1e-5."""
+    pos_m, tp_state, box, bonded = _make_tile_pair_fixture(n_atoms=72, box_len=32.0, seed=105)
+    cmask = jnp.full(tp_state.pair_ti.shape, cmask_bits, dtype=jnp.int32)
+
+    monkeypatch.setenv("PROLIX_FFI_NONBONDED", "0")
+    e_ref, f_ref = pallas_bonded_and_tile_pairs_fused(
+        pos_m,
+        tp_state.q_m,
+        tp_state.sig_m,
+        tp_state.eps_m,
+        tp_state.mask_m,
+        tp_state.inv_perm,
+        tp_state.pair_ti,
+        tp_state.pair_tj,
+        tp_state.excl_full_bits,
+        tp_state.excl_14_bits,
+        tp_state.n_valid_pairs,
+        box,
+        bonded,
+        n_act=tp_state.n_act,
+        pme_alpha=0.34,
+        cutoff=9.0,
+        coulomb_constant=COULOMB_CONSTANT,
+        include_pme_excl_erf=True,
+        pair_chunk_mask=cmask,
+        return_forces=True,
+    )
+
+    monkeypatch.setenv("PROLIX_FFI_NONBONDED", "1")
+    e_ffi, f_ffi = pallas_bonded_and_tile_pairs_fused(
+        pos_m,
+        tp_state.q_m,
+        tp_state.sig_m,
+        tp_state.eps_m,
+        tp_state.mask_m,
+        tp_state.inv_perm,
+        tp_state.pair_ti,
+        tp_state.pair_tj,
+        tp_state.excl_full_bits,
+        tp_state.excl_14_bits,
+        tp_state.n_valid_pairs,
+        box,
+        bonded,
+        n_act=tp_state.n_act,
+        pme_alpha=0.34,
+        cutoff=9.0,
+        coulomb_constant=COULOMB_CONSTANT,
+        include_pme_excl_erf=True,
+        pair_chunk_mask=cmask,
+        return_forces=True,
+    )
+
+    np.testing.assert_allclose(np.asarray(e_ffi), np.asarray(e_ref), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(f_ffi), np.asarray(f_ref), rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.skipif(
+    jax.default_backend() != "gpu" or not ffi_available(),
+    reason="Requires CUDA GPU and built _prolix_ffi_cuda extension",
+)
+def test_gpu_ffi_compute_energy_false_force_parity(monkeypatch):
+    """compute_energy=False zeros e_out and preserves force parity against Pallas and energy=True."""
+    pos_m, tp_state, box, bonded = _make_tile_pair_fixture(n_atoms=72, box_len=32.0, seed=108)
+    monkeypatch.setenv("PROLIX_FFI_NONBONDED", "0")
+    _e_ref, f_ref = pallas_bonded_and_tile_pairs_fused(
+        pos_m,
+        tp_state.q_m,
+        tp_state.sig_m,
+        tp_state.eps_m,
+        tp_state.mask_m,
+        tp_state.inv_perm,
+        tp_state.pair_ti,
+        tp_state.pair_tj,
+        tp_state.excl_full_bits,
+        tp_state.excl_14_bits,
+        tp_state.n_valid_pairs,
+        box,
+        bonded,
+        n_act=tp_state.n_act,
+        pme_alpha=0.34,
+        cutoff=9.0,
+        coulomb_constant=COULOMB_CONSTANT,
+        include_pme_excl_erf=True,
+        return_forces=True,
+    )
+
+    n_act_pad = pos_m.shape[1]
+    sig_eff = 0.5 * tp_state.sig_m.reshape(-1)
+    sq_eps = jnp.sqrt(jnp.maximum(tp_state.eps_m.reshape(-1), 0.0))
+    base_flags = FLAG_UNIT_LAM | FLAG_INCLUDE_EXCL_ERF
+    px_0 = pos_m[0, :, 0]
+    py_0 = pos_m[0, :, 1]
+    pz_0 = pos_m[0, :, 2]
+    q_0 = tp_state.q_m.reshape(-1)
+    msk_0 = tp_state.mask_m.reshape(-1)
+    ti_0 = tp_state.pair_ti.reshape(-1)
+    tj_0 = tp_state.pair_tj.reshape(-1)
+    ef_0 = tp_state.excl_full_bits.reshape(-1)
+    e14_0 = tp_state.excl_14_bits.reshape(-1)
+    nv_0 = tp_state.n_valid_pairs.reshape(-1)
+    lam_0 = jnp.ones((1,), dtype=jnp.float32)
+    cm_0 = jnp.zeros((1,), dtype=jnp.int32)
+
+    e_no_e, fx_no_e, fy_no_e, fz_no_e = ffi_nonbonded_tile_pairs_fwd(
+        px_0,
+        py_0,
+        pz_0,
+        q_0,
+        sig_eff,
+        sq_eps,
+        msk_0,
+        ti_0,
+        tj_0,
+        ef_0,
+        e14_0,
+        nv_0,
+        box,
+        lam_0,
+        cm_0,
+        B=1,
+        n_act_pad=n_act_pad,
+        n_act_blocks=tp_state.n_act_blocks,
+        max_pairs=tp_state.max_pairs,
+        tp_group=4,
+        s_q=n_act_pad,
+        s_sig=n_act_pad,
+        s_eps=n_act_pad,
+        s_msk=n_act_pad,
+        s_box=3,
+        s_lam=0,
+        elec_mode=ELEC_MODE_EWALD,
+        flags=base_flags,
+        pme_alpha=0.34,
+        cutoff=9.0,
+        coulomb_constant=COULOMB_CONSTANT,
+        lj_switch_width=0.0,
+        softcore_alpha=0.5,
+        softcore_exponent=2,
+        lj_pme_alpha=0.0,
+        scale_14_vdw=0.5,
+        scale_14_elec=1.0 / 1.2,
+        k_rf=0.0,
+        c_rf=0.0,
+    )
+    _e_with_e, fx_with_e, fy_with_e, fz_with_e = ffi_nonbonded_tile_pairs_fwd(
+        px_0,
+        py_0,
+        pz_0,
+        q_0,
+        sig_eff,
+        sq_eps,
+        msk_0,
+        ti_0,
+        tj_0,
+        ef_0,
+        e14_0,
+        nv_0,
+        box,
+        lam_0,
+        cm_0,
+        B=1,
+        n_act_pad=n_act_pad,
+        n_act_blocks=tp_state.n_act_blocks,
+        max_pairs=tp_state.max_pairs,
+        tp_group=4,
+        s_q=n_act_pad,
+        s_sig=n_act_pad,
+        s_eps=n_act_pad,
+        s_msk=n_act_pad,
+        s_box=3,
+        s_lam=0,
+        elec_mode=ELEC_MODE_EWALD,
+        flags=base_flags | FLAG_COMPUTE_ENERGY,
+        pme_alpha=0.34,
+        cutoff=9.0,
+        coulomb_constant=COULOMB_CONSTANT,
+        lj_switch_width=0.0,
+        softcore_alpha=0.5,
+        softcore_exponent=2,
+        lj_pme_alpha=0.0,
+        scale_14_vdw=0.5,
+        scale_14_elec=1.0 / 1.2,
+        k_rf=0.0,
+        c_rf=0.0,
+    )
+
+    f_no_e = jnp.stack([fx_no_e, fy_no_e, fz_no_e], axis=-1).reshape(1, n_act_pad, 3)
+    f_with_e = jnp.stack([fx_with_e, fy_with_e, fz_with_e], axis=-1).reshape(1, n_act_pad, 3)
+    np.testing.assert_array_equal(np.asarray(e_no_e), np.zeros((1,), dtype=np.float32))
+    np.testing.assert_allclose(np.asarray(f_no_e), np.asarray(f_with_e), rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(f_no_e), np.asarray(f_ref), rtol=1e-5, atol=1e-5)

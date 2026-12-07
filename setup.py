@@ -144,6 +144,7 @@ class OptionalCudaBuildExt(build_ext):
                 f"-I{inc_dir}",
                 *gencodes,
                 *[str(src) for src in ext.sources],
+                "-ldl",
                 "-o",
                 str(out_path),
             ]
@@ -174,7 +175,7 @@ if cuda_build_requested():
     _EXT_MODULES.append(
         Extension(
             "prolix.ffi._prolix_ffi_cuda",
-            sources=["src/prolix/ffi/warp_nonbonded.cu"],
+            sources=["src/prolix/ffi/warp_nonbonded.cu", "src/prolix/ffi/spme_cuda.cu"],
         )
     )
 

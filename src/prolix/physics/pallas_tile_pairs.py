@@ -267,6 +267,8 @@ class MortonTilePairState:
         n_act_blocks: int,
         max_pairs: int,
         pair_chunk_mask: jax.Array | None = None,
+        sig_half_m: jax.Array | None = None,
+        sq_eps_m: jax.Array | None = None,
     ) -> None:
         self.perm = perm
         self.inv_perm = inv_perm
@@ -284,6 +286,8 @@ class MortonTilePairState:
         self.n_act_blocks = n_act_blocks
         self.max_pairs = max_pairs
         self.pair_chunk_mask = pair_chunk_mask
+        self.sig_half_m = sig_half_m
+        self.sq_eps_m = sq_eps_m
 
 
 def _morton_tp_flatten(st: MortonTilePairState):
@@ -301,19 +305,23 @@ def _morton_tp_flatten(st: MortonTilePairState):
         st.n_valid_pairs,
         st.ref_positions,
         st.pair_chunk_mask,
+        st.sig_half_m,
+        st.sq_eps_m,
     )
     return children, (st.n_act, st.n_act_blocks, st.max_pairs)
 
 
 def _morton_tp_unflatten(aux, children) -> MortonTilePairState:
     n_act, n_act_blocks, max_pairs = aux
-    *core, pair_chunk_mask = children
+    *core, pair_chunk_mask, sig_half_m, sq_eps_m = children
     return MortonTilePairState(
         *core,
         n_act=n_act,
         n_act_blocks=n_act_blocks,
         max_pairs=max_pairs,
         pair_chunk_mask=pair_chunk_mask,
+        sig_half_m=sig_half_m,
+        sq_eps_m=sq_eps_m,
     )
 
 
@@ -1682,6 +1690,11 @@ def pallas_build_morton_tile_pairs_gpu(
         dtype=jnp.int32,
     )
 
+    sig_half_m = (0.5 * sig_m).astype(jnp.float32)
+    sq_eps_m = jnp.sqrt(
+        jnp.maximum(eps_m.astype(jnp.float32), jnp.asarray(0.0, dtype=jnp.float32))
+    )
+
     return MortonTilePairState(
         perm=perm,
         inv_perm=inv_perm,
@@ -1699,6 +1712,8 @@ def pallas_build_morton_tile_pairs_gpu(
         n_act_blocks=n_act_blocks,
         max_pairs=max_pairs,
         pair_chunk_mask=pair_chunk_mask,
+        sig_half_m=sig_half_m,
+        sq_eps_m=sq_eps_m,
     )
 
 
@@ -2246,6 +2261,8 @@ def _pallas_bonded_and_tile_pairs_soa(  # noqa: PLR0913
     interpret: bool | None = None,
     pair_chunk_mask: jax.Array | None = None,
     electrostatic_splitting: str = "ewald",
+    sig_eff_m_pre: jax.Array | None = None,
+    sq_eps_m_pre: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """MK-65/71 + v3.7/v3.8/v3.9: Morton 32x32 tile-pairs + 6 bonded CTA groups (ortho/triclinic, LB/geometric, SPME/Prolate/RF/LJ-PME, 2^20 det planes)."""
     comb_rule = _normalize_lj_combining_rule(lj_combining_rule)
@@ -2289,12 +2306,21 @@ def _pallas_bonded_and_tile_pairs_soa(  # noqa: PLR0913
         else jnp.zeros((1,), dtype=jnp.int32)
     )
     if not has_ljpme:
-        sig_eff_m = (
-            jnp.sqrt(jnp.maximum(sig_m.astype(dtype), jnp.asarray(0.0, dtype=dtype)))
-            if is_geom
-            else (jnp.asarray(0.5, dtype=dtype) * sig_m.astype(dtype))
-        )
-        sq_eps_m = jnp.sqrt(jnp.maximum(eps_m.astype(dtype), jnp.asarray(0.0, dtype=dtype)))
+        if (
+            (not is_geom)
+            and dtype == jnp.float32
+            and sig_eff_m_pre is not None
+            and sq_eps_m_pre is not None
+        ):
+            sig_eff_m = sig_eff_m_pre.astype(jnp.float32).reshape(-1)
+            sq_eps_m = sq_eps_m_pre.astype(jnp.float32).reshape(-1)
+        else:
+            sig_eff_m = (
+                jnp.sqrt(jnp.maximum(sig_m.astype(dtype), jnp.asarray(0.0, dtype=dtype)))
+                if is_geom
+                else (jnp.asarray(0.5, dtype=dtype) * sig_m.astype(dtype))
+            )
+            sq_eps_m = jnp.sqrt(jnp.maximum(eps_m.astype(dtype), jnp.asarray(0.0, dtype=dtype)))
     else:
         sig_eff_m = sig_m
         sq_eps_m = eps_m
@@ -2328,8 +2354,8 @@ def _pallas_bonded_and_tile_pairs_soa(  # noqa: PLR0913
     max_atom = max(n_act - 1, 0)
 
     s_q = n_act_pad if int(q_m.size) == B * n_act_pad and B > 1 else (n_act_pad if B == 1 else 0)
-    s_sig = n_act_pad if int(sig_m.size) == B * n_act_pad and B > 1 else (n_act_pad if B == 1 else 0)
-    s_eps = n_act_pad if int(eps_m.size) == B * n_act_pad and B > 1 else (n_act_pad if B == 1 else 0)
+    s_sig = n_act_pad if int(sig_eff_m.size) == B * n_act_pad and B > 1 else (n_act_pad if B == 1 else 0)
+    s_eps = n_act_pad if int(sq_eps_m.size) == B * n_act_pad and B > 1 else (n_act_pad if B == 1 else 0)
     s_msk = n_act_pad if int(mask_m.size) == B * n_act_pad and B > 1 else (n_act_pad if B == 1 else 0)
     s_inv = n_act_pad if int(inv_perm_flat.size) == B * n_act_pad and B > 1 else (n_act_pad if B == 1 else 0)
     box_elems = 9 if eff_tri else 3

@@ -74,6 +74,7 @@ from prolix.api.observables import (
 from prolix.api.xtc_sink import XtcFrameSink, write_positions_xtc
 from prolix.constants import COULOMB_CONSTANT
 from prolix.export import in_export_context
+from prolix.ffi.spme import can_use_ffi_spme, ffi_spme_fused_f32
 from prolix.knob_surface import KnobSurface, NonbondedControls
 from prolix.pallas_kernels import _infer_first_pure_water_block, pallas_bonded_all_fused
 from prolix.physics import explicit_corrections
@@ -1737,30 +1738,67 @@ class EnsemblePlan:
                     else tp_st.pair_chunk_mask.reshape(B * max_pairs)
                 ),
                 electrostatic_splitting=electrostatic_splitting,
+                sig_eff_m_pre=(
+                    None if tp_st.sig_half_m is None else tp_st.sig_half_m.reshape(-1)
+                ),
+                sq_eps_m_pre=(
+                    None if tp_st.sq_eps_m is None else tp_st.sq_eps_m.reshape(-1)
+                ),
             )
             e_tot = e_dir
             fx_tot, fy_tot, fz_tot = fx_d, fy_d, fz_d
             if do_pme:
                 q_mf = tp_st.q_m.reshape(B * n_act_pad)
                 m_mf = tp_st.mask_m.reshape(B * n_act_pad)
-                mesh = _spread_charges_pallas_soa(
-                    B, (True, True, True, True), px_m, py_m, pz_m, q_mf, m_mf,
-                    box_f32_flat, grid_dims, n_act_pad, n_act_pad, interpret,
+                if can_use_ffi_spme(
+                    interpret=interpret,
+                    in_export=in_export_context(),
+                    dtype=jnp.float32,
                     is_triclinic=is_triclinic,
                     order=pme_order,
-                )
-                q_hat = jnp.fft.rfftn(mesh, s=grid_dims, axes=(-3, -2, -1))
-                theta = jnp.fft.irfftn(q_hat * G_b_cur, s=grid_dims, axes=(-3, -2, -1)).astype(jnp.float32)
-                fx_tot, fy_tot, fz_tot, _ = _gather_pallas_soa(
-                    B, (True, True, True, True, True), px_m, py_m, pz_m, q_mf, m_mf,
-                    box_f32_flat, theta.reshape(-1), grid_dims, n_act_pad, n_act_pad, n_act_blocks, interpret,
-                    force_scale=pme_force_scale, force_accum=(fx_tot, fy_tot, fz_tot),
-                    is_triclinic=is_triclinic,
-                    order=pme_order,
-                )
-                if compute_energy:
-                    e_rec = 0.5 * float(COULOMB_CONSTANT) * jnp.sum(mesh * theta, axis=(-3, -2, -1)) * n_grid_f + e_self_b
-                    e_tot = e_tot + e_rec
+                ):
+                    e_rec_ffi, fx_tot, fy_tot, fz_tot = ffi_spme_fused_f32(
+                        px_m,
+                        py_m,
+                        pz_m,
+                        q_mf,
+                        m_mf,
+                        box_f32_flat,
+                        G_b_cur,
+                        fx_tot,
+                        fy_tot,
+                        fz_tot,
+                        B=B,
+                        n_act_pad=n_act_pad,
+                        grid_dims=grid_dims,
+                        order=pme_order,
+                        s_q=(n_act_pad if int(q_mf.size) == B * n_act_pad else 0),
+                        s_msk=(n_act_pad if int(m_mf.size) == B * n_act_pad else 0),
+                        s_box=3,
+                        coulomb_constant=float(COULOMB_CONSTANT),
+                        compute_energy=compute_energy,
+                    )
+                    if compute_energy:
+                        e_tot = e_tot + e_rec_ffi + e_self_b
+                else:
+                    mesh = _spread_charges_pallas_soa(
+                        B, (True, True, True, True), px_m, py_m, pz_m, q_mf, m_mf,
+                        box_f32_flat, grid_dims, n_act_pad, n_act_pad, interpret,
+                        is_triclinic=is_triclinic,
+                        order=pme_order,
+                    )
+                    q_hat = jnp.fft.rfftn(mesh, s=grid_dims, axes=(-3, -2, -1))
+                    theta = jnp.fft.irfftn(q_hat * G_b_cur, s=grid_dims, axes=(-3, -2, -1)).astype(jnp.float32)
+                    fx_tot, fy_tot, fz_tot, _ = _gather_pallas_soa(
+                        B, (True, True, True, True, True), px_m, py_m, pz_m, q_mf, m_mf,
+                        box_f32_flat, theta.reshape(-1), grid_dims, n_act_pad, n_act_pad, n_act_blocks, interpret,
+                        force_scale=pme_force_scale, force_accum=(fx_tot, fy_tot, fz_tot),
+                        is_triclinic=is_triclinic,
+                        order=pme_order,
+                    )
+                    if compute_energy:
+                        e_rec = 0.5 * float(COULOMB_CONSTANT) * jnp.sum(mesh * theta, axis=(-3, -2, -1)) * n_grid_f + e_self_b
+                        e_tot = e_tot + e_rec
             if is_lj_pme:
                 b_disp_m = dispersion_charges(tp_st.sig_m, tp_st.eps_m, tp_st.mask_m > 0)
                 e_lj_rec, fx_lj, fy_lj, fz_lj = _spread_and_gather_ljpme_order5_soa(
