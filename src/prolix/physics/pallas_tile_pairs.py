@@ -573,15 +573,29 @@ def _min_triclinic_aabb_gap_sq(
     return min_d2
 
 
-def _morton3d_encode_jax(
+def _quantize_coords_10bit(
     pos: jax.Array,
-    box: jax.Array,
+    box: jax.Array | None,
     mask_bool: jax.Array,
     *,
     is_triclinic: bool = False,
 ) -> jax.Array:
-    """Compute 30-bit 3D Z-order keys for ``(B, N_pad, 3)``; inactive atoms get ``0x7FFFFFFF``."""
+    """Wrap ``(B, N_pad, 3)`` coordinates and quantize to 10-bit integers in ``[0, 1023]``."""
     B = int(pos.shape[0])
+    if box is None:
+        p_min = jnp.min(
+            jnp.where(mask_bool[..., None], pos, jnp.asarray(1.0e9, dtype=pos.dtype)),
+            axis=1,
+            keepdims=True,
+        )
+        p_max = jnp.max(
+            jnp.where(mask_bool[..., None], pos, jnp.asarray(-1.0e9, dtype=pos.dtype)),
+            axis=1,
+            keepdims=True,
+        )
+        span = jnp.maximum(p_max - p_min, jnp.asarray(1.0, dtype=pos.dtype))
+        scaled = jnp.floor(((pos - p_min) / span) * 1024.0).astype(jnp.int32)
+        return jnp.clip(scaled, 0, 1023)
     eff_tri = _infer_is_triclinic_tp(box, B, is_triclinic)
     if eff_tri:
         mat_b = _normalize_tp_box_batch(box, B, pos.dtype, is_triclinic=True)
@@ -593,8 +607,249 @@ def _morton3d_encode_jax(
         safe_box = _normalize_tp_box_batch(box, B, pos.dtype, is_triclinic=False)
         pos_w = jnp.mod(pos, safe_box[:, None, :])
         scaled = jnp.floor((pos_w / safe_box[:, None, :]) * 1024.0).astype(jnp.int32)
-    q = jnp.clip(scaled, 0, 1023)
+    return jnp.clip(scaled, 0, 1023)
+
+
+def _morton3d_encode_jax(
+    pos: jax.Array,
+    box: jax.Array,
+    mask_bool: jax.Array,
+    *,
+    is_triclinic: bool = False,
+) -> jax.Array:
+    """Compute 30-bit 3D Z-order keys for ``(B, N_pad, 3)``; inactive atoms get ``0x7FFFFFFF``."""
+    q = _quantize_coords_10bit(pos, box, mask_bool, is_triclinic=is_triclinic)
     code = _spread_bits_10(q[..., 0]) | (_spread_bits_10(q[..., 1]) << 1) | (_spread_bits_10(q[..., 2]) << 2)
+    return jnp.where(mask_bool, code, jnp.int32(0x7FFFFFFF))
+
+
+def _hilbert3d_encode_jax(
+    px_u: jax.Array,
+    py_u: jax.Array,
+    pz_u: jax.Array,
+    *,
+    bits: int = 10,
+) -> jax.Array:
+    """Compute iterative 3D Hilbert index (30-bit for ``bits=10``) over ``[0, 2^bits)^3``.
+
+    Pure JAX bitwise primitives (Skilling's transpose-undo + Gray-to-binary) with zero
+    dynamic branches and full StableHLO portability.
+    """
+    if not (1 <= bits <= 10):
+        raise ValueError(f"bits must be in [1, 10], got {bits}")
+    bit_mask = jnp.int32((1 << bits) - 1)
+    x0 = jnp.asarray(px_u, dtype=jnp.int32) & bit_mask
+    x1 = jnp.asarray(py_u, dtype=jnp.int32) & bit_mask
+    x2 = jnp.asarray(pz_u, dtype=jnp.int32) & bit_mask
+
+    for s in range(bits - 1, 0, -1):
+        q_bit = jnp.int32(1 << s)
+        p_mask = jnp.int32(q_bit - 1)
+        x0 = jnp.where((x0 & q_bit) != 0, x0 ^ p_mask, x0)
+
+        t1 = (x0 ^ x1) & p_mask
+        b1 = (x1 & q_bit) != 0
+        x0 = jnp.where(b1, x0 ^ p_mask, x0 ^ t1)
+        x1 = jnp.where(b1, x1, x1 ^ t1)
+
+        t2 = (x0 ^ x2) & p_mask
+        b2 = (x2 & q_bit) != 0
+        x0 = jnp.where(b2, x0 ^ p_mask, x0 ^ t2)
+        x2 = jnp.where(b2, x2, x2 ^ t2)
+
+    x1 = x1 ^ x0
+    x2 = x2 ^ x1
+    t = jnp.zeros_like(x0)
+    for s in range(bits - 1, 0, -1):
+        q_bit = jnp.int32(1 << s)
+        t = jnp.where((x2 & q_bit) != 0, t ^ jnp.int32(q_bit - 1), t)
+    x0 = x0 ^ t
+    x1 = x1 ^ t
+    x2 = x2 ^ t
+    return (_spread_bits_10(x0) << 2) | (_spread_bits_10(x1) << 1) | _spread_bits_10(x2)
+
+
+def _serpentine_grid2d_encode_jax(
+    x_f: jax.Array,
+    y_f: jax.Array,
+    z_f: jax.Array,
+    lx: float | jax.Array,
+    ly: float | jax.Array,
+    lz: float | jax.Array,
+    target_w: float = 5.8,
+) -> jax.Array:
+    """Compute continuous serpentine 2D ``X×Y + Z`` keys packed as ``(col_id << 19) | z_q19``.
+
+    Uses near-cubic grid columns ``nx = max(1, round(lx / target_w))``,
+    ``ny = max(1, round(ly / target_w))`` clamped so ``nx * ny <= 4096`` (12-bit
+    ``col_id``), serpentine ``X`` ordering across rows ``iy``, and alternating ``Z``
+    direction on odd ``(ix + iy)`` columns (19-bit quantized ``z_q19``).
+    """
+    tw_f = max(float(target_w), 1e-4)
+    if (
+        not isinstance(lx, jax.core.Tracer)
+        and not isinstance(ly, jax.core.Tracer)
+        and np.ndim(lx) == 0
+        and np.ndim(ly) == 0
+    ):
+        nx_i = max(1, round(max(float(lx), 1e-4) / tw_f))
+        ny_i = max(1, round(max(float(ly), 1e-4) / tw_f))
+        if nx_i * ny_i > 4096:
+            scale = math.sqrt(4096.0 / float(nx_i * ny_i))
+            nx_i = max(1, min(4096, math.floor(nx_i * scale)))
+            ny_i = max(1, min(4096 // nx_i, math.floor(ny_i * scale)))
+        nx = jnp.int32(nx_i)
+        ny = jnp.int32(ny_i)
+    else:
+        lx_a = jnp.maximum(jnp.asarray(lx, dtype=jnp.float32), jnp.float32(1e-4))
+        ly_a = jnp.maximum(jnp.asarray(ly, dtype=jnp.float32), jnp.float32(1e-4))
+        nx = jnp.maximum(jnp.int32(1), jnp.round(lx_a / jnp.float32(tw_f)).astype(jnp.int32))
+        ny = jnp.maximum(jnp.int32(1), jnp.round(ly_a / jnp.float32(tw_f)).astype(jnp.int32))
+        prod = nx * ny
+        over = prod > jnp.int32(4096)
+        scale = jnp.sqrt(jnp.float32(4096.0) / jnp.maximum(prod, jnp.int32(1)).astype(jnp.float32))
+        nx = jnp.where(
+            over,
+            jnp.maximum(jnp.int32(1), jnp.floor(nx.astype(jnp.float32) * scale).astype(jnp.int32)),
+            nx,
+        )
+        ny = jnp.where(over, jnp.maximum(jnp.int32(1), jnp.int32(4096) // nx), ny)
+
+    lx_f = jnp.maximum(jnp.asarray(lx, dtype=jnp.float32), jnp.float32(1e-4))
+    ly_f = jnp.maximum(jnp.asarray(ly, dtype=jnp.float32), jnp.float32(1e-4))
+    lz_f = jnp.maximum(jnp.asarray(lz, dtype=jnp.float32), jnp.float32(1e-4))
+    xw = jnp.mod(jnp.asarray(x_f, dtype=jnp.float32), lx_f)
+    yw = jnp.mod(jnp.asarray(y_f, dtype=jnp.float32), ly_f)
+    zw = jnp.mod(jnp.asarray(z_f, dtype=jnp.float32), lz_f)
+
+    ix = jnp.clip(jnp.floor((xw / lx_f) * nx.astype(jnp.float32)).astype(jnp.int32), jnp.int32(0), nx - jnp.int32(1))
+    iy = jnp.clip(jnp.floor((yw / ly_f) * ny.astype(jnp.float32)).astype(jnp.int32), jnp.int32(0), ny - jnp.int32(1))
+    ix_serp = jnp.where((iy & jnp.int32(1)) != 0, (nx - jnp.int32(1)) - ix, ix)
+    col_id = iy * nx + ix_serp
+    z_q = jnp.clip(
+        jnp.floor((zw / lz_f) * jnp.float32(524288.0)).astype(jnp.int32),
+        jnp.int32(0),
+        jnp.int32(524287),
+    )
+    z_q19 = jnp.where(((ix + iy) & jnp.int32(1)) != 0, jnp.int32(524287) - z_q, z_q)
+    return (col_id << jnp.int32(19)) | z_q19
+
+
+_VALID_SPATIAL_ORDERS: tuple[str, ...] = ("auto", "serpentine_grid2d", "hilbert3d", "morton3d")
+
+
+def _resolve_spatial_order(spatial_order: str = "auto") -> str:
+    """Resolve internal ``spatial_order`` with ``PROLIX_TILE_SORT_ORDER`` env override."""
+    env_order = os.environ.get("PROLIX_TILE_SORT_ORDER", "").strip().lower()
+    eff_order = env_order if (spatial_order == "auto" and env_order) else str(spatial_order).strip().lower()
+    if eff_order not in _VALID_SPATIAL_ORDERS:
+        raise ValueError(
+            f"Unsupported spatial_order={eff_order!r}; expected one of {_VALID_SPATIAL_ORDERS}"
+        )
+    return eff_order
+
+
+def _compute_spatial_sort_keys(
+    pos: jax.Array,
+    box: jax.Array | None,
+    mask_bool: jax.Array,
+    *,
+    is_triclinic: bool = False,
+    spatial_order: str = "auto",
+) -> jax.Array:
+    """Compute 32-bit spatial sort keys for ``(B, N_pad, 3)``; inactive atoms get ``0x7FFFFFFF``."""
+    eff_order = _resolve_spatial_order(spatial_order)
+    if eff_order == "morton3d":
+        q = _quantize_coords_10bit(pos, box, mask_bool, is_triclinic=is_triclinic)
+        code = _spread_bits_10(q[..., 0]) | (_spread_bits_10(q[..., 1]) << 1) | (_spread_bits_10(q[..., 2]) << 2)
+        return jnp.where(mask_bool, code, jnp.int32(0x7FFFFFFF))
+
+    B = int(pos.shape[0])
+    if box is None:
+        if eff_order in ("auto", "hilbert3d"):
+            q = _quantize_coords_10bit(pos, None, mask_bool, is_triclinic=False)
+            code = _hilbert3d_encode_jax(q[..., 0], q[..., 1], q[..., 2])
+        else:
+            p_min = jnp.min(
+                jnp.where(mask_bool[..., None], pos, jnp.asarray(1.0e9, dtype=pos.dtype)),
+                axis=1,
+                keepdims=True,
+            )
+            p_max = jnp.max(
+                jnp.where(mask_bool[..., None], pos, jnp.asarray(-1.0e9, dtype=pos.dtype)),
+                axis=1,
+                keepdims=True,
+            )
+            span = jnp.maximum(p_max - p_min, jnp.asarray(1.0, dtype=pos.dtype))
+            rel = pos - p_min
+            code = _serpentine_grid2d_encode_jax(
+                rel[..., 0], rel[..., 1], rel[..., 2], span[..., 0], span[..., 1], span[..., 2]
+            )
+        return jnp.where(mask_bool, code, jnp.int32(0x7FFFFFFF))
+
+    eff_tri = _infer_is_triclinic_tp(box, B, is_triclinic)
+    if eff_tri:
+        if eff_order in ("auto", "hilbert3d"):
+            q = _quantize_coords_10bit(pos, box, mask_bool, is_triclinic=True)
+            code = _hilbert3d_encode_jax(q[..., 0], q[..., 1], q[..., 2])
+        else:
+            mat_b = _normalize_tp_box_batch(box, B, pos.dtype, is_triclinic=True)
+            b_inv = jax.vmap(invert_box_lower_triangular)(mat_b)
+            s = jnp.matmul(pos, b_inv, precision=jax.lax.Precision.HIGHEST)
+            s_w = s - jnp.floor(s)
+            ax = mat_b[:, 0:1, 0]
+            by = mat_b[:, 1:2, 1]
+            cz = mat_b[:, 2:3, 2]
+            code = _serpentine_grid2d_encode_jax(
+                s_w[..., 0] * ax, s_w[..., 1] * by, s_w[..., 2] * cz, ax, by, cz
+            )
+        return jnp.where(mask_bool, code, jnp.int32(0x7FFFFFFF))
+
+    safe_box = _normalize_tp_box_batch(box, B, pos.dtype, is_triclinic=False)
+
+    def _run_hilbert() -> jax.Array:
+        q = _quantize_coords_10bit(pos, safe_box, mask_bool, is_triclinic=False)
+        return _hilbert3d_encode_jax(q[..., 0], q[..., 1], q[..., 2])
+
+    def _run_serpentine() -> jax.Array:
+        if not isinstance(safe_box, jax.core.Tracer):
+            sb_np = np.asarray(safe_box)
+            if np.allclose(sb_np, sb_np[0:1]):
+                return _serpentine_grid2d_encode_jax(
+                    pos[..., 0],
+                    pos[..., 1],
+                    pos[..., 2],
+                    float(sb_np[0, 0]),
+                    float(sb_np[0, 1]),
+                    float(sb_np[0, 2]),
+                )
+        return _serpentine_grid2d_encode_jax(
+            pos[..., 0],
+            pos[..., 1],
+            pos[..., 2],
+            safe_box[:, 0:1],
+            safe_box[:, 1:2],
+            safe_box[:, 2:3],
+        )
+
+    if eff_order == "hilbert3d":
+        code = _run_hilbert()
+    elif eff_order == "serpentine_grid2d":
+        code = _run_serpentine()
+    elif not isinstance(safe_box, jax.core.Tracer):
+        sb_np = np.asarray(safe_box)
+        use_serp_all = bool(np.all((sb_np[:, 0] >= 12.0) & (sb_np[:, 1] >= 12.0)))
+        use_hilb_all = bool(np.all((sb_np[:, 0] < 12.0) | (sb_np[:, 1] < 12.0)))
+        if use_serp_all:
+            code = _run_serpentine()
+        elif use_hilb_all:
+            code = _run_hilbert()
+        else:
+            use_serp_b = (safe_box[:, 0] >= 12.0) & (safe_box[:, 1] >= 12.0)
+            code = jnp.where(use_serp_b[:, None], _run_serpentine(), _run_hilbert())
+    else:
+        use_serp_b = (safe_box[:, 0] >= 12.0) & (safe_box[:, 1] >= 12.0)
+        code = jnp.where(use_serp_b[:, None], _run_serpentine(), _run_hilbert())
     return jnp.where(mask_bool, code, jnp.int32(0x7FFFFFFF))
 
 
@@ -1304,8 +1559,9 @@ def pallas_build_morton_tile_pairs_gpu(
     host_min_box: float = 30.0,
     is_triclinic: bool = False,
     interpret: bool = False,
+    spatial_order: str = "auto",
 ) -> MortonTilePairState:
-    """MK-52 / MK-65: GPU Morton sort + O(N_tiles) tile-pair & O(N) bitmask rebuild."""
+    """MK-52 / MK-65: GPU spatial sort + O(N_tiles) tile-pair & O(N) bitmask rebuild."""
     single_in = positions.ndim == 2
     pos_b = positions[None, ...] if single_in else positions
     B, n_atoms, _ = pos_b.shape
@@ -1333,7 +1589,9 @@ def pallas_build_morton_tile_pairs_gpu(
         eps_f32 = jnp.pad(eps_f32, ((0, 0), (0, pad)))
         msk_bool = jnp.pad(msk_bool, ((0, 0), (0, pad)), constant_values=False)
 
-    codes = _morton3d_encode_jax(pos_f32, safe_box, msk_bool, is_triclinic=eff_tri)
+    codes = _compute_spatial_sort_keys(
+        pos_f32, safe_box, msk_bool, is_triclinic=eff_tri, spatial_order=spatial_order
+    )
     perm = jnp.argsort(codes, axis=-1).astype(jnp.int32)
     inv_perm = jnp.argsort(perm, axis=-1).astype(jnp.int32)
 
@@ -1464,8 +1722,9 @@ def build_tile_pair_neighbor_list(  # noqa: PLR0913
     box_safety: float = 1.0,
     is_triclinic: bool = False,
     interpret: bool = False,
+    spatial_order: str = "auto",
 ) -> MortonTilePairState:
-    """Build an orthorhombic or reduced-triclinic 32x32 Morton tile-pair neighbor list."""
+    """Build an orthorhombic or reduced-triclinic 32x32 spatially sorted tile-pair neighbor list."""
     pos_b = positions[None, ...] if positions.ndim == 2 else positions
     B, n_atoms, _ = pos_b.shape
     eff_n_act = min(int(n_act) if n_act is not None else n_atoms, n_atoms)
@@ -1515,7 +1774,94 @@ def build_tile_pair_neighbor_list(  # noqa: PLR0913
         host_min_box=eff_min_box,
         is_triclinic=is_triclinic,
         interpret=interpret,
+        spatial_order=spatial_order,
     )
+
+
+def update_tile_pair_neighbor_list_if_needed(  # noqa: PLR0913
+    positions: jax.Array,
+    box: jax.Array,
+    tile_state: MortonTilePairState,
+    *,
+    charges: jax.Array | None = None,
+    sigmas: jax.Array | None = None,
+    epsilons: jax.Array | None = None,
+    atom_mask: jax.Array | None = None,
+    dedup_excl: DedupExclEdges | None = None,
+    excl_indices: np.ndarray | jax.Array | None = None,
+    excl_scales_vdw: np.ndarray | jax.Array | None = None,
+    excl_scales_elec: np.ndarray | jax.Array | None = None,
+    cutoff: float = 9.0,
+    skin: float = 2.0,
+    host_min_box: float | None = None,
+    is_triclinic: bool = False,
+    interpret: bool = False,
+    spatial_order: str = "auto",
+) -> tuple[MortonTilePairState, jax.Array]:
+    """Rebuild ``tile_state`` via ``jax.lax.cond`` when max MIC atom displacement exceeds ``0.5 * skin``."""
+    single_in = positions.ndim == 2
+    pos_b = positions[None, ...] if single_in else positions
+    B, n_atoms, _ = pos_b.shape
+    eff_tri = _infer_is_triclinic_tp(box, B, is_triclinic)
+    eff_n_act = tile_state.n_act
+    safe_box = _normalize_tp_box_batch(box, B, jnp.float32, is_triclinic=eff_tri)
+    m_in = atom_mask if atom_mask is not None else jnp.ones((B, n_atoms), dtype=jnp.bool_)
+    msk_b = jnp.broadcast_to(m_in[None, :] if m_in.ndim == 1 else m_in, (B, n_atoms))
+
+    dr = pos_b[:, :eff_n_act, :].astype(jnp.float32) - tile_state.ref_positions[:, :eff_n_act, :].astype(jnp.float32)
+    if eff_tri:
+        dr = _seq_mic_triclinic_batch(dr, safe_box)
+    else:
+        bx_f = safe_box[:, None, :]
+        dr = dr - bx_f * jnp.round(dr / bx_f)
+    dr_sq = jnp.where(msk_b[:, :eff_n_act], jnp.sum(dr * dr, axis=-1), jnp.float32(0.0))
+    thresh_sq = jnp.float32((0.5 * float(skin)) ** 2)
+    need_rebuild = jnp.any(jnp.max(dr_sq, axis=-1) > thresh_sq)
+
+    eff_excl = (
+        dedup_excl
+        if dedup_excl is not None
+        else precompute_dedup_excl_edges(
+            excl_indices, excl_scales_vdw, excl_scales_elec, eff_n_act
+        )
+    )
+    q_in = charges if charges is not None else jnp.zeros((B, n_atoms), dtype=jnp.float32)
+    s_in = sigmas if sigmas is not None else jnp.ones((B, n_atoms), dtype=jnp.float32)
+    e_in = epsilons if epsilons is not None else jnp.zeros((B, n_atoms), dtype=jnp.float32)
+    if host_min_box is not None:
+        eff_min_box = float(host_min_box)
+    elif not isinstance(box, jax.core.Tracer):
+        bx_np = np.asarray(box, dtype=np.float64)
+        if bx_np.ndim == 3 and bx_np.shape[-2:] == (3, 3):
+            eff_min_box = float(np.min(np.diagonal(bx_np, axis1=-2, axis2=-1)))
+        elif bx_np.ndim == 2 and bx_np.shape == (3, 3) and (eff_tri or B != 3):
+            eff_min_box = float(np.min(np.diag(bx_np)))
+        else:
+            eff_min_box = float(np.min(bx_np))
+    else:
+        eff_min_box = 30.0
+
+    def _rebuild(_: None) -> MortonTilePairState:
+        return pallas_build_morton_tile_pairs_gpu(
+            positions,
+            q_in,
+            s_in,
+            e_in,
+            m_in,
+            box,
+            eff_excl,
+            n_act=eff_n_act,
+            max_pairs=tile_state.max_pairs,
+            cutoff=cutoff,
+            skin=skin,
+            host_min_box=eff_min_box,
+            is_triclinic=eff_tri,
+            interpret=interpret,
+            spatial_order=spatial_order,
+        )
+
+    new_state = jax.lax.cond(need_rebuild, _rebuild, lambda _: tile_state, None)
+    return new_state, need_rebuild
 
 
 class FusedBondedBuffers(NamedTuple):
@@ -4372,6 +4718,7 @@ def pallas_morton_tile_pairs_energy(  # noqa: PLR0913
     is_triclinic: bool = False,
     interpret: bool | None = None,
     electrostatic_splitting: str = "ewald",
+    spatial_order: str = "auto",
 ) -> jax.Array:
     """Atom-order differentiable Morton 32x32 tile-pair energy (with ``@jax.custom_vjp`` wrt ``pos, q, sig, eps, box``)."""
     single_in = positions.ndim == 2
@@ -4407,6 +4754,7 @@ def pallas_morton_tile_pairs_energy(  # noqa: PLR0913
             skin=skin,
             is_triclinic=eff_tri,
             interpret=eff_interpret,
+            spatial_order=spatial_order,
         )
     )
     n_act_pad = tp.n_act_blocks * _NB_BLOCK_N
@@ -4512,6 +4860,7 @@ def pallas_morton_tile_pairs_forces(  # noqa: PLR0913
     return_energy: bool = False,
     interpret: bool | None = None,
     electrostatic_splitting: str = "ewald",
+    spatial_order: str = "auto",
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Atom-order Morton 32x32 tile-pair forces (and optional energy, differentiable under ``jax.grad``)."""
     single_in = positions.ndim == 2
@@ -4547,6 +4896,7 @@ def pallas_morton_tile_pairs_forces(  # noqa: PLR0913
             skin=skin,
             is_triclinic=eff_tri,
             interpret=eff_interpret,
+            spatial_order=spatial_order,
         )
     )
 

@@ -606,6 +606,7 @@ def test_cell_grid_nb_ge_64_discovery_parity_interpret():
         skin=skin,
         host_min_box=box_len,
         interpret=True,
+        spatial_order="morton3d",
     )
     assert int(np.asarray(tp.n_valid_pairs[0])) == nc
     bbufs = prepare_fused_bonded_buffers(1)
