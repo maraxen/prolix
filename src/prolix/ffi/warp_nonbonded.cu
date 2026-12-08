@@ -169,8 +169,10 @@ WarpNonbondedTilePairsKernel(
       continue;
     }
 
+    int32_t cmask_val = 0xF;
     if (has_chunk_mask) {
-      if ((cmask_ptr[base_tp + p_idx] & 0xF) == 0) {
+      cmask_val = cmask_ptr[base_tp + p_idx] & 0xF;
+      if (cmask_val == 0) {
         continue;
       }
     }
@@ -215,11 +217,12 @@ WarpNonbondedTilePairsKernel(
 #pragma unroll 1
     for (int step = 0; step < 32; ++step) {
       const int j_lane = (t + step) & 31;
+      const bool chunk_ok = (!has_chunk_mask) || (((cmask_val >> (j_lane >> 3)) & 1) != 0);
       // Preserves _stamp_excl_bitmasks_gpu upper-triangular self-tile invariant (i < j).
       const bool geom_ok = (!is_diag) || (t < j_lane);
       const bool is_full = ((ef_mask >> j_lane) & 1u) != 0u;
       const bool is_14 = ((e14_mask >> j_lane) & 1u) != 0u;
-      const bool vp = (mi != 0) && (mj != 0) && geom_ok && (kKeepExcl || !is_full);
+      const bool vp = (mi != 0) && (mj != 0) && chunk_ok && geom_ok && (kKeepExcl || !is_full);
 
       float dx = pxi - pxj;
       float dy = pyi - pyj;
