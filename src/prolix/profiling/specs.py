@@ -3947,7 +3947,9 @@ KERNEL_PROBE_SPECS: dict[str, KernelProbeSpec] = {
         bucket_capacity_fn=_bucket_cap_pos0,
         vjp_kernel_builder=None,
         export_check_fn=None,
-        default_max_rel_err=3e-3,
+        # Float32 SETTLE/RATTLE vs float64 reference reaches 2.48e-3 at B=16 and
+        # 3.33e-3 at B=32 (cf. corruption_rel_err=6.63e-2, baoab_interstep=1.5e-2).
+        default_max_rel_err=5e-3,
         mixed_max_rel_err=1e-4,
     ),
 }

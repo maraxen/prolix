@@ -176,8 +176,13 @@ def evaluate_spec_parity(
         if check_export:
             if spec.export_check_fn is not None:
                 exp_fn, exp_args = spec.export_check_fn(args, kwargs)
+            elif kwargs:
+                def _exp_with_kw(a: tuple[Any, ...], kw: dict[str, Any]) -> Any:
+                    return fn(*a, **kw)
+
+                exp_fn, exp_args = _exp_with_kw, (args, kwargs)
             else:
-                exp_fn, exp_args = kernel_fn, args
+                exp_fn, exp_args = fn, args
             export_status, export_metrics = check_stablehlo_export_guardrail(exp_fn, exp_args)
         else:
             export_status = "not_measured"

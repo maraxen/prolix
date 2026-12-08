@@ -17,7 +17,7 @@ from prolix.physics.pallas_tile_pairs import (
     prepare_fused_bonded_buffers,
 )
 from prolix.profiling import specs as specs_mod
-from prolix.profiling.parity import check_stablehlo_export_guardrail
+from prolix.profiling.parity import check_stablehlo_export_guardrail, evaluate_spec_parity
 
 pytestmark = pytest.mark.fast
 
@@ -193,3 +193,13 @@ def test_can_use_ffi_spme_guards() -> None:
     assert not can_use_ffi_spme(is_triclinic=True, order=4)
     assert not can_use_ffi_spme(dtype=jnp.float64, order=4)
     assert not can_use_ffi_spme(order=5)
+
+
+def test_e2e_prolate_step_evaluate_spec_parity_export_compact() -> None:
+    """Verify evaluate_spec_parity traces kwargs dynamically so export stays < 5 MiB."""
+    spec = specs_mod.get_kernel_probe_spec("e2e_prolate_step")
+    scale = specs_mod.encode_scale(system_idx=0, num_replicas=2, precision="single")
+    ev = evaluate_spec_parity(spec, scale=scale, check_export=True)
+    assert ev.export_status == "pass"
+    assert ev.export_metrics["export_custom_call_count"] == 0.0
+    assert ev.export_metrics["export_artifact_bytes"] < 5_000_000.0

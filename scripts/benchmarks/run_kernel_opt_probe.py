@@ -418,6 +418,12 @@ def _apply_probe_env_overrides(args: argparse.Namespace) -> dict[str, str]:
     extra_cfg["pair_chunk_mask"] = str(args.pair_chunk_mask)
   else:
     os.environ.pop("PROLIX_PROBE_PAIR_CHUNK_MASK", None)
+  pme_order = getattr(args, "pme_order", None)
+  if pme_order is not None:
+    os.environ["PROLIX_PROBE_PME_ORDER"] = str(int(pme_order))
+    extra_cfg["pme_order"] = str(int(pme_order))
+  else:
+    os.environ.pop("PROLIX_PROBE_PME_ORDER", None)
   return extra_cfg
 
 
@@ -857,6 +863,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
   parser.add_argument("--cutoff", type=float, default=None)
   parser.add_argument("--prolate-grid", default=None)
   parser.add_argument("--pair-chunk-mask", choices=("auto", "on", "off"), default="auto")
+  parser.add_argument("--pme-order", type=int, choices=(3, 4), default=None)
   return parser
 
 

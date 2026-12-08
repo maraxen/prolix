@@ -1,5 +1,5 @@
 // Clean-room 1-atom-per-lane __shfl_sync 32x32 Morton tile-pair direct nonbonded CUDA kernel
-// for JAX XLA FFI (Lever 2 Phase 2: cmask octant skip, butterfly Newton reduction, 1-launch zero).
+// for JAX XLA FFI (Phase 1 ring rotation + 1-launch zeroing + kComputeEnergy elision).
 
 #include "xla/ffi/api/ffi.h"
 
@@ -155,6 +155,7 @@ WarpNonbondedTilePairsKernel(
 
   constexpr bool kKeepExcl =
       kIncludeExclErf && (kElecMode == ElecMode::kEwald || kElecMode == ElecMode::kProlateP1);
+  const int src_lane = (t + 1) & 31;
 
   for (int32_t step_k = 0; step_k < tp_group; ++step_k) {
     const int32_t p_idx = p0 + step_k;
@@ -168,10 +169,8 @@ WarpNonbondedTilePairsKernel(
       continue;
     }
 
-    int32_t cmask_val = 0xF;
     if (has_chunk_mask) {
-      cmask_val = cmask_ptr[base_tp + p_idx] & 0xF;
-      if (cmask_val == 0) {
+      if ((cmask_ptr[base_tp + p_idx] & 0xF) == 0) {
         continue;
       }
     }
@@ -198,13 +197,13 @@ WarpNonbondedTilePairsKernel(
     }
 
     const int32_t oj = stj * kTileSize + t;
-    const float pxj_self = px_m[pos_base + oj];
-    const float pyj_self = py_m[pos_base + oj];
-    const float pzj_self = pz_m[pos_base + oj];
-    const float cqj_self = q_m[q_base + oj];
-    const float sigj_self = sig_m[sig_base + oj];
-    const float sq_ej_self = eps_m[eps_base + oj];
-    const int32_t mj_self = (mask_m[msk_base + oj] > 0) ? 1 : 0;
+    float pxj = px_m[pos_base + oj];
+    float pyj = py_m[pos_base + oj];
+    float pzj = pz_m[pos_base + oj];
+    float cqj = q_m[q_base + oj];
+    float sigj = sig_m[sig_base + oj];
+    float sq_ej = eps_m[eps_base + oj];
+    int32_t mj = (mask_m[msk_base + oj] > 0) ? 1 : 0;
     float fxj = 0.0f;
     float fyj = 0.0f;
     float fzj = 0.0f;
@@ -214,175 +213,152 @@ WarpNonbondedTilePairsKernel(
     const bool is_diag = (sti == stj);
 
 #pragma unroll 1
-    for (int ck = 0; ck < 4; ++ck) {
-      if (has_chunk_mask && (((cmask_val >> ck) & 1) == 0)) {
-        continue;
-      }
-      for (int s = 0; s < 8; ++s) {
-        const int j_lane = (ck << 3) + s;
-        const int32_t mj = __shfl_sync(kFullMask, mj_self, j_lane);
-        if (mj == 0) {
-          continue;
+    for (int step = 0; step < 32; ++step) {
+      const int j_lane = (t + step) & 31;
+      // Preserves _stamp_excl_bitmasks_gpu upper-triangular self-tile invariant (i < j).
+      const bool geom_ok = (!is_diag) || (t < j_lane);
+      const bool is_full = ((ef_mask >> j_lane) & 1u) != 0u;
+      const bool is_14 = ((e14_mask >> j_lane) & 1u) != 0u;
+      const bool vp = (mi != 0) && (mj != 0) && geom_ok && (kKeepExcl || !is_full);
+
+      float dx = pxi - pxj;
+      float dy = pyi - pyj;
+      float dz = pzi - pzj;
+      dx -= bx * nearbyintf(dx * inv_bx);
+      dy -= by * nearbyintf(dy * inv_by);
+      dz -= bz * nearbyintf(dz * inv_bz);
+      const float r2_raw = dx * dx + dy * dy + dz * dz;
+      const bool act = vp && (r2_raw < cut_sq);
+
+      if (__any_sync(kFullMask, act)) {
+        const float w_v = is_full ? 0.0f : (is_14 ? scale_14_vdw : 1.0f);
+        const float w_e = is_full ? 0.0f : (is_14 ? scale_14_elec : 1.0f);
+
+        const float r2 = r2_raw + 1e-12f;
+        const float inv_r = rsqrtf(r2);
+        const float dist = r2 * inv_r;
+        const float inv_r2 = inv_r * inv_r;
+
+        const float sig_ij = kIsGeom ? (sigi * sigj) : (sigi + sigj);
+        const float eps_ij = sq_ei * sq_ej;
+        const bool has_lj = act && (sig_ij > 0.0f) && (eps_ij > 0.0f);
+        const float sr = has_lj ? fminf(sig_ij * inv_r, 10.0f) : 0.0f;
+        const float sr2 = sr * sr;
+        const float xi6 = sr2 * sr2 * sr2;
+        const float xi6_2 = xi6 * xi6;
+        float e_lj = 0.0f;
+        if constexpr (kComputeEnergy) {
+          e_lj = has_lj ? (w_v * 4.0f * eps_ij * (xi6_2 - xi6)) : 0.0f;
         }
-        const float pxj = __shfl_sync(kFullMask, pxj_self, j_lane);
-        const float pyj = __shfl_sync(kFullMask, pyj_self, j_lane);
-        const float pzj = __shfl_sync(kFullMask, pzj_self, j_lane);
-        const float cqj = __shfl_sync(kFullMask, cqj_self, j_lane);
-        const float sigj = __shfl_sync(kFullMask, sigj_self, j_lane);
-        const float sq_ej = __shfl_sync(kFullMask, sq_ej_self, j_lane);
+        const float neg_de_lj_r =
+            has_lj ? (w_v * 24.0f * eps_ij * (2.0f * xi6_2 - xi6) * inv_r2) : 0.0f;
 
-        float dx = pxi - pxj;
-        float dy = pyi - pyj;
-        float dz = pzi - pzj;
-        dx -= bx * nearbyintf(dx * inv_bx);
-        dy -= by * nearbyintf(dy * inv_by);
-        dz -= bz * nearbyintf(dz * inv_bz);
-        const float r2_raw = dx * dx + dy * dy + dz * dz;
+        const float qq = cqi * cqj;
+        float e_c = 0.0f;
+        float neg_de_c_r = 0.0f;
 
-        // Preserves _stamp_excl_bitmasks_gpu upper-triangular self-tile invariant (i < j)
-        // and gates all interactions (including excluded erf terms) by r2_raw < cut_sq.
-        const bool geom_ok = (!is_diag) || (t < j_lane);
-        const bool is_full = ((ef_mask >> j_lane) & 1u) != 0u;
-        const bool is_14 = ((e14_mask >> j_lane) & 1u) != 0u;
-        const bool in_cut = r2_raw < cut_sq;
-        const bool active_pair = (mi != 0) && geom_ok && in_cut && (kKeepExcl || !is_full);
-
-        if (__ballot_sync(kFullMask, active_pair) == 0u) {
-          continue;
-        }
-
-        float dfx = 0.0f;
-        float dfy = 0.0f;
-        float dfz = 0.0f;
-        if (active_pair) {
-          const float w_v = is_full ? 0.0f : (is_14 ? scale_14_vdw : 1.0f);
-          const float w_e = is_full ? 0.0f : (is_14 ? scale_14_elec : 1.0f);
-
-          const float r2 = r2_raw + 1e-12f;
-          const float inv_r = rsqrtf(r2);
-          const float dist = r2 * inv_r;
-          const float inv_r2 = inv_r * inv_r;
-
-          const float sig_ij = kIsGeom ? (sigi * sigj) : (sigi + sigj);
-          const float eps_ij = sq_ei * sq_ej;
-          const bool has_lj = (sig_ij > 0.0f) && (eps_ij > 0.0f);
-          const float sr = has_lj ? fminf(sig_ij * inv_r, 10.0f) : 0.0f;
-          const float sr2 = sr * sr;
-          const float xi6 = sr2 * sr2 * sr2;
-          const float xi6_2 = xi6 * xi6;
-          float e_lj = 0.0f;
-          if constexpr (kComputeEnergy) {
-            e_lj = has_lj ? (w_v * 4.0f * eps_ij * (xi6_2 - xi6)) : 0.0f;
-          }
-          const float neg_de_lj_r =
-              has_lj ? (w_v * 24.0f * eps_ij * (2.0f * xi6_2 - xi6) * inv_r2) : 0.0f;
-
-          const float qq = cqi * cqj;
-          float e_c = 0.0f;
-          float neg_de_c_r = 0.0f;
-
-          if constexpr (kElecMode == ElecMode::kEwald) {
-            const float ar = pme_alpha * dist;
-            const float ex_t = __expf(-ar * ar);
-            const float t_erfc = 1.0f / (1.0f + 0.3275911f * ar);
-            float poly = 1.061405429f;
-            poly = fmaf(t_erfc, poly, -1.453152027f);
-            poly = fmaf(t_erfc, poly, 1.421413741f);
-            poly = fmaf(t_erfc, poly, -0.284496736f);
-            poly = fmaf(t_erfc, poly, 0.254829592f);
-            const float erfc_v = t_erfc * poly * ex_t;
-            if constexpr (kIncludeExclErf) {
-              const float ew = (w_e - 1.0f) + erfc_v;
-              const float ec_tmp = qq * ew * inv_r;
-              if constexpr (kComputeEnergy) {
-                e_c = ec_tmp;
-              }
-              neg_de_c_r = (ec_tmp + qq * a_twopi * ex_t) * inv_r2;
-            } else {
-              const float ec_tmp = qq * w_e * erfc_v * inv_r;
-              if constexpr (kComputeEnergy) {
-                e_c = ec_tmp;
-              }
-              neg_de_c_r = (ec_tmp + qq * w_e * a_twopi * ex_t) * inv_r2;
-            }
-          } else if constexpr (kElecMode == ElecMode::kProlateP1) {
-            const float y = fmaxf(1.0f - r2_raw * inv_cut_sq, 0.0f);
-            float p_val = kProlateB6;
-            p_val = fmaf(y, p_val, kProlateB5);
-            p_val = fmaf(y, p_val, kProlateB4);
-            p_val = fmaf(y, p_val, kProlateB3);
-            p_val = fmaf(y, p_val, kProlateB2);
-            p_val = fmaf(y, p_val, kProlateB1);
-            p_val = fmaf(y, p_val, kProlateB0);
-
-            float dp_dy = 6.0f * kProlateB6;
-            dp_dy = fmaf(y, dp_dy, 5.0f * kProlateB5);
-            dp_dy = fmaf(y, dp_dy, 4.0f * kProlateB4);
-            dp_dy = fmaf(y, dp_dy, 3.0f * kProlateB3);
-            dp_dy = fmaf(y, dp_dy, 2.0f * kProlateB2);
-            dp_dy = fmaf(y, dp_dy, 1.0f * kProlateB1);
-
-            const float inv_r3 = inv_r * inv_r2;
-            if constexpr (kIncludeExclErf) {
-              if constexpr (kComputeEnergy) {
-                e_c = qq * (w_e * inv_r - inv_rc * p_val);
-              }
-              neg_de_c_r = qq * (w_e * inv_r3 - two_inv_rc3 * dp_dy);
-            } else {
-              if constexpr (kComputeEnergy) {
-                e_c = qq * w_e * (inv_r - inv_rc * p_val);
-              }
-              neg_de_c_r = qq * w_e * (inv_r3 - two_inv_rc3 * dp_dy);
-            }
-          } else if constexpr (kElecMode == ElecMode::kReactionField) {
-            const bool vc = dist >= 1e-4f;
+        if constexpr (kElecMode == ElecMode::kEwald) {
+          const float ar = pme_alpha * dist;
+          const float ex_t = __expf(-ar * ar);
+          const float t_erfc = 1.0f / (1.0f + 0.3275911f * ar);
+          float poly = 1.061405429f;
+          poly = fmaf(t_erfc, poly, -1.453152027f);
+          poly = fmaf(t_erfc, poly, 1.421413741f);
+          poly = fmaf(t_erfc, poly, -0.284496736f);
+          poly = fmaf(t_erfc, poly, 0.254829592f);
+          const float erfc_v = t_erfc * poly * ex_t;
+          if constexpr (kIncludeExclErf) {
+            const float ew = (w_e - 1.0f) + erfc_v;
+            const float ec_tmp = qq * ew * inv_r;
             if constexpr (kComputeEnergy) {
-              e_c = vc ? (qq * w_e * (inv_r + k_rf * r2_raw - c_rf)) : 0.0f;
+              e_c = ec_tmp;
             }
-            const float de_c = vc ? (qq * w_e * (2.0f * k_rf * dist - inv_r2)) : 0.0f;
-            neg_de_c_r = -de_c * inv_r;
+            neg_de_c_r = (ec_tmp + qq * a_twopi * ex_t) * inv_r2;
           } else {
-            const bool vc = dist >= 1e-4f;
+            const float ec_tmp = qq * w_e * erfc_v * inv_r;
             if constexpr (kComputeEnergy) {
-              e_c = vc ? (qq * w_e * inv_r) : 0.0f;
+              e_c = ec_tmp;
             }
-            neg_de_c_r = vc ? (qq * w_e * inv_r2 * inv_r) : 0.0f;
+            neg_de_c_r = (ec_tmp + qq * w_e * a_twopi * ex_t) * inv_r2;
           }
+        } else if constexpr (kElecMode == ElecMode::kProlateP1) {
+          const float y = fmaxf(1.0f - r2_raw * inv_cut_sq, 0.0f);
+          float p_val = kProlateB6;
+          p_val = fmaf(y, p_val, kProlateB5);
+          p_val = fmaf(y, p_val, kProlateB4);
+          p_val = fmaf(y, p_val, kProlateB3);
+          p_val = fmaf(y, p_val, kProlateB2);
+          p_val = fmaf(y, p_val, kProlateB1);
+          p_val = fmaf(y, p_val, kProlateB0);
 
+          float dp_dy = 6.0f * kProlateB6;
+          dp_dy = fmaf(y, dp_dy, 5.0f * kProlateB5);
+          dp_dy = fmaf(y, dp_dy, 4.0f * kProlateB4);
+          dp_dy = fmaf(y, dp_dy, 3.0f * kProlateB3);
+          dp_dy = fmaf(y, dp_dy, 2.0f * kProlateB2);
+          dp_dy = fmaf(y, dp_dy, 1.0f * kProlateB1);
+
+          const float inv_r3 = inv_r * inv_r2;
+          if constexpr (kIncludeExclErf) {
+            if constexpr (kComputeEnergy) {
+              e_c = qq * (w_e * inv_r - inv_rc * p_val);
+            }
+            neg_de_c_r = qq * (w_e * inv_r3 - two_inv_rc3 * dp_dy);
+          } else {
+            if constexpr (kComputeEnergy) {
+              e_c = qq * w_e * (inv_r - inv_rc * p_val);
+            }
+            neg_de_c_r = qq * w_e * (inv_r3 - two_inv_rc3 * dp_dy);
+          }
+        } else if constexpr (kElecMode == ElecMode::kReactionField) {
+          const bool vc = dist >= 1e-4f;
+          if constexpr (kComputeEnergy) {
+            e_c = vc ? (qq * w_e * (inv_r + k_rf * r2_raw - c_rf)) : 0.0f;
+          }
+          const float de_c = vc ? (qq * w_e * (2.0f * k_rf * dist - inv_r2)) : 0.0f;
+          neg_de_c_r = -de_c * inv_r;
+        } else {
+          const bool vc = dist >= 1e-4f;
+          if constexpr (kComputeEnergy) {
+            e_c = vc ? (qq * w_e * inv_r) : 0.0f;
+          }
+          neg_de_c_r = vc ? (qq * w_e * inv_r2 * inv_r) : 0.0f;
+        }
+
+        if (act) {
           const float f_sc = neg_de_lj_r + neg_de_c_r;
-          dfx = f_sc * dx;
-          dfy = f_sc * dy;
-          dfz = f_sc * dz;
-          fxi += dfx;
-          fyi += dfy;
-          fzi += dfz;
+          const float fx = f_sc * dx;
+          const float fy = f_sc * dy;
+          const float fz = f_sc * dz;
+          fxi += fx;
+          fyi += fy;
+          fzi += fz;
+          fxj -= fx;
+          fyj -= fy;
+          fzj -= fz;
           if constexpr (kComputeEnergy) {
             e_acc += e_lj + e_c;
           }
         }
-
-        float sfx = dfx;
-        float sfy = dfy;
-        float sfz = dfz;
-#pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1) {
-          sfx += __shfl_xor_sync(kFullMask, sfx, offset);
-          sfy += __shfl_xor_sync(kFullMask, sfy, offset);
-          sfz += __shfl_xor_sync(kFullMask, sfz, offset);
-        }
-        if (t == j_lane) {
-          fxj -= sfx;
-          fyj -= sfy;
-          fzj -= sfz;
-        }
       }
+
+      pxj = __shfl_sync(kFullMask, pxj, src_lane);
+      pyj = __shfl_sync(kFullMask, pyj, src_lane);
+      pzj = __shfl_sync(kFullMask, pzj, src_lane);
+      cqj = __shfl_sync(kFullMask, cqj, src_lane);
+      sigj = __shfl_sync(kFullMask, sigj, src_lane);
+      sq_ej = __shfl_sync(kFullMask, sq_ej, src_lane);
+      mj = __shfl_sync(kFullMask, mj, src_lane);
+      fxj = __shfl_sync(kFullMask, fxj, src_lane);
+      fyj = __shfl_sync(kFullMask, fyj, src_lane);
+      fzj = __shfl_sync(kFullMask, fzj, src_lane);
     }
 
     if (is_diag) {
       fxi += fxj;
       fyi += fyj;
       fzi += fzj;
-    } else if (mj_self != 0 && (fxj != 0.0f || fyj != 0.0f || fzj != 0.0f)) {
+    } else if (mj != 0 && (fxj != 0.0f || fyj != 0.0f || fzj != 0.0f)) {
       atomicAdd(&fx_out[f_base + oj], fxj);
       atomicAdd(&fy_out[f_base + oj], fyj);
       atomicAdd(&fz_out[f_base + oj], fzj);
