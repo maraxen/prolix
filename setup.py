@@ -53,7 +53,7 @@ def detect_nvcc_version(nvcc: str) -> tuple[int, int]:
 
 def filter_cuda_archs(nvcc_ver: tuple[int, int]) -> list[str]:
     """Filter target SM architectures by detected ``nvcc`` version."""
-    raw = os.environ.get("PROLIX_CUDA_ARCHS", "80;89;90;120").strip()
+    raw = os.environ.get("PROLIX_CUDA_ARCHS", "80;89;90;100;120").strip()
     requested = [tok.strip() for tok in re.split(r"[;,\s]+", raw) if tok.strip()]
     supported: list[str] = []
     for arch in requested:
@@ -61,7 +61,7 @@ def filter_cuda_archs(nvcc_ver: tuple[int, int]) -> list[str]:
             num = int(re.sub(r"\D+$", "", arch))
         except ValueError:
             continue
-        if num >= 120 and nvcc_ver < (12, 8):
+        if num >= 100 and nvcc_ver < (12, 8):
             continue
         if num >= 90 and nvcc_ver < (12, 0):
             continue

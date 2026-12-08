@@ -450,7 +450,7 @@ def test_setup_py_clean_skip_without_cuda(tmp_path, monkeypatch):
     monkeypatch.setattr(setup_mod, "find_nvcc", lambda: None)
     assert not setup_mod.cuda_build_requested()
     assert setup_mod.filter_cuda_archs((12, 0)) == ["80", "89", "90"]
-    assert setup_mod.filter_cuda_archs((12, 8)) == ["80", "89", "90", "120"]
+    assert setup_mod.filter_cuda_archs((12, 8)) == ["80", "89", "90", "100", "120"]
 
 
 @pytest.mark.skipif(
