@@ -350,6 +350,7 @@ def run_ensemble_benchmark(
     n_warmup: int,
     n_steps: int,
     nl_update_every: int,
+    include_fltflt: bool = False,
 ) -> dict[str, Any]:
     """Run clean EnsemblePlan benchmarks across single-precision points and mixed fltflt A/B."""
     single_results: dict[str, list[dict[str, Any]]] = {}
@@ -391,11 +392,12 @@ def run_ensemble_benchmark(
     mixed_batches = tuple(b for b in (1, 16, 32) if b in batch_sizes) or (batch_sizes[0],)
     mixed_ab: dict[str, dict[str, list[dict[str, Any]]]] = {}
     prev_acc = os.environ.get("PROLIX_BAOAB_ACCUMULATOR")
+    acc_modes = ("f64", "fltflt") if include_fltflt else ("f64",)
     try:
         for op_name in ("7a_ord3_54", "9a_ord3_60"):
             op = next(x for x in OPERATING_POINTS if x["name"] == op_name)
             mixed_ab[op_name] = {}
-            for acc_mode in ("f64", "fltflt"):
+            for acc_mode in acc_modes:
                 os.environ["PROLIX_BAOAB_ACCUMULATOR"] = acc_mode
                 clear_caches(clear_jax=True)
                 ks = _make_knob_surface(KnobSurface, NonbondedControls, op)
@@ -427,7 +429,10 @@ def run_ensemble_benchmark(
         else:
             os.environ["PROLIX_BAOAB_ACCUMULATOR"] = prev_acc
 
-    return {"single_operating_points": single_results, "mixed_accumulator_ab": mixed_ab}
+    res_out: dict[str, Any] = {"single_operating_points": single_results, "mixed_accumulator_ab": mixed_ab}
+    if not include_fltflt:
+        res_out["fltflt_skipped"] = "Gated behind --include-fltflt (Triton/XLA compile >15m observed in job 32285329)"
+    return res_out
 
 
 def _eval_ensemble_forces_morton(
@@ -925,6 +930,11 @@ def main() -> None:
     parser.add_argument("--nve-warmup", type=int, default=200)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--cpu-smoke", action="store_true")
+    parser.add_argument(
+        "--include-fltflt",
+        action="store_true",
+        help="Include PROLIX_BAOAB_ACCUMULATOR=fltflt A/B (slow XLA/Triton compile).",
+    )
     args = parser.parse_args()
 
     t_start = time.perf_counter()
@@ -970,6 +980,7 @@ def main() -> None:
             n_warmup=args.n_warmup,
             n_steps=args.n_steps,
             nl_update_every=args.nl_update_every,
+            include_fltflt=args.include_fltflt,
         )
 
     nve_res = None
