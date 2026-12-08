@@ -56,6 +56,17 @@ def _ns_per_day(ms_per_step: float, *, dt_fs: float = 2.0) -> float:
     return (86400.0 * dt_fs * 1.0e-6) / (ms_per_step * 1.0e-3)
 
 
+def _as_traj_list(res: Any) -> list[Any]:
+    """Normalize `EnsemblePlan.run` return value (`Trajectory` when B=1, `list[Trajectory]` when B>1)."""
+    return list(res) if isinstance(res, (list, tuple)) else [res]
+
+
+def _require(cond: bool, msg: str) -> None:
+    """Raise RuntimeError if an invariant fails (safe under `python -O`)."""
+    if not cond:
+        raise RuntimeError(msg)
+
+
 def _open_openmm_context(
     system: Any,
     integrator: Any,
@@ -82,7 +93,7 @@ def _open_openmm_context(
 
 
 def _load_openmm_dhfr_fixture() -> tuple[Any, np.ndarray, str]:
-    """Load the official 23,558-atom DHFR OpenMM System XML and PDB positions (pure OpenMM)."""
+    """Load the 23,558-atom DHFR OpenMM System normalized to 9 A PME (tol=5e-4, no switch/LRC) + PDB positions."""
     import openmm as mm
     from openmm import app
     from openmm import unit as _omm_unit
@@ -90,8 +101,17 @@ def _load_openmm_dhfr_fixture() -> tuple[Any, np.ndarray, str]:
     unit = cast("Any", _omm_unit)
     pdb = app.PDBFile(str(ROOT / "data" / "pdb" / "dhfr_jac_benchmark.pdb"))
     xml_path = ROOT / "data" / "pdb" / "dhfr_jac_benchmark_system.xml"
-    sys_xml = xml_path.read_text(encoding="utf-8")
-    sys_mm = mm.XmlSerializer.deserialize(sys_xml)
+    sys_mm = mm.XmlSerializer.deserialize(xml_path.read_text(encoding="utf-8"))
+    for f in sys_mm.getForces():
+        if isinstance(f, mm.NonbondedForce):
+            f.setCutoffDistance(0.9 * unit.nanometer)
+            f.setUseSwitchingFunction(False)
+            f.setUseDispersionCorrection(False)
+            f.setEwaldErrorTolerance(5e-4)
+            f.setPMEParameters(0.0, 0, 0, 0)
+        elif isinstance(f, mm.CMMotionRemover):
+            f.setFrequency(100)
+    sys_xml = mm.XmlSerializer.serialize(sys_mm)
     pos_nm = np.asarray(pdb.positions.value_in_unit(unit.nanometer), dtype=np.float64)
     return sys_mm, pos_nm, sys_xml
 
@@ -149,8 +169,8 @@ def run_mps_benchmark(
             precision="single",
             dt_fs=2.0,
             gamma_ps=1.0,
-            n_warmup=min(25, max(5, n_warmup // 2)),
-            n_steps=min(50, max(10, n_steps // 2)),
+            n_warmup=min(40, max(10, n_warmup)),
+            n_steps=min(100, max(20, n_steps)),
             use_mps_daemon=(B > 1),
             allow_opencl_fallback=False,
             allow_cpu_fallback=False,
@@ -276,12 +296,12 @@ def _time_one_ensemble_cell(
         "nonbonded_engine": "morton_tile_pairs",
         "precision": precision,
     }
-    w_trajs = plan.run(n_steps=n_warmup, seed=1, **run_kw)
+    w_trajs = _as_traj_list(plan.run(n_steps=n_warmup, seed=1, **run_kw))
     jax_mod.block_until_ready([t.positions for t in w_trajs])
     cold_compile_s = time.perf_counter() - t_c0
 
     t0 = time.perf_counter()
-    trajs = plan.run(n_steps=n_steps, seed=2, **run_kw)
+    trajs = _as_traj_list(plan.run(n_steps=n_steps, seed=2, **run_kw))
     jax_mod.block_until_ready([t.positions for t in trajs])
     ms_batch = ((time.perf_counter() - t0) / n_steps) * 1000.0
     ms_rep = ms_batch / float(B)
@@ -294,9 +314,10 @@ def _time_one_ensemble_cell(
         p = np.asarray(tr.positions)
         if not np.all(np.isfinite(p)):
             all_finite = False
-        disp_sq += float(np.sum((p[0] - pos0_ref) ** 2))
-    assert all_finite, f"Non-finite EnsemblePlan trajectory for B={B}, precision={precision}"
-    assert disp_sq > 0.0, f"Zero position displacement for B={B}, precision={precision}"
+        p_end = (p[-1] if p.ndim == 3 else p)[: pos0_ref.shape[0]]
+        disp_sq += float(np.sum((p_end - pos0_ref) ** 2))
+    _require(all_finite, f"Non-finite EnsemblePlan trajectory for B={B}, precision={precision}")
+    _require(disp_sq > 0.0, f"Zero position displacement for B={B}, precision={precision}")
     _ = jnp_mod.zeros((1,), dtype=jnp_mod.float32)
 
     return {
@@ -472,10 +493,6 @@ def _run_nve_drift_morton(
         precompute_dedup_excl_edges,
     )
     from prolix.physics.settle import (
-        TIP3P_RHH,
-        TIP3P_ROH,
-        _MASS_H,
-        _MASS_O,
         _pallas_baoab_post_soa,
         _pallas_baoab_pre_force_batch,
         build_baoab_soa_static_plan,
@@ -497,6 +514,8 @@ def _run_nve_drift_morton(
     n_real = int(entry["n_reals"][0])
     n_act = int(entry["n_act"])
     n_act_pad = int(entry["n_act_pad"])
+    pad_tail = n_act_pad - n_act
+    w_roh, w_rhh, w_mo, w_mh = entry["water_settle_params"]
     dt_akma = float(1.0 / AKMA_TIME_UNIT_FS)
     dt_b = jnp_mod.asarray([dt_akma], dtype=jnp_mod.float64)
     kT_b = jnp_mod.asarray([0.0], dtype=jnp_mod.float64)
@@ -510,6 +529,7 @@ def _run_nve_drift_morton(
     eps_b = jnp_mod.asarray(bun_f64.epsilons[:N], dtype=jnp_mod.float32)[None, :]
     wi_b = jnp_mod.asarray(bun_f64.water_indices, dtype=jnp_mod.int32)[None, :, :]
     wm_b = jnp_mod.asarray(bun_f64.water_mask, dtype=jnp_mod.bool_)[None, :]
+    n_waters_real = int(jnp_mod.sum(wm_b))
     has_cons = (
         getattr(bun_f64, "constraint_pairs", None) is not None
         and int(bun_f64.constraint_pairs.shape[0]) > 0
@@ -517,6 +537,7 @@ def _run_nve_drift_morton(
     cp_b = jnp_mod.asarray(bun_f64.constraint_pairs, dtype=jnp_mod.int32)[None, :, :] if has_cons else None
     cl_b = jnp_mod.asarray(bun_f64.constraint_lengths, dtype=jnp_mod.float64)[None, :] if has_cons else None
     cm_b = jnp_mod.asarray(bun_f64.constraint_mask, dtype=jnp_mod.int32)[None, :] if has_cons else None
+    n_solute_cons = int(jnp_mod.sum(cm_b)) if has_cons else 0
     soa_plan = build_baoab_soa_static_plan(
         1,
         N,
@@ -529,7 +550,7 @@ def _run_nve_drift_morton(
         constraint_lengths_b=cl_b,
         constraint_mask_b=cm_b,
         n_active_atoms=n_act,
-        n_active_waters=int(jnp_mod.sum(wm_b)),
+        n_active_waters=n_waters_real,
     )
     dedup_excl = precompute_dedup_excl_edges(
         getattr(bun_f64, "excl_dense_indices", None),
@@ -546,9 +567,20 @@ def _run_nve_drift_morton(
     mom0_b = jnp_mod.asarray(init_mom_akma[:N], dtype=jnp_mod.float64)[None, :, :]
     pos_dummy = jnp_mod.zeros((1, N, 3), dtype=jnp_mod.float64)
 
+    def _to_morton_pos(pos_b_arr: Any, tp_st: Any) -> Any:
+        p_ap = pos_b_arr[:, :n_act, :].astype(jnp_mod.float32)
+        if pad_tail > 0:
+            p_ap = jnp_mod.pad(p_ap, ((0, 0), (0, pad_tail), (0, 0)))
+        return jnp_mod.take_along_axis(p_ap, tp_st.perm[:, :, None], axis=1)
+
     @jax_mod.jit
     def _step_sample_chunk(px, py, pz, mx, my, mz, fx_m, fy_m, fz_m, tp_c):
-        inv_n = tp_c.inv_perm[:, :N]
+        pw = int(tp_c.inv_perm.shape[1])
+        inv_n = (
+            tp_c.inv_perm[:, :N]
+            if pw >= N
+            else jnp_mod.pad(tp_c.inv_perm, ((0, 0), (0, N - pw)))
+        )
 
         def _body(_i, carry):
             px_s, py_s, pz_s, mx_s, my_s, mz_s, fx_s, fy_s, fz_s = carry
@@ -566,10 +598,10 @@ def _run_nve_drift_morton(
                 dt_b,
                 kT_b,
                 0.0,
-                TIP3P_ROH,
-                TIP3P_RHH,
-                _MASS_O,
-                _MASS_H,
+                w_roh,
+                w_rhh,
+                w_mo,
+                w_mh,
                 True,
                 True,
                 interpret,
@@ -578,6 +610,7 @@ def _run_nve_drift_morton(
                 constraint_lengths=cl_b,
                 constraint_mask=cm_b,
                 n_active_atoms=n_act,
+                n_active_waters=n_waters_real,
                 f64_accumulators=True,
                 fuse_prev_post=False,
                 morton_inv_perm=inv_n,
@@ -598,8 +631,8 @@ def _run_nve_drift_morton(
                 inv_n,
                 n_act_pad,
                 dt_b,
-                _MASS_O,
-                _MASS_H,
+                w_mo,
+                w_mh,
                 interpret,
                 soa_plan,
                 f64_accumulators=True,
@@ -628,7 +661,7 @@ def _run_nve_drift_morton(
             is_triclinic=False,
             interpret=interpret,
         )
-        pos_m_new = jnp_mod.take_along_axis(pos_full.astype(jnp_mod.float32), tp_new.perm[:, :, None], axis=1)
+        pos_m_new = _to_morton_pos(pos_full, tp_new)
         pe_new, fx_m, fy_m, fz_m = eval_f(
             pos_m_new[:, :, 0].reshape(n_act_pad),
             pos_m_new[:, :, 1].reshape(n_act_pad),
@@ -648,7 +681,7 @@ def _run_nve_drift_morton(
     my = mom0_b[:, :, 1].reshape(N)
     mz = mom0_b[:, :, 2].reshape(N)
     tp_c = entry["tp0"]
-    pos_m0 = jnp_mod.take_along_axis(pos0_b.astype(jnp_mod.float32), tp_c.perm[:, :, None], axis=1)
+    pos_m0 = _to_morton_pos(pos0_b, tp_c)
     pe_c, fx_m, fy_m, fz_m = eval_f(
         pos_m0[:, :, 0].reshape(n_act_pad),
         pos_m0[:, :, 1].reshape(n_act_pad),
@@ -686,8 +719,8 @@ def _run_nve_drift_morton(
     etot_arr = np.asarray(etot_list, dtype=np.float64)
     pe_arr = np.asarray(pe_list, dtype=np.float64)
     t_arr = np.asarray(times_ns, dtype=np.float64)
-    assert np.all(np.isfinite(etot_arr)), f"Non-finite NVE energy for {op['name']}"
-    n_dof = 3 * n_real - 2 * int(bun_f64.n_waters) - 3
+    _require(bool(np.all(np.isfinite(etot_arr))), f"Non-finite NVE energy for {op['name']}")
+    n_dof = 3 * n_real - 3 * n_waters_real - n_solute_cons - 3
     per_dof = (etot_arr - etot_arr[0]) / float(max(n_dof, 1))
     return {
         "n_steps": int(n_samples * sample_every),
@@ -838,15 +871,29 @@ def run_nve_and_force_gate(
 
 def _run_cpu_smoke() -> dict[str, Any]:
     """Verify helper imports, OperatingPoint wiring, and KnobSurface cleanly on CPU without GPU."""
+    import openmm as mm
+    from openmm import unit as _omm_unit
+
+    unit = cast("Any", _omm_unit)
     jax_mod, jnp_mod, EnsemblePlan, KnobSurface, NonbondedControls, bun_f32, _bun_f64, _ = (
         _init_jax_and_dhfr_bundle()
     )
     sys_mm, pos_nm, _ = _load_openmm_dhfr_fixture()
-    assert sys_mm.getNumParticles() == int(bun_f32.n_atoms) == int(pos_nm.shape[0])
+    _require(sys_mm.getNumParticles() == int(bun_f32.n_atoms) == int(pos_nm.shape[0]), "Particle count mismatch")
+    nb_forces = [f for f in sys_mm.getForces() if isinstance(f, mm.NonbondedForce)]
+    _require(len(nb_forces) == 1, "Expected 1 NonbondedForce")
+    _require(abs(nb_forces[0].getCutoffDistance().value_in_unit(unit.nanometer) - 0.9) < 1e-6, "Cutoff != 0.9 nm")
+    _require(not nb_forces[0].getUseSwitchingFunction(), "Switching function should be disabled")
+    _require(abs(nb_forces[0].getEwaldErrorTolerance() - 5e-4) < 1e-8, "Ewald tol != 5e-4")
+    cmm_forces = [f for f in sys_mm.getForces() if isinstance(f, mm.CMMotionRemover)]
+    _require(len(cmm_forces) == 1, "Expected 1 CMMotionRemover")
+    _require(cmm_forces[0].getFrequency() == 100, "CMMotionRemover frequency != 100")
+    _require(_as_traj_list("single_traj") == ["single_traj"], "Single traj normalization failed")
+    _require(_as_traj_list(["t1", "t2"]) == ["t1", "t2"], "List traj normalization failed")
     ks = _make_knob_surface(KnobSurface, NonbondedControls, OPERATING_POINTS[2])
-    assert ks.nonbonded.pme_order == 3
-    assert tuple(ks.nonbonded.pme_grid_dims or ()) == (54, 54, 54)
-    assert abs(float(ks.nonbonded.cutoff_angstrom) - 7.0) < 1e-6
+    _require(ks.nonbonded.pme_order == 3, "pme_order != 3")
+    _require(tuple(ks.nonbonded.pme_grid_dims or ()) == (54, 54, 54), "pme_grid_dims != (54, 54, 54)")
+    _require(abs(float(ks.nonbonded.cutoff_angstrom) - 7.0) < 1e-6, "cutoff_angstrom != 7.0")
     _ = (EnsemblePlan, jnp_mod.zeros((1,), dtype=jnp_mod.float32))
     return {
         "schema_version": "lever4_ensemble_nve_mps_v1",
