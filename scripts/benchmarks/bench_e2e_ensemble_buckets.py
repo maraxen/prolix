@@ -1938,8 +1938,16 @@ def run_e2e_ensemble_pipeline_benchmarks(dhfr_bundle, quick: bool = False) -> di
                 for r in single_rows + mixed_rows:
                     r["openmm_cuda_mixed_ns_per_day"] = omm_mixed_ns
                     r["openmm_cuda_single_ns_per_day"] = omm_single_ns
-                    r["speedup_vs_openmm_cuda_mixed"] = r["aggregate_ns_per_day"] / max(omm_mixed_ns, 1e-9)
-                    r["speedup_vs_openmm_cuda_single"] = r["aggregate_ns_per_day"] / max(omm_single_ns, 1e-9)
+                    # Legacy keys record aggregate B-replica throughput vs single-replica (B=1) OpenMM CUDA.
+                    agg_sp_mixed = r["aggregate_ns_per_day"] / max(omm_mixed_ns, 1e-9)
+                    agg_sp_single = r["aggregate_ns_per_day"] / max(omm_single_ns, 1e-9)
+                    per_rep_ns = r.get("per_replica_ns_per_day", 0.0)
+                    r["speedup_vs_openmm_cuda_mixed"] = agg_sp_mixed
+                    r["speedup_vs_openmm_cuda_single"] = agg_sp_single
+                    r["agg_speedup_vs_openmm_b1_mixed"] = agg_sp_mixed
+                    r["agg_speedup_vs_openmm_b1_single"] = agg_sp_single
+                    r["per_replica_speedup_vs_openmm_b1_mixed"] = per_rep_ns / max(omm_mixed_ns, 1e-9)
+                    r["per_replica_speedup_vs_openmm_b1_single"] = per_rep_ns / max(omm_single_ns, 1e-9)
         omm_dhfr = omm_raw["systems"].get("dhfr_23558", {})
         if "mixed" in omm_dhfr and "single" in omm_dhfr:
             omm_mixed_ns = omm_dhfr["mixed"]["ns_per_day"]
@@ -1947,8 +1955,15 @@ def run_e2e_ensemble_pipeline_benchmarks(dhfr_bundle, quick: bool = False) -> di
             for r in screen_rows_single + screen_rows_mixed:
                 r["openmm_cuda_mixed_ns_per_day"] = omm_mixed_ns
                 r["openmm_cuda_single_ns_per_day"] = omm_single_ns
-                r["speedup_vs_openmm_cuda_mixed"] = r["aggregate_ns_per_day"] / max(omm_mixed_ns, 1e-9)
-                r["speedup_vs_openmm_cuda_single"] = r["aggregate_ns_per_day"] / max(omm_single_ns, 1e-9)
+                agg_sp_mixed = r["aggregate_ns_per_day"] / max(omm_mixed_ns, 1e-9)
+                agg_sp_single = r["aggregate_ns_per_day"] / max(omm_single_ns, 1e-9)
+                per_rep_ns = r.get("per_variant_ns_per_day", r.get("per_replica_ns_per_day", 0.0))
+                r["speedup_vs_openmm_cuda_mixed"] = agg_sp_mixed
+                r["speedup_vs_openmm_cuda_single"] = agg_sp_single
+                r["agg_speedup_vs_openmm_b1_mixed"] = agg_sp_mixed
+                r["agg_speedup_vs_openmm_b1_single"] = agg_sp_single
+                r["per_replica_speedup_vs_openmm_b1_mixed"] = per_rep_ns / max(omm_mixed_ns, 1e-9)
+                r["per_replica_speedup_vs_openmm_b1_single"] = per_rep_ns / max(omm_single_ns, 1e-9)
     results["openmm_cuda_comparison"] = omm_raw
     return results
 

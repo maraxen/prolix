@@ -55,6 +55,7 @@ from prolix.api.ensemble_plan import (
     EnsemblePlan,
     _encode_bundle_nl,
 )
+from prolix.openmm.units import IMPROPER_K_AKMA_TO_OMM
 from prolix.pallas_kernels import (
     _infer_first_pure_water_block,
     build_tile_pair_neighbor_list,
@@ -65,7 +66,6 @@ from prolix.physics.pme import (
     compute_openmm_pme_params,
     influence_function,
     snap_fft_dim,
-    spme_forces,
 )
 from prolix.physics.pme_pallas import gather_pallas, spread_charges_pallas
 from prolix.physics.settle import pallas_baoab_post_force, pallas_baoab_pre_force
@@ -273,7 +273,7 @@ def _build_openmm_explicit_system(
 ) -> tuple[Any, Any, str]:
     """Build an OpenMM System + positions + serialized XML matching a solvated MolecularBundle."""
     import openmm as mm
-    import openmm.unit as unit
+    from openmm import unit
 
     n_real = int(bundle.n_atoms)
     pos_A = np.asarray(bundle.positions[:n_real], dtype=np.float64)
@@ -348,7 +348,7 @@ def _build_openmm_explicit_system(
             angle_force.addAngle(i, j, m_a, th0, k_kj)
     sys_mm.addForce(angle_force)
 
-    # Periodic torsions
+    # Periodic torsions (proper dihedrals + periodic impropers) and harmonic impropers
     torsion_force = mm.PeriodicTorsionForce()
     d_idx = np.asarray(bundle.dihedral_idx, dtype=np.int32)
     d_par = np.asarray(bundle.dihedral_params, dtype=np.float64)
@@ -365,6 +365,58 @@ def _build_openmm_explicit_system(
             phase = float(d_par[k, 1])
             k_kj = float(d_par[k, 2]) * 4.184
             torsion_force.addTorsion(i, j, m_a, l_a, per, phase, k_kj)
+
+    if (
+        getattr(bundle, "improper_idx", None) is not None
+        and getattr(bundle, "improper_params", None) is not None
+        and getattr(bundle, "improper_mask", None) is not None
+    ):
+        imp_idx = np.asarray(bundle.improper_idx, dtype=np.int32)
+        imp_par = np.asarray(bundle.improper_params, dtype=np.float64)
+        imp_msk = np.asarray(bundle.improper_mask, dtype=bool)
+        active_imp = np.flatnonzero(imp_msk)
+        if active_imp.size > 0:
+            imp_is_harmonic = bool(
+                imp_par.shape[-1] == 2 or not bool(getattr(bundle, "improper_is_periodic", True))
+            )
+            if imp_is_harmonic:
+                # Prolix harmonic improper: E = k_prolix * (psi - psi0)^2 (kcal/mol)
+                # OpenMM CustomTorsionForce: E = 0.5 * k_omm * dtheta^2 (kJ/mol),
+                # so k_omm = k_prolix * IMPROPER_K_AKMA_TO_OMM (= 2 * 4.184 * k_prolix).
+                harm_imp_force = mm.CustomTorsionForce(
+                    "0.5*k*dtheta^2; dtheta = min(dtheta, 2*pi-dtheta); dtheta = abs(theta-theta0); pi=3.141592653589793"
+                )
+                harm_imp_force.addPerTorsionParameter("k")
+                harm_imp_force.addPerTorsionParameter("theta0")
+                n_added_harm = 0
+                for k in active_imp:
+                    i, j, m_a, l_a = (
+                        int(imp_idx[k, 0]),
+                        int(imp_idx[k, 1]),
+                        int(imp_idx[k, 2]),
+                        int(imp_idx[k, 3]),
+                    )
+                    if 0 <= i < n_real and 0 <= j < n_real and 0 <= m_a < n_real and 0 <= l_a < n_real:
+                        k_omm = float(imp_par[k, 0]) * IMPROPER_K_AKMA_TO_OMM
+                        phi0 = float(imp_par[k, 1])
+                        harm_imp_force.addTorsion(i, j, m_a, l_a, [k_omm, phi0])
+                        n_added_harm += 1
+                if n_added_harm > 0:
+                    sys_mm.addForce(harm_imp_force)
+            elif imp_par.ndim == 2 and imp_par.shape[-1] >= 3:
+                for k in active_imp:
+                    i, j, m_a, l_a = (
+                        int(imp_idx[k, 0]),
+                        int(imp_idx[k, 1]),
+                        int(imp_idx[k, 2]),
+                        int(imp_idx[k, 3]),
+                    )
+                    if 0 <= i < n_real and 0 <= j < n_real and 0 <= m_a < n_real and 0 <= l_a < n_real:
+                        per = int(round(float(imp_par[k, 0])))
+                        if per > 0:
+                            phase = float(imp_par[k, 1])
+                            k_kj = float(imp_par[k, 2]) * 4.184
+                            torsion_force.addTorsion(i, j, m_a, l_a, per, phase, k_kj)
     sys_mm.addForce(torsion_force)
 
     # NonbondedForce
@@ -433,7 +485,7 @@ def _time_openmm_cuda_single_and_mps(
 ) -> dict[str, Any]:
     """Run verified OpenMM CUDA (`single` and `mixed`) at B=1 and `CUDA + MPS` across `batch_sizes`."""
     import openmm as mm
-    import openmm.unit as unit
+    from openmm import unit
 
     out: dict[str, Any] = {}
     for prec in ("single", "mixed"):
@@ -1461,7 +1513,7 @@ def run_suite_c_congeneric_and_ragged(
         mps_rag_rep = mps_rag.get("ms_per_step_per_replica") if mps_rag else None
         print(
             f"  [Suite C2 Cross-Size Ragged B={B_rag}] Prolix={ms_rag_rep:.4f} ms/step/rep "
-            f"({_ns_per_day(ms_rag_rep):.1f} ns/day/rep)"
+            f"({_ns_per_day(ms_rag_batch):.1f} ns/day/rep, {_ns_per_day(ms_rag_rep):.1f} ns/day agg)"
             + (
                 f" vs OpenMM CUDA+MPS={mps_rag_rep:.4f} ms/step/rep (speedup={mps_rag_rep / ms_rag_rep:.2f}x)"
                 if mps_rag_rep
