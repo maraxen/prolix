@@ -177,13 +177,16 @@ def run_mps_benchmark(
         )
         ok = bool(res.get("ok", False))
         ms_rep = float(res.get("ms_per_step_per_replica") or 0.0) if ok else None
+        ns_agg = _ns_per_day(ms_rep, dt_fs=2.0) if ms_rep else None
+        ns_per_rep = (ns_agg / float(B)) if ns_agg is not None else None
         out["mps_replicas"].append(
             {
                 "B": B,
                 "ok": ok,
+                "ms_per_step_batch": (ms_rep * float(B)) if ms_rep else None,
                 "ms_per_step_per_replica": ms_rep,
-                "ns_per_day_per_rep": _ns_per_day(ms_rep, dt_fs=2.0) if ms_rep else None,
-                "ns_per_day_agg": (_ns_per_day(ms_rep, dt_fs=2.0) * B) if ms_rep else None,
+                "ns_per_day_per_rep": ns_per_rep,
+                "ns_per_day_agg": ns_agg,
                 "total_vram_mb": res.get("total_gpu_memory_mb") if ok else None,
                 "vram_mb_per_replica": res.get("memory_mb_per_replica") if ok else None,
                 "error": None if ok else res.get("error"),
@@ -326,8 +329,8 @@ def _time_one_ensemble_cell(
         "n_steps": n_steps,
         "ms_per_step_batch": float(ms_batch),
         "ms_per_step_per_replica": float(ms_rep),
-        "ns_per_day_per_rep": float(_ns_per_day(ms_rep, dt_fs=2.0)),
-        "ns_per_day_agg": float(_ns_per_day(ms_rep, dt_fs=2.0) * B),
+        "ns_per_day_per_rep": float(_ns_per_day(ms_batch, dt_fs=2.0)),
+        "ns_per_day_agg": float(_ns_per_day(ms_rep, dt_fs=2.0)),
         "cold_compile_s": float(cold_compile_s),
         "live_vram_mb": float(mem["bytes_in_use_mb"]),
         "peak_vram_mb": float(mem["peak_bytes_in_use_mb"]),
@@ -383,7 +386,8 @@ def run_ensemble_benchmark(
             rows.append(row)
             print(
                 f"  [Ensemble {name:<11s} single] B={B:<3d} | {row['ms_per_step_batch']:.4f} ms/batch "
-                f"({row['ms_per_step_per_replica']:.4f} ms/rep, {row['ns_per_day_per_rep']:.1f} ns/d/rep) | "
+                f"({row['ms_per_step_per_replica']:.4f} ms/rep, {row['ns_per_day_per_rep']:.1f} ns/d/rep, "
+                f"{row['ns_per_day_agg']:.1f} ns/d agg) | "
                 f"live={row['live_vram_mb']:.0f}MB marg={row['marginal_vram_mb_per_rep']:.1f}MB/rep",
                 flush=True,
             )
@@ -905,6 +909,10 @@ def _run_cpu_smoke() -> dict[str, Any]:
     _require(ks.nonbonded.pme_order == 3, "pme_order != 3")
     _require(tuple(ks.nonbonded.pme_grid_dims or ()) == (54, 54, 54), "pme_grid_dims != (54, 54, 54)")
     _require(abs(float(ks.nonbonded.cutoff_angstrom) - 7.0) < 1e-6, "cutoff_angstrom != 7.0")
+    _agg_chk = _ns_per_day(0.1, dt_fs=2.0)
+    _rep_chk = _ns_per_day(0.1 * 64.0, dt_fs=2.0)
+    _require(abs(_agg_chk - 1728.0) < 1e-6, f"Bad agg ns/day: {_agg_chk}")
+    _require(abs(_rep_chk * 64.0 - _agg_chk) < 1e-6, f"Bad per-rep ns/day: {_rep_chk}")
     _ = (EnsemblePlan, jnp_mod.zeros((1,), dtype=jnp_mod.float32))
     return {
         "schema_version": "lever4_ensemble_nve_mps_v1",
