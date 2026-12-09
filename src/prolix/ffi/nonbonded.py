@@ -32,6 +32,10 @@ FLAG_HAS_CHUNK_MASK: int = 1 << 5
 FLAG_HAS_LJPME: int = 1 << 6
 FLAG_INC_LJPME_EX: int = 1 << 7
 
+# pair_chunk_mask bit layout: bits 0..3 = 8-atom j-quarter active flags, bit 4 = any exclusion.
+CHUNK_MASK_QUARTER_BITS: int = 0xF
+CHUNK_MASK_HAS_EXCL: int = 1 << 4
+
 _FFI_LOCK = threading.Lock()
 _FFI_STATE: dict[str, Any] = {
     "so_path": None,

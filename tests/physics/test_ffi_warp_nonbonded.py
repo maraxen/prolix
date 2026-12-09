@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -19,7 +20,6 @@ from prolix.constants import COULOMB_CONSTANT
 from prolix.export import export_context
 from prolix.ffi import (
     ELEC_MODE_EWALD,
-    ELEC_MODE_PROLATE_P1,
     FLAG_COMPUTE_ENERGY,
     FLAG_INCLUDE_EXCL_ERF,
     FLAG_UNIT_LAM,
@@ -29,6 +29,7 @@ from prolix.ffi import (
     ffi_last_error,
     ffi_nonbonded_tile_pairs_fwd,
 )
+from prolix.ffi.nonbonded import CHUNK_MASK_HAS_EXCL, CHUNK_MASK_QUARTER_BITS
 from prolix.physics.pallas_tile_pairs import (
     pallas_bonded_and_tile_pairs_fused,
     pallas_build_morton_tile_pairs_gpu,
@@ -154,7 +155,8 @@ def test_ffi_leaf_has_zero_prolix_imports():
     """prolix.ffi must remain a strict zero-prolix-dependency leaf module."""
     script_path = _REPO_ROOT / "scripts" / "ci" / "import_graph.py"
     spec = importlib.util.spec_from_file_location("prolix_import_graph_test", script_path)
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     graph = mod.build(_REPO_ROOT / "src" / "prolix")
@@ -370,6 +372,76 @@ def test_export_context_zero_custom_call_with_ffi_enabled(monkeypatch):
         assert not leaked, f"{label} leaked backend markers: {leaked}"
 
 
+def test_pair_chunk_mask_bit4_has_excl_packing():
+    """Bit 4 (0x10) of pair_chunk_mask is 1 iff any ef_bits/e14_bits is nonzero; bits 0..3 stay intact."""
+    pos_m, tp_state, box, bonded = _make_tile_pair_fixture(n_atoms=100, box_len=36.0, seed=314)
+    assert tp_state.pair_chunk_mask is not None
+    cm = np.asarray(tp_state.pair_chunk_mask[0], dtype=np.int32)
+    nv = int(tp_state.n_valid_pairs[0])
+    assert nv > 0
+
+    ef = np.asarray(tp_state.excl_full_bits[0], dtype=np.int32)
+    e14 = np.asarray(tp_state.excl_14_bits[0], dtype=np.int32)
+    expected_has_excl = np.any((ef | e14) != 0, axis=-1)
+
+    valid_idx = np.arange(cm.shape[0]) < nv
+    bit4_set = (cm & CHUNK_MASK_HAS_EXCL) != 0
+    np.testing.assert_array_equal(bit4_set, valid_idx & expected_has_excl)
+    # Invalid slots must remain 0 across all bits.
+    np.testing.assert_array_equal(cm[~valid_idx], 0)
+    # Multi-tile system should have BOTH exclusion-bearing (bit 4 = 1) and exclusion-free (bit 4 = 0) valid pairs.
+    assert np.any(bit4_set[:nv]), "Expected at least one exclusion-bearing tile pair"
+    assert np.any(~bit4_set[:nv]), "Expected at least one exclusion-free tile pair"
+    # No unexpected bits above bit 4.
+    assert np.all((cm & ~(CHUNK_MASK_QUARTER_BITS | CHUNK_MASK_HAS_EXCL)) == 0)
+
+    # Energy and forces with packed pair_chunk_mask must match pair_chunk_mask=None.
+    kw: dict[str, Any] = {
+        "n_act": tp_state.n_act,
+        "pme_alpha": 0.34,
+        "cutoff": 9.0,
+        "coulomb_constant": COULOMB_CONSTANT,
+        "include_pme_excl_erf": True,
+        "return_forces": True,
+    }
+    e_cm, f_cm = pallas_bonded_and_tile_pairs_fused(
+        pos_m,
+        tp_state.q_m,
+        tp_state.sig_m,
+        tp_state.eps_m,
+        tp_state.mask_m,
+        tp_state.inv_perm,
+        tp_state.pair_ti,
+        tp_state.pair_tj,
+        tp_state.excl_full_bits,
+        tp_state.excl_14_bits,
+        tp_state.n_valid_pairs,
+        box,
+        bonded,
+        pair_chunk_mask=tp_state.pair_chunk_mask,
+        **kw,
+    )
+    e_none, f_none = pallas_bonded_and_tile_pairs_fused(
+        pos_m,
+        tp_state.q_m,
+        tp_state.sig_m,
+        tp_state.eps_m,
+        tp_state.mask_m,
+        tp_state.inv_perm,
+        tp_state.pair_ti,
+        tp_state.pair_tj,
+        tp_state.excl_full_bits,
+        tp_state.excl_14_bits,
+        tp_state.n_valid_pairs,
+        box,
+        bonded,
+        pair_chunk_mask=None,
+        **kw,
+    )
+    np.testing.assert_allclose(np.asarray(e_cm), np.asarray(e_none), rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(f_cm), np.asarray(f_none), rtol=1e-6, atol=1e-6)
+
+
 def test_setup_py_clean_skip_without_cuda(tmp_path, monkeypatch):
     """setup.py build_ext must skip cleanly when PROLIX_BUILD_CUDA=0 or nvcc is absent."""
     has_setuptools = importlib.util.find_spec("setuptools") is not None
@@ -377,7 +449,7 @@ def test_setup_py_clean_skip_without_cuda(tmp_path, monkeypatch):
     env["PROLIX_BUILD_CUDA"] = "0"
 
     if has_setuptools:
-        res = subprocess.run(
+        res = subprocess.run(  # noqa: S603
             [
                 sys.executable,
                 str(_REPO_ROOT / "setup.py"),
@@ -411,7 +483,7 @@ def test_setup_py_clean_skip_without_cuda(tmp_path, monkeypatch):
             "    def __init__(self, *a, **kw): self.extensions = []\n"
         )
         env["PYTHONPATH"] = str(stub_dir)
-        res = subprocess.run(
+        res = subprocess.run(  # noqa: S603
             [sys.executable, str(_REPO_ROOT / "setup.py"), "build_ext"],
             cwd=str(_REPO_ROOT),
             env=env,
@@ -427,20 +499,21 @@ def test_setup_py_clean_skip_without_cuda(tmp_path, monkeypatch):
     if has_setuptools:
         import setuptools as _real_setuptools
 
-        monkeypatch.setattr(_real_setuptools, "setup", lambda **kw: None)
+        monkeypatch.setattr(_real_setuptools, "setup", lambda **_kw: None)
     else:
         fake_setuptools = types.ModuleType("setuptools")
-        fake_setuptools.Extension = lambda name, sources: None  # type: ignore[attr-defined]
-        fake_setuptools.setup = lambda **kw: None  # type: ignore[attr-defined]
+        fake_setuptools.__dict__["Extension"] = lambda _name, _sources: None
+        fake_setuptools.__dict__["setup"] = lambda **_kw: None
         fake_cmd = types.ModuleType("setuptools.command")
         fake_build_ext = types.ModuleType("setuptools.command.build_ext")
-        fake_build_ext.build_ext = object  # type: ignore[attr-defined]
+        fake_build_ext.__dict__["build_ext"] = object
         monkeypatch.setitem(sys.modules, "setuptools", fake_setuptools)
         monkeypatch.setitem(sys.modules, "setuptools.command", fake_cmd)
         monkeypatch.setitem(sys.modules, "setuptools.command.build_ext", fake_build_ext)
 
     spec = importlib.util.spec_from_file_location("prolix_setup", _REPO_ROOT / "setup.py")
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     setup_mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(setup_mod)
 
@@ -472,16 +545,16 @@ def test_gpu_ffi_parity_ewald_and_prolate_p1(
 ):
     """GPU < 1e-5 energy & force parity vs Pallas reference for Ewald and Prolate P=1."""
     pos_m, tp_state, box, bonded = _make_tile_pair_fixture(n_atoms=72, box_len=32.0, seed=123)
-    kw = dict(
-        n_act=tp_state.n_act,
-        pme_alpha=pme_alpha,
-        cutoff=9.0,
-        coulomb_constant=COULOMB_CONSTANT,
-        include_pme_excl_erf=include_pme_excl_erf,
-        lj_combining_rule=comb_rule,
-        electrostatic_splitting=splitting,
-        return_forces=True,
-    )
+    kw: dict[str, Any] = {
+        "n_act": tp_state.n_act,
+        "pme_alpha": pme_alpha,
+        "cutoff": 9.0,
+        "coulomb_constant": COULOMB_CONSTANT,
+        "include_pme_excl_erf": include_pme_excl_erf,
+        "lj_combining_rule": comb_rule,
+        "electrostatic_splitting": splitting,
+        "return_forces": True,
+    }
 
     monkeypatch.setenv("PROLIX_FFI_NONBONDED", "0")
     e_ref, f_ref = pallas_bonded_and_tile_pairs_fused(
@@ -533,14 +606,14 @@ def test_gpu_self_tile_exclusion_invariance(monkeypatch, include_pme_excl_erf: b
     pos_m, tp_state, box, bonded = _make_tile_pair_fixture(
         n_atoms=24, box_len=28.0, seed=77, self_tile_only=True
     )
-    kw = dict(
-        n_act=tp_state.n_act,
-        pme_alpha=0.34,
-        cutoff=9.0,
-        coulomb_constant=COULOMB_CONSTANT,
-        include_pme_excl_erf=include_pme_excl_erf,
-        return_forces=True,
-    )
+    kw: dict[str, Any] = {
+        "n_act": tp_state.n_act,
+        "pme_alpha": 0.34,
+        "cutoff": 9.0,
+        "coulomb_constant": COULOMB_CONSTANT,
+        "include_pme_excl_erf": include_pme_excl_erf,
+        "return_forces": True,
+    }
     monkeypatch.setenv("PROLIX_FFI_NONBONDED", "0")
     e_ref, f_ref = pallas_bonded_and_tile_pairs_fused(
         pos_m,
@@ -641,9 +714,11 @@ def test_gpu_ffi_loaded_when_env_enabled():
 )
 @pytest.mark.parametrize("cmask_bits", [0x1, 0x5, 0xA, 0xF, 0x0])
 def test_gpu_ffi_chunk_mask_parity(monkeypatch, cmask_bits: int):
-    """Partial pair_chunk_mask octant masks match Pallas reference to < 1e-5."""
+    """Partial pair_chunk_mask quarter masks (with packed bit-4 has_excl) match Pallas to < 1e-5."""
     pos_m, tp_state, box, bonded = _make_tile_pair_fixture(n_atoms=72, box_len=32.0, seed=105)
-    cmask = jnp.full(tp_state.pair_ti.shape, cmask_bits, dtype=jnp.int32)
+    assert tp_state.pair_chunk_mask is not None
+    excl_flag = tp_state.pair_chunk_mask & jnp.int32(CHUNK_MASK_HAS_EXCL)
+    cmask = jnp.full(tp_state.pair_ti.shape, cmask_bits, dtype=jnp.int32) | excl_flag
 
     monkeypatch.setenv("PROLIX_FFI_NONBONDED", "0")
     e_ref, f_ref = pallas_bonded_and_tile_pairs_fused(
@@ -695,6 +770,133 @@ def test_gpu_ffi_chunk_mask_parity(monkeypatch, cmask_bits: int):
 
     np.testing.assert_allclose(np.asarray(e_ffi), np.asarray(e_ref), rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(np.asarray(f_ffi), np.asarray(f_ref), rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.skipif(
+    jax.default_backend() != "gpu" or not ffi_available(),
+    reason="Requires CUDA GPU and built _prolix_ffi_cuda extension",
+)
+@pytest.mark.parametrize(
+    ("splitting", "pme_alpha", "rf_dielectric"),
+    [
+        ("ewald", 0.34, None),
+        ("prolate_p1", 0.0, None),
+        ("ewald", 0.0, 78.3),
+        ("ewald", 0.0, None),
+    ],
+)
+@pytest.mark.parametrize("small_box", [False, True])
+def test_gpu_ffi_built_cmask_mic_and_zero_lj_parity(
+    monkeypatch,
+    splitting: str,
+    pme_alpha: float,
+    rf_dielectric: float | None,
+    small_box: bool,
+):
+    """Verify B1 bit-4 skipping, B2 MIC pre-shift & fallback, zero-eps H atoms, and all 4 elec modes."""
+    box_len = 16.0 if small_box else 34.0
+    cutoff = 6.5 if small_box else 9.0
+    rng = np.random.default_rng(707 if small_box else 708)
+    n_atoms = 96
+    # Place atoms across full [0, box_len) including near periodic faces (0 and box_len)
+    # and add multi-box unwrapped offsets to stress both integer MIC pre-shift and nearbyintf fallback.
+    pts = rng.uniform(0.0, box_len, size=(n_atoms, 3)).astype(np.float32)
+    pts[::7, 0] += box_len  # unwrapped +1 box
+    pts[::11, 1] -= 2.0 * box_len  # unwrapped -2 boxes
+    q_np = rng.uniform(-0.8, 0.8, size=n_atoms).astype(np.float32)
+    q_np -= np.mean(q_np)
+    sig_np = rng.uniform(2.5, 3.5, size=n_atoms).astype(np.float32)
+    eps_np = rng.uniform(0.05, 0.20, size=n_atoms).astype(np.float32)
+    # Two-thirds zero-eps atoms (water-H-like) to exercise warp-level has_lj skipping.
+    eps_np[1::3] = 0.0
+    eps_np[2::3] = 0.0
+
+    pos = jnp.asarray(pts)
+    q = jnp.asarray(q_np)
+    sig = jnp.asarray(sig_np)
+    eps = jnp.asarray(eps_np)
+    mask = jnp.ones((n_atoms,), dtype=jnp.bool_)
+    box = jnp.asarray([box_len, box_len * 1.05, box_len * 0.95], dtype=jnp.float32)
+
+    excl_idx = np.full((n_atoms, 4), -1, dtype=np.int32)
+    excl_vdw = np.zeros((n_atoms, 4), dtype=np.float32)
+    excl_elec = np.zeros((n_atoms, 4), dtype=np.float32)
+    for i in range(0, 24, 3):
+        excl_idx[i, 0] = i + 1
+        excl_idx[i + 1, 0] = i
+        excl_idx[i, 1] = i + 2
+        excl_idx[i + 2, 0] = i
+        excl_idx[i + 1, 1] = i + 2
+        excl_idx[i + 2, 1] = i + 1
+        excl_vdw[i + 1, 1] = 0.5
+        excl_elec[i + 1, 1] = 1.0 / 1.2
+        excl_vdw[i + 2, 1] = 0.5
+        excl_elec[i + 2, 1] = 1.0 / 1.2
+
+    dedup = precompute_dedup_excl_edges(excl_idx, excl_vdw, excl_elec, n_atoms)
+    tp_state = pallas_build_morton_tile_pairs_gpu(
+        pos,
+        q,
+        sig,
+        eps,
+        mask,
+        box,
+        dedup,
+        n_act=n_atoms,
+        max_pairs=32,
+        cutoff=cutoff,
+        skin=1.5,
+    )
+    pos_m = jnp.take_along_axis(pos[None, ...], tp_state.perm[:, :, None], axis=1)
+    bonded = prepare_fused_bonded_buffers(1)
+
+    kw: dict[str, Any] = {
+        "n_act": tp_state.n_act,
+        "pme_alpha": pme_alpha,
+        "cutoff": cutoff,
+        "coulomb_constant": COULOMB_CONSTANT,
+        "rf_dielectric": rf_dielectric,
+        "include_pme_excl_erf": (splitting == "prolate_p1" or pme_alpha > 0.0),
+        "electrostatic_splitting": splitting,
+        "pair_chunk_mask": tp_state.pair_chunk_mask,
+        "return_forces": True,
+    }
+    monkeypatch.setenv("PROLIX_FFI_NONBONDED", "0")
+    e_ref, f_ref = pallas_bonded_and_tile_pairs_fused(
+        pos_m,
+        tp_state.q_m,
+        tp_state.sig_m,
+        tp_state.eps_m,
+        tp_state.mask_m,
+        tp_state.inv_perm,
+        tp_state.pair_ti,
+        tp_state.pair_tj,
+        tp_state.excl_full_bits,
+        tp_state.excl_14_bits,
+        tp_state.n_valid_pairs,
+        box,
+        bonded,
+        **kw,
+    )
+    monkeypatch.setenv("PROLIX_FFI_NONBONDED", "1")
+    e_ffi, f_ffi = pallas_bonded_and_tile_pairs_fused(
+        pos_m,
+        tp_state.q_m,
+        tp_state.sig_m,
+        tp_state.eps_m,
+        tp_state.mask_m,
+        tp_state.inv_perm,
+        tp_state.pair_ti,
+        tp_state.pair_tj,
+        tp_state.excl_full_bits,
+        tp_state.excl_14_bits,
+        tp_state.n_valid_pairs,
+        box,
+        bonded,
+        **kw,
+    )
+    np.testing.assert_allclose(np.asarray(e_ffi), np.asarray(e_ref), rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(np.asarray(f_ffi), np.asarray(f_ref), rtol=1e-4, atol=1e-4)
 
 
 @pytest.mark.skipif(

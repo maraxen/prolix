@@ -1,5 +1,6 @@
-// Clean-room 1-atom-per-lane __shfl_sync 32x32 Morton tile-pair direct nonbonded CUDA kernel
-// for JAX XLA FFI (Phase 1 ring rotation + 1-launch zeroing + kComputeEnergy elision).
+// Clean-room 1-atom-per-lane 32x32 Morton tile-pair direct nonbonded CUDA kernel
+// for JAX XLA FFI (B1 exclusion-free fast path + B2 shared-memory j-tile, true 8-atom
+// quarter skipping, per-tile-pair integer MIC pre-shift, and warp-level LJ skipping).
 
 #include "xla/ffi/api/ffi.h"
 
@@ -36,6 +37,11 @@ constexpr int32_t kFlagHasChunkMask = 1 << 5;
 constexpr int32_t kFlagHasLjPme = 1 << 6;
 constexpr int32_t kFlagIncLjPmeEx = 1 << 7;
 
+// pair_chunk_mask bit layout: bits 0..3 = 8-atom j-quarter active flags, bit 4 = any exclusion.
+constexpr int32_t kChunkMaskQuarterBits = 0xF;
+constexpr int32_t kChunkMaskHasExcl = 1 << 4;
+constexpr float kMaxFiniteF32 = 3.402823466e+38f;
+
 // 90-digit optimal C^2 Prolate P=1 betas (matching prolix.constants.PROLATE_P1_BETAS).
 constexpr float kProlateB0 = 1.0f;
 constexpr float kProlateB1 = 0.5f;
@@ -62,6 +68,332 @@ __global__ void ZeroNonbondedOutputsKernel(
   }
   if (idx < static_cast<int64_t>(B)) {
     e_out[idx] = 0.0f;
+  }
+}
+
+__device__ __forceinline__ void WarpMinMaxActive(
+    float val, bool active, float& out_min, float& out_max) {
+  float lo = active ? val : kMaxFiniteF32;
+  float hi = active ? val : -kMaxFiniteF32;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    lo = fminf(lo, __shfl_xor_sync(kFullMask, lo, off));
+    hi = fmaxf(hi, __shfl_xor_sync(kFullMask, hi, off));
+  }
+  out_min = lo;
+  out_max = hi;
+}
+
+template <
+    ElecMode kElecMode,
+    bool kComputeEnergy,
+    bool kIncludeExclErf,
+    bool kIsGeom,
+    bool kHasExcl,
+    bool kNoMic>
+__device__ __forceinline__ void EvalTilePairQuarters(
+    const float (&w_pxj)[kTileSize],
+    const float (&w_pyj)[kTileSize],
+    const float (&w_pzj)[kTileSize],
+    const float (&w_cqj)[kTileSize],
+    const float (&w_sigj)[kTileSize],
+    const float (&w_sqej)[kTileSize],
+    int32_t t,
+    int32_t cmask_val,
+    uint32_t mj_mask,
+    bool is_diag,
+    float pxi,
+    float pyi,
+    float pzi,
+    float cqi,
+    float sigi,
+    float sq_ei,
+    int32_t mi,
+    uint32_t ef_mask,
+    uint32_t e14_mask,
+    float bx,
+    float by,
+    float bz,
+    float inv_bx,
+    float inv_by,
+    float inv_bz,
+    float pme_alpha,
+    float cut_sq,
+    float scale_14_vdw,
+    float scale_14_elec,
+    float k_rf,
+    float c_rf,
+    float inv_rc,
+    float inv_cut_sq,
+    float two_inv_rc3,
+    float a_twopi,
+    float& fxi,
+    float& fyi,
+    float& fzi,
+    float& fxj,
+    float& fyj,
+    float& fzj,
+    float& e_acc) {
+  (void)ef_mask;
+  (void)e14_mask;
+  (void)bx;
+  (void)by;
+  (void)bz;
+  (void)inv_bx;
+  (void)inv_by;
+  (void)inv_bz;
+  (void)pme_alpha;
+  (void)scale_14_vdw;
+  (void)scale_14_elec;
+  (void)k_rf;
+  (void)c_rf;
+  (void)inv_rc;
+  (void)inv_cut_sq;
+  (void)two_inv_rc3;
+  (void)a_twopi;
+  (void)e_acc;
+
+  constexpr bool kKeepExcl =
+      kIncludeExclErf && (kElecMode == ElecMode::kEwald || kElecMode == ElecMode::kProlateP1);
+  const int lane_in_8 = t & 7;
+  const int subwarp_base = t & 24;
+  const int next_in_8 = subwarp_base | ((lane_in_8 + 1) & 7);
+  const int my_q = t >> 3;
+
+#pragma unroll 1
+  for (int q = 0; q < 4; ++q) {
+    // True 8-atom quarter-tile skipping: zero distance checks, zero shuffles, zero FLOPs.
+    if (((cmask_val >> q) & 1) == 0) {
+      continue;
+    }
+    const int j_base = q << 3;
+    if (((mj_mask >> j_base) & 0xFFu) == 0u) {
+      continue;
+    }
+
+    float qfxj = 0.0f;
+    float qfyj = 0.0f;
+    float qfzj = 0.0f;
+    bool q_dirty = false;
+
+#pragma unroll 1
+    for (int k = 0; k < 8; ++k) {
+      const int j_lane = j_base + ((lane_in_8 + k) & 7);
+      const bool mj_ok = ((mj_mask >> j_lane) & 1u) != 0u;
+      // Preserves _stamp_excl_bitmasks_gpu upper-triangular self-tile invariant (i < j).
+      const bool geom_ok = (!is_diag) || (t < j_lane);
+
+      bool is_full = false;
+      bool is_14 = false;
+      bool vp = (mi != 0) && mj_ok && geom_ok;
+      if constexpr (kHasExcl) {
+        is_full = ((ef_mask >> j_lane) & 1u) != 0u;
+        is_14 = ((e14_mask >> j_lane) & 1u) != 0u;
+        if constexpr (!kKeepExcl) {
+          vp = vp && (!is_full);
+        }
+      }
+
+      float dx = pxi - w_pxj[j_lane];
+      float dy = pyi - w_pyj[j_lane];
+      float dz = pzi - w_pzj[j_lane];
+      if constexpr (!kNoMic) {
+        dx -= bx * nearbyintf(dx * inv_bx);
+        dy -= by * nearbyintf(dy * inv_by);
+        dz -= bz * nearbyintf(dz * inv_bz);
+      }
+      const float r2_raw = dx * dx + dy * dy + dz * dz;
+      const bool act = vp && (r2_raw < cut_sq);
+
+      if (__any_sync(kFullMask, act)) {
+        const float cqj = w_cqj[j_lane];
+        const float sigj = w_sigj[j_lane];
+        const float sq_ej = w_sqej[j_lane];
+
+        const float r2 = r2_raw + 1e-12f;
+        const float inv_r = rsqrtf(r2);
+        const float inv_r2 = inv_r * inv_r;
+
+        const float sig_ij = kIsGeom ? (sigi * sigj) : (sigi + sigj);
+        const float eps_ij = sq_ei * sq_ej;
+        bool has_lj = act && (sig_ij > 0.0f) && (eps_ij > 0.0f);
+        if constexpr (kHasExcl) {
+          has_lj = has_lj && (!is_full);
+        }
+
+        float e_lj = 0.0f;
+        float neg_de_lj_r = 0.0f;
+        if (__any_sync(kFullMask, has_lj)) {
+          const float sr = has_lj ? fminf(sig_ij * inv_r, 10.0f) : 0.0f;
+          const float sr2 = sr * sr;
+          const float xi6 = sr2 * sr2 * sr2;
+          const float xi6_2 = xi6 * xi6;
+          if constexpr (kHasExcl) {
+            const float w_v = is_14 ? scale_14_vdw : 1.0f;
+            if constexpr (kComputeEnergy) {
+              e_lj = has_lj ? (w_v * 4.0f * eps_ij * (xi6_2 - xi6)) : 0.0f;
+            }
+            neg_de_lj_r =
+                has_lj ? (w_v * 24.0f * eps_ij * (2.0f * xi6_2 - xi6) * inv_r2) : 0.0f;
+          } else {
+            if constexpr (kComputeEnergy) {
+              e_lj = has_lj ? (4.0f * eps_ij * (xi6_2 - xi6)) : 0.0f;
+            }
+            neg_de_lj_r =
+                has_lj ? (24.0f * eps_ij * (2.0f * xi6_2 - xi6) * inv_r2) : 0.0f;
+          }
+        }
+
+        const float qq = cqi * cqj;
+        float e_c = 0.0f;
+        float neg_de_c_r = 0.0f;
+
+        if constexpr (kElecMode == ElecMode::kEwald) {
+          const float dist = r2 * inv_r;
+          const float ar = pme_alpha * dist;
+          const float ex_t = __expf(-ar * ar);
+          const float t_erfc = 1.0f / (1.0f + 0.3275911f * ar);
+          float poly = 1.061405429f;
+          poly = fmaf(t_erfc, poly, -1.453152027f);
+          poly = fmaf(t_erfc, poly, 1.421413741f);
+          poly = fmaf(t_erfc, poly, -0.284496736f);
+          poly = fmaf(t_erfc, poly, 0.254829592f);
+          const float erfc_v = t_erfc * poly * ex_t;
+          if constexpr (kHasExcl) {
+            const float w_e = is_full ? 0.0f : (is_14 ? scale_14_elec : 1.0f);
+            if constexpr (kIncludeExclErf) {
+              const float ew = (w_e - 1.0f) + erfc_v;
+              const float ec_tmp = qq * ew * inv_r;
+              if constexpr (kComputeEnergy) {
+                e_c = ec_tmp;
+              }
+              neg_de_c_r = (ec_tmp + qq * a_twopi * ex_t) * inv_r2;
+            } else {
+              const float ec_tmp = qq * w_e * erfc_v * inv_r;
+              if constexpr (kComputeEnergy) {
+                e_c = ec_tmp;
+              }
+              neg_de_c_r = (ec_tmp + qq * w_e * a_twopi * ex_t) * inv_r2;
+            }
+          } else {
+            const float ec_tmp = qq * erfc_v * inv_r;
+            if constexpr (kComputeEnergy) {
+              e_c = ec_tmp;
+            }
+            neg_de_c_r = (ec_tmp + qq * a_twopi * ex_t) * inv_r2;
+          }
+        } else if constexpr (kElecMode == ElecMode::kProlateP1) {
+          const float y = fmaxf(1.0f - r2_raw * inv_cut_sq, 0.0f);
+          float p_val = 0.0f;
+          if constexpr (kComputeEnergy) {
+            p_val = kProlateB6;
+            p_val = fmaf(y, p_val, kProlateB5);
+            p_val = fmaf(y, p_val, kProlateB4);
+            p_val = fmaf(y, p_val, kProlateB3);
+            p_val = fmaf(y, p_val, kProlateB2);
+            p_val = fmaf(y, p_val, kProlateB1);
+            p_val = fmaf(y, p_val, kProlateB0);
+          }
+
+          float dp_dy = 6.0f * kProlateB6;
+          dp_dy = fmaf(y, dp_dy, 5.0f * kProlateB5);
+          dp_dy = fmaf(y, dp_dy, 4.0f * kProlateB4);
+          dp_dy = fmaf(y, dp_dy, 3.0f * kProlateB3);
+          dp_dy = fmaf(y, dp_dy, 2.0f * kProlateB2);
+          dp_dy = fmaf(y, dp_dy, 1.0f * kProlateB1);
+
+          const float inv_r3 = inv_r * inv_r2;
+          if constexpr (kHasExcl) {
+            const float w_e = is_full ? 0.0f : (is_14 ? scale_14_elec : 1.0f);
+            if constexpr (kIncludeExclErf) {
+              if constexpr (kComputeEnergy) {
+                e_c = qq * (w_e * inv_r - inv_rc * p_val);
+              }
+              neg_de_c_r = qq * (w_e * inv_r3 - two_inv_rc3 * dp_dy);
+            } else {
+              if constexpr (kComputeEnergy) {
+                e_c = qq * w_e * (inv_r - inv_rc * p_val);
+              }
+              neg_de_c_r = qq * w_e * (inv_r3 - two_inv_rc3 * dp_dy);
+            }
+          } else {
+            if constexpr (kComputeEnergy) {
+              e_c = qq * (inv_r - inv_rc * p_val);
+            }
+            neg_de_c_r = qq * (inv_r3 - two_inv_rc3 * dp_dy);
+          }
+        } else if constexpr (kElecMode == ElecMode::kReactionField) {
+          const float dist = r2 * inv_r;
+          const bool vc = dist >= 1e-4f;
+          if constexpr (kHasExcl) {
+            const float w_e = is_full ? 0.0f : (is_14 ? scale_14_elec : 1.0f);
+            if constexpr (kComputeEnergy) {
+              e_c = vc ? (qq * w_e * (inv_r + k_rf * r2_raw - c_rf)) : 0.0f;
+            }
+            const float de_c = vc ? (qq * w_e * (2.0f * k_rf * dist - inv_r2)) : 0.0f;
+            neg_de_c_r = -de_c * inv_r;
+          } else {
+            if constexpr (kComputeEnergy) {
+              e_c = vc ? (qq * (inv_r + k_rf * r2_raw - c_rf)) : 0.0f;
+            }
+            const float de_c = vc ? (qq * (2.0f * k_rf * dist - inv_r2)) : 0.0f;
+            neg_de_c_r = -de_c * inv_r;
+          }
+        } else {
+          const float dist = r2 * inv_r;
+          const bool vc = dist >= 1e-4f;
+          if constexpr (kHasExcl) {
+            const float w_e = is_full ? 0.0f : (is_14 ? scale_14_elec : 1.0f);
+            if constexpr (kComputeEnergy) {
+              e_c = vc ? (qq * w_e * inv_r) : 0.0f;
+            }
+            neg_de_c_r = vc ? (qq * w_e * inv_r2 * inv_r) : 0.0f;
+          } else {
+            if constexpr (kComputeEnergy) {
+              e_c = vc ? (qq * inv_r) : 0.0f;
+            }
+            neg_de_c_r = vc ? (qq * inv_r2 * inv_r) : 0.0f;
+          }
+        }
+
+        if (act) {
+          const float f_sc = neg_de_lj_r + neg_de_c_r;
+          const float fx = f_sc * dx;
+          const float fy = f_sc * dy;
+          const float fz = f_sc * dz;
+          fxi += fx;
+          fyi += fy;
+          fzi += fz;
+          qfxj -= fx;
+          qfyj -= fy;
+          qfzj -= fz;
+          if constexpr (kComputeEnergy) {
+            e_acc += e_lj + e_c;
+          }
+        }
+        q_dirty = true;
+      }
+
+      if (q_dirty) {
+        qfxj = __shfl_sync(kFullMask, qfxj, next_in_8);
+        qfyj = __shfl_sync(kFullMask, qfyj, next_in_8);
+        qfzj = __shfl_sync(kFullMask, qfzj, next_in_8);
+      }
+    }
+
+    if (q_dirty) {
+      qfxj += __shfl_xor_sync(kFullMask, qfxj, 16);
+      qfyj += __shfl_xor_sync(kFullMask, qfyj, 16);
+      qfzj += __shfl_xor_sync(kFullMask, qfzj, 16);
+      qfxj += __shfl_xor_sync(kFullMask, qfxj, 8);
+      qfyj += __shfl_xor_sync(kFullMask, qfyj, 8);
+      qfzj += __shfl_xor_sync(kFullMask, qfzj, 8);
+      if (my_q == q) {
+        fxj = qfxj;
+        fyj = qfyj;
+        fzj = qfzj;
+      }
+    }
   }
 }
 
@@ -108,6 +440,14 @@ WarpNonbondedTilePairsKernel(
     float* __restrict__ fx_out,
     float* __restrict__ fy_out,
     float* __restrict__ fz_out) {
+  // 6 floats * 32 atoms = 768 B/warp, 4 warps/CTA = 3072 B (3 KB/CTA).
+  __shared__ float s_pxj[kWarpsPerCta][kTileSize];
+  __shared__ float s_pyj[kWarpsPerCta][kTileSize];
+  __shared__ float s_pzj[kWarpsPerCta][kTileSize];
+  __shared__ float s_cqj[kWarpsPerCta][kTileSize];
+  __shared__ float s_sigj[kWarpsPerCta][kTileSize];
+  __shared__ float s_sqej[kWarpsPerCta][kTileSize];
+
   const int32_t b_id = static_cast<int32_t>(blockIdx.y);
   if (b_id >= B) {
     return;
@@ -148,14 +488,17 @@ WarpNonbondedTilePairsKernel(
   float sigi = 0.0f;
   float sq_ei = 0.0f;
   int32_t mi = 0;
+  uint32_t mi_mask = 0u;
+  float min_xi = 0.0f;
+  float max_xi = 0.0f;
+  float min_yi = 0.0f;
+  float max_yi = 0.0f;
+  float min_zi = 0.0f;
+  float max_zi = 0.0f;
   float fxi = 0.0f;
   float fyi = 0.0f;
   float fzi = 0.0f;
   float e_acc = 0.0f;
-
-  constexpr bool kKeepExcl =
-      kIncludeExclErf && (kElecMode == ElecMode::kEwald || kElecMode == ElecMode::kProlateP1);
-  const int src_lane = (t + 1) & 31;
 
   for (int32_t step_k = 0; step_k < tp_group; ++step_k) {
     const int32_t p_idx = p0 + step_k;
@@ -169,13 +512,15 @@ WarpNonbondedTilePairsKernel(
       continue;
     }
 
-    int32_t cmask_val = 0xF;
+    int32_t cmask_raw = kChunkMaskQuarterBits | kChunkMaskHasExcl;
     if (has_chunk_mask) {
-      cmask_val = cmask_ptr[base_tp + p_idx] & 0xF;
-      if (cmask_val == 0) {
-        continue;
-      }
+      cmask_raw = cmask_ptr[base_tp + p_idx];
     }
+    const int32_t cmask_val = cmask_raw & kChunkMaskQuarterBits;
+    if (cmask_val == 0) {
+      continue;
+    }
+    const bool has_excl = ((cmask_raw & kChunkMaskHasExcl) != 0) || (!has_chunk_mask);
 
     if (sti != cti) {
       if (cti >= 0 && mi != 0 && (fxi != 0.0f || fyi != 0.0f || fzi != 0.0f)) {
@@ -193,168 +538,115 @@ WarpNonbondedTilePairsKernel(
       sigi = sig_m[sig_base + oi];
       sq_ei = eps_m[eps_base + oi];
       mi = (mask_m[msk_base + oi] > 0) ? 1 : 0;
+      mi_mask = __ballot_sync(kFullMask, mi != 0);
+      if (mi_mask != 0u) {
+        WarpMinMaxActive(pxi, mi != 0, min_xi, max_xi);
+        WarpMinMaxActive(pyi, mi != 0, min_yi, max_yi);
+        WarpMinMaxActive(pzi, mi != 0, min_zi, max_zi);
+      }
       fxi = 0.0f;
       fyi = 0.0f;
       fzi = 0.0f;
     }
 
+    if (mi_mask == 0u) {
+      continue;
+    }
+
     const int32_t oj = stj * kTileSize + t;
-    float pxj = px_m[pos_base + oj];
-    float pyj = py_m[pos_base + oj];
-    float pzj = pz_m[pos_base + oj];
-    float cqj = q_m[q_base + oj];
-    float sigj = sig_m[sig_base + oj];
-    float sq_ej = eps_m[eps_base + oj];
-    int32_t mj = (mask_m[msk_base + oj] > 0) ? 1 : 0;
+    const int32_t mj = (mask_m[msk_base + oj] > 0) ? 1 : 0;
+    const uint32_t mj_mask = __ballot_sync(kFullMask, mj != 0);
+    const bool mj_active = (mj != 0) && (((cmask_val >> (t >> 3)) & 1) != 0);
+    const uint32_t mj_active_mask = __ballot_sync(kFullMask, mj_active);
+    if (mj_active_mask == 0u) {
+      continue;
+    }
+
+    const float pxj = px_m[pos_base + oj];
+    const float pyj = py_m[pos_base + oj];
+    const float pzj = pz_m[pos_base + oj];
+    const float cqj = q_m[q_base + oj];
+    const float sigj = sig_m[sig_base + oj];
+    const float sq_ej = eps_m[eps_base + oj];
+
+    const bool is_diag = (sti == stj);
+
+    // Per-tile-pair integer MIC pre-shift: only take the MIC-free branch when
+    // max(|dx|, |dy|, |dz|) < 0.499 * box is guaranteed for every active (i, j) pair.
+    float min_xj = 0.0f;
+    float max_xj = 0.0f;
+    float min_yj = 0.0f;
+    float max_yj = 0.0f;
+    float min_zj = 0.0f;
+    float max_zj = 0.0f;
+    if (is_diag) {
+      min_xj = min_xi;
+      max_xj = max_xi;
+      min_yj = min_yi;
+      max_yj = max_yi;
+      min_zj = min_zi;
+      max_zj = max_zi;
+    } else {
+      WarpMinMaxActive(pxj, mj_active, min_xj, max_xj);
+      WarpMinMaxActive(pyj, mj_active, min_yj, max_yj);
+      WarpMinMaxActive(pzj, mj_active, min_zj, max_zj);
+    }
+
+    const float nx = nearbyintf(0.5f * ((min_xi - min_xj) + (max_xi - max_xj)) * inv_bx);
+    const float ny = nearbyintf(0.5f * ((min_yi - min_yj) + (max_yi - max_yj)) * inv_by);
+    const float nz = nearbyintf(0.5f * ((min_zi - min_zj) + (max_zi - max_zj)) * inv_bz);
+    const float shift_x = bx * nx;
+    const float shift_y = by * ny;
+    const float shift_z = bz * nz;
+    const bool no_mic =
+        (fabsf(nx) < 1024.0f) && (fabsf(ny) < 1024.0f) && (fabsf(nz) < 1024.0f) &&
+        (fmaxf(fabsf(min_xi - (max_xj + shift_x)), fabsf(max_xi - (min_xj + shift_x))) <
+         0.499f * bx) &&
+        (fmaxf(fabsf(min_yi - (max_yj + shift_y)), fabsf(max_yi - (min_yj + shift_y))) <
+         0.499f * by) &&
+        (fmaxf(fabsf(min_zi - (max_zj + shift_z)), fabsf(max_zi - (min_zj + shift_z))) <
+         0.499f * bz);
+
+    __syncwarp(kFullMask);
+    s_pxj[warp_in_cta][t] = no_mic ? (pxj + shift_x) : pxj;
+    s_pyj[warp_in_cta][t] = no_mic ? (pyj + shift_y) : pyj;
+    s_pzj[warp_in_cta][t] = no_mic ? (pzj + shift_z) : pzj;
+    s_cqj[warp_in_cta][t] = cqj;
+    s_sigj[warp_in_cta][t] = sigj;
+    s_sqej[warp_in_cta][t] = sq_ej;
+    __syncwarp(kFullMask);
+
     float fxj = 0.0f;
     float fyj = 0.0f;
     float fzj = 0.0f;
 
-    const uint32_t ef_mask = static_cast<uint32_t>(ef_bits[base_ef + p_idx * kTileSize + t]);
-    const uint32_t e14_mask = static_cast<uint32_t>(e14_bits[base_ef + p_idx * kTileSize + t]);
-    const bool is_diag = (sti == stj);
-
-#pragma unroll 1
-    for (int step = 0; step < 32; ++step) {
-      const int j_lane = (t + step) & 31;
-      const bool chunk_ok = (!has_chunk_mask) || (((cmask_val >> (j_lane >> 3)) & 1) != 0);
-      // Preserves _stamp_excl_bitmasks_gpu upper-triangular self-tile invariant (i < j).
-      const bool geom_ok = (!is_diag) || (t < j_lane);
-      const bool is_full = ((ef_mask >> j_lane) & 1u) != 0u;
-      const bool is_14 = ((e14_mask >> j_lane) & 1u) != 0u;
-      const bool vp = (mi != 0) && (mj != 0) && chunk_ok && geom_ok && (kKeepExcl || !is_full);
-
-      float dx = pxi - pxj;
-      float dy = pyi - pyj;
-      float dz = pzi - pzj;
-      dx -= bx * nearbyintf(dx * inv_bx);
-      dy -= by * nearbyintf(dy * inv_by);
-      dz -= bz * nearbyintf(dz * inv_bz);
-      const float r2_raw = dx * dx + dy * dy + dz * dz;
-      const bool act = vp && (r2_raw < cut_sq);
-
-      if (__any_sync(kFullMask, act)) {
-        const float w_v = is_full ? 0.0f : (is_14 ? scale_14_vdw : 1.0f);
-        const float w_e = is_full ? 0.0f : (is_14 ? scale_14_elec : 1.0f);
-
-        const float r2 = r2_raw + 1e-12f;
-        const float inv_r = rsqrtf(r2);
-        const float dist = r2 * inv_r;
-        const float inv_r2 = inv_r * inv_r;
-
-        const float sig_ij = kIsGeom ? (sigi * sigj) : (sigi + sigj);
-        const float eps_ij = sq_ei * sq_ej;
-        const bool has_lj = act && (sig_ij > 0.0f) && (eps_ij > 0.0f);
-        const float sr = has_lj ? fminf(sig_ij * inv_r, 10.0f) : 0.0f;
-        const float sr2 = sr * sr;
-        const float xi6 = sr2 * sr2 * sr2;
-        const float xi6_2 = xi6 * xi6;
-        float e_lj = 0.0f;
-        if constexpr (kComputeEnergy) {
-          e_lj = has_lj ? (w_v * 4.0f * eps_ij * (xi6_2 - xi6)) : 0.0f;
-        }
-        const float neg_de_lj_r =
-            has_lj ? (w_v * 24.0f * eps_ij * (2.0f * xi6_2 - xi6) * inv_r2) : 0.0f;
-
-        const float qq = cqi * cqj;
-        float e_c = 0.0f;
-        float neg_de_c_r = 0.0f;
-
-        if constexpr (kElecMode == ElecMode::kEwald) {
-          const float ar = pme_alpha * dist;
-          const float ex_t = __expf(-ar * ar);
-          const float t_erfc = 1.0f / (1.0f + 0.3275911f * ar);
-          float poly = 1.061405429f;
-          poly = fmaf(t_erfc, poly, -1.453152027f);
-          poly = fmaf(t_erfc, poly, 1.421413741f);
-          poly = fmaf(t_erfc, poly, -0.284496736f);
-          poly = fmaf(t_erfc, poly, 0.254829592f);
-          const float erfc_v = t_erfc * poly * ex_t;
-          if constexpr (kIncludeExclErf) {
-            const float ew = (w_e - 1.0f) + erfc_v;
-            const float ec_tmp = qq * ew * inv_r;
-            if constexpr (kComputeEnergy) {
-              e_c = ec_tmp;
-            }
-            neg_de_c_r = (ec_tmp + qq * a_twopi * ex_t) * inv_r2;
-          } else {
-            const float ec_tmp = qq * w_e * erfc_v * inv_r;
-            if constexpr (kComputeEnergy) {
-              e_c = ec_tmp;
-            }
-            neg_de_c_r = (ec_tmp + qq * w_e * a_twopi * ex_t) * inv_r2;
-          }
-        } else if constexpr (kElecMode == ElecMode::kProlateP1) {
-          const float y = fmaxf(1.0f - r2_raw * inv_cut_sq, 0.0f);
-          float p_val = kProlateB6;
-          p_val = fmaf(y, p_val, kProlateB5);
-          p_val = fmaf(y, p_val, kProlateB4);
-          p_val = fmaf(y, p_val, kProlateB3);
-          p_val = fmaf(y, p_val, kProlateB2);
-          p_val = fmaf(y, p_val, kProlateB1);
-          p_val = fmaf(y, p_val, kProlateB0);
-
-          float dp_dy = 6.0f * kProlateB6;
-          dp_dy = fmaf(y, dp_dy, 5.0f * kProlateB5);
-          dp_dy = fmaf(y, dp_dy, 4.0f * kProlateB4);
-          dp_dy = fmaf(y, dp_dy, 3.0f * kProlateB3);
-          dp_dy = fmaf(y, dp_dy, 2.0f * kProlateB2);
-          dp_dy = fmaf(y, dp_dy, 1.0f * kProlateB1);
-
-          const float inv_r3 = inv_r * inv_r2;
-          if constexpr (kIncludeExclErf) {
-            if constexpr (kComputeEnergy) {
-              e_c = qq * (w_e * inv_r - inv_rc * p_val);
-            }
-            neg_de_c_r = qq * (w_e * inv_r3 - two_inv_rc3 * dp_dy);
-          } else {
-            if constexpr (kComputeEnergy) {
-              e_c = qq * w_e * (inv_r - inv_rc * p_val);
-            }
-            neg_de_c_r = qq * w_e * (inv_r3 - two_inv_rc3 * dp_dy);
-          }
-        } else if constexpr (kElecMode == ElecMode::kReactionField) {
-          const bool vc = dist >= 1e-4f;
-          if constexpr (kComputeEnergy) {
-            e_c = vc ? (qq * w_e * (inv_r + k_rf * r2_raw - c_rf)) : 0.0f;
-          }
-          const float de_c = vc ? (qq * w_e * (2.0f * k_rf * dist - inv_r2)) : 0.0f;
-          neg_de_c_r = -de_c * inv_r;
-        } else {
-          const bool vc = dist >= 1e-4f;
-          if constexpr (kComputeEnergy) {
-            e_c = vc ? (qq * w_e * inv_r) : 0.0f;
-          }
-          neg_de_c_r = vc ? (qq * w_e * inv_r2 * inv_r) : 0.0f;
-        }
-
-        if (act) {
-          const float f_sc = neg_de_lj_r + neg_de_c_r;
-          const float fx = f_sc * dx;
-          const float fy = f_sc * dy;
-          const float fz = f_sc * dz;
-          fxi += fx;
-          fyi += fy;
-          fzi += fz;
-          fxj -= fx;
-          fyj -= fy;
-          fzj -= fz;
-          if constexpr (kComputeEnergy) {
-            e_acc += e_lj + e_c;
-          }
-        }
-      }
-
-      pxj = __shfl_sync(kFullMask, pxj, src_lane);
-      pyj = __shfl_sync(kFullMask, pyj, src_lane);
-      pzj = __shfl_sync(kFullMask, pzj, src_lane);
-      cqj = __shfl_sync(kFullMask, cqj, src_lane);
-      sigj = __shfl_sync(kFullMask, sigj, src_lane);
-      sq_ej = __shfl_sync(kFullMask, sq_ej, src_lane);
-      mj = __shfl_sync(kFullMask, mj, src_lane);
-      fxj = __shfl_sync(kFullMask, fxj, src_lane);
-      fyj = __shfl_sync(kFullMask, fyj, src_lane);
-      fzj = __shfl_sync(kFullMask, fzj, src_lane);
+    if (!has_excl && no_mic) {
+      EvalTilePairQuarters<kElecMode, kComputeEnergy, kIncludeExclErf, kIsGeom, false, true>(
+          s_pxj[warp_in_cta], s_pyj[warp_in_cta], s_pzj[warp_in_cta], s_cqj[warp_in_cta],
+          s_sigj[warp_in_cta], s_sqej[warp_in_cta], t, cmask_val, mj_mask, is_diag, pxi, pyi, pzi,
+          cqi, sigi, sq_ei, mi, 0u, 0u, bx, by, bz, inv_bx, inv_by, inv_bz, pme_alpha, cut_sq,
+          scale_14_vdw, scale_14_elec, k_rf, c_rf, inv_rc, inv_cut_sq, two_inv_rc3, a_twopi, fxi,
+          fyi, fzi, fxj, fyj, fzj, e_acc);
+    } else if (no_mic) {
+      const uint32_t ef_mask = static_cast<uint32_t>(ef_bits[base_ef + p_idx * kTileSize + t]);
+      const uint32_t e14_mask = static_cast<uint32_t>(e14_bits[base_ef + p_idx * kTileSize + t]);
+      EvalTilePairQuarters<kElecMode, kComputeEnergy, kIncludeExclErf, kIsGeom, true, true>(
+          s_pxj[warp_in_cta], s_pyj[warp_in_cta], s_pzj[warp_in_cta], s_cqj[warp_in_cta],
+          s_sigj[warp_in_cta], s_sqej[warp_in_cta], t, cmask_val, mj_mask, is_diag, pxi, pyi, pzi,
+          cqi, sigi, sq_ei, mi, ef_mask, e14_mask, bx, by, bz, inv_bx, inv_by, inv_bz, pme_alpha,
+          cut_sq, scale_14_vdw, scale_14_elec, k_rf, c_rf, inv_rc, inv_cut_sq, two_inv_rc3, a_twopi,
+          fxi, fyi, fzi, fxj, fyj, fzj, e_acc);
+    } else {
+      const uint32_t ef_mask =
+          has_excl ? static_cast<uint32_t>(ef_bits[base_ef + p_idx * kTileSize + t]) : 0u;
+      const uint32_t e14_mask =
+          has_excl ? static_cast<uint32_t>(e14_bits[base_ef + p_idx * kTileSize + t]) : 0u;
+      EvalTilePairQuarters<kElecMode, kComputeEnergy, kIncludeExclErf, kIsGeom, true, false>(
+          s_pxj[warp_in_cta], s_pyj[warp_in_cta], s_pzj[warp_in_cta], s_cqj[warp_in_cta],
+          s_sigj[warp_in_cta], s_sqej[warp_in_cta], t, cmask_val, mj_mask, is_diag, pxi, pyi, pzi,
+          cqi, sigi, sq_ei, mi, ef_mask, e14_mask, bx, by, bz, inv_bx, inv_by, inv_bz, pme_alpha,
+          cut_sq, scale_14_vdw, scale_14_elec, k_rf, c_rf, inv_rc, inv_cut_sq, two_inv_rc3, a_twopi,
+          fxi, fyi, fzi, fxj, fyj, fzj, e_acc);
     }
 
     if (is_diag) {

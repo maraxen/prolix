@@ -869,7 +869,7 @@ def test_ensemble_plan_morton_skin_npt_headroom_and_zero_extra_eval_barostat(mon
     assert cap_npt >= int(cap_nvt * 1.45)
 
     bun = _make_periodic_test_bundle(n_waters=2, box_len=24.0, seed=19, cutoff=8.0)
-    # Default NeighborListConfig has skin=1.0; Morton runner must widen eff_skin to >= 2.0
+    # Track B3 honors explicit NeighborListConfig(cutoff=8.0, skin=1.0) (>= 0.5 A floor)
     nb_cfg = NonbondedConfig(
         engine=NonbondedEngine.NEIGHBOR_LIST,
         neighbor_list=NeighborListConfig(cutoff=8.0, skin=1.0),
@@ -878,7 +878,7 @@ def test_ensemble_plan_morton_skin_npt_headroom_and_zero_extra_eval_barostat(mon
     entry_nvt = plan_nvt._build_morton_soa_runner(
         [bun], integration_prefix=None, gamma=5.0, nl_update_every=4, nb_cfg=nb_cfg
     )
-    assert math.isclose(entry_nvt["eff_skin"], 2.0, rel_tol=1e-12)
+    assert math.isclose(entry_nvt["eff_skin"], 1.0, rel_tol=1e-12)
     assert math.isclose(entry_nvt["box_safety"], 1.0, rel_tol=1e-12)
 
     plan_npt = EnsemblePlan.from_bundle(
@@ -891,7 +891,7 @@ def test_ensemble_plan_morton_skin_npt_headroom_and_zero_extra_eval_barostat(mon
     entry_npt = plan_npt._build_morton_soa_runner(
         [bun], integration_prefix=None, gamma=5.0, nl_update_every=4, nb_cfg=nb_cfg
     )
-    assert math.isclose(entry_npt["eff_skin"], 2.0, rel_tol=1e-12)
+    assert math.isclose(entry_npt["eff_skin"], 1.0, rel_tol=1e-12)
     assert math.isclose(entry_npt["box_safety"], DEFAULT_NPT_BOX_SAFETY, rel_tol=1e-12)
 
     # Count actual runtime invocations of _pallas_bonded_and_tile_pairs_soa via io_callback
