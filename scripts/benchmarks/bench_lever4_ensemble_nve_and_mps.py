@@ -569,7 +569,9 @@ def _run_nve_drift_morton(
     in_b_pre = (True,) * (12 + (3 if has_cons else 0))
     seeds0 = jnp_mod.asarray([jax_mod.random.PRNGKey(0)])
     pos0_b = jnp_mod.asarray(bun_f64.positions[:N], dtype=jnp_mod.float64)[None, :, :]
-    mom0_b = jnp_mod.asarray(init_mom_akma[:N], dtype=jnp_mod.float64)[None, :, :]
+    mom0_np = np.zeros((N, 3), dtype=np.float64)
+    mom0_np[:n_real] = init_mom_akma[:n_real]
+    mom0_b = jnp_mod.asarray(mom0_np, dtype=jnp_mod.float64)[None, :, :]
     pos_dummy = jnp_mod.zeros((1, N, 3), dtype=jnp_mod.float64)
 
     def _to_morton_pos(pos_b_arr: Any, tp_st: Any) -> Any:
@@ -762,12 +764,12 @@ def run_nve_and_force_gate(
 
     unit = cast("Any", _omm_unit)
     n_real = int(bun_f64.n_atoms)
-    omm_sys, pos_nm, _ = _build_openmm_explicit_system(
+    omm_sys, omm_pos, _ = _build_openmm_explicit_system(
         bun_f64, electrostatic_method="pme", pme_grid_dims=(60, 60, 60)
     )
     integ_ref = mm.VerletIntegrator(0.001 * unit.picosecond)
     ctx_ref, prov_ref = _open_openmm_context(omm_sys, integ_ref, precision="double", cpu_smoke=cpu_smoke)
-    ctx_ref.setPositions(pos_nm * unit.nanometer)
+    ctx_ref.setPositions(omm_pos)
     f_ref = np.asarray(
         ctx_ref.getState(getForces=True).getForces(asNumpy=True).value_in_unit(
             unit.kilocalories_per_mole / unit.angstrom
@@ -792,7 +794,7 @@ def run_nve_and_force_gate(
     # OpenMM mixed VerletIntegrator NVE reference
     integ_nve = mm.VerletIntegrator(0.001 * unit.picosecond)
     ctx_nve, prov_nve = _open_openmm_context(omm_sys, integ_nve, precision="mixed", cpu_smoke=cpu_smoke)
-    ctx_nve.setPositions(pos_nm * unit.nanometer)
+    ctx_nve.setPositions(omm_pos)
     ctx_nve.setVelocitiesToTemperature(300.0 * unit.kelvin, 42)
     ctx_nve.applyVelocityConstraints(1.0e-6)
     warmup_chunks = max(1, nve_warmup // nve_sample_every)
