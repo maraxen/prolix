@@ -5,7 +5,7 @@ from __future__ import annotations
 import functools
 import math
 import os
-from typing import Any, NamedTuple, cast
+from typing import Any, Literal, NamedTuple, cast, overload
 
 import jax
 import jax.core
@@ -1375,6 +1375,52 @@ def _stamp_excl_bitmasks_gpu(
     if stamp_cmask:
         return ef, e14, res[2].reshape(B, max_pairs)
     return ef, e14
+
+
+@overload
+def _discover_pairs_gpu(
+    B: int,
+    nb: int,
+    max_pairs: int,
+    center: jax.Array,
+    half_ext: jax.Array,
+    has_tile: jax.Array,
+    sub_center: jax.Array,
+    sub_half_ext: jax.Array,
+    sub_has: jax.Array,
+    safe_box: jax.Array,
+    r_eff: float,
+    host_min_box: float,
+    *,
+    is_triclinic: bool = False,
+    interpret: bool = False,
+    q_center: None = None,
+    q_half_ext: None = None,
+    q_has: None = None,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]: ...
+
+
+@overload
+def _discover_pairs_gpu(
+    B: int,
+    nb: int,
+    max_pairs: int,
+    center: jax.Array,
+    half_ext: jax.Array,
+    has_tile: jax.Array,
+    sub_center: jax.Array,
+    sub_half_ext: jax.Array,
+    sub_has: jax.Array,
+    safe_box: jax.Array,
+    r_eff: float,
+    host_min_box: float,
+    *,
+    is_triclinic: bool = False,
+    interpret: bool = False,
+    q_center: jax.Array,
+    q_half_ext: jax.Array,
+    q_has: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]: ...
 
 
 def _discover_pairs_gpu(  # noqa: PLR0913
@@ -4162,6 +4208,80 @@ def _pure_jax_bonded_box_grad(
         return jnp.sum(e_vec * g_b.astype(dtype))
 
     return jax.grad(_bonded_e_from_box6)(box6_b)
+
+
+@overload
+def pallas_tile_pairs_param_grads(
+    B: int,
+    in_b: tuple[bool, ...],
+    positions: jax.Array,
+    charges: jax.Array,
+    sigmas: jax.Array,
+    epsilons: jax.Array,
+    atom_mask: jax.Array,
+    tile_pairs: jax.Array,
+    excl_full_mask: jax.Array,
+    excl_14_mask: jax.Array,
+    box: jax.Array,
+    lam_arr: jax.Array,
+    upstream_g: jax.Array,
+    *,
+    has_box: bool,
+    pme_alpha: float,
+    cutoff: float,
+    coulomb_constant: float,
+    lj_switch_width: float,
+    softcore_alpha: float,
+    softcore_exponent: int,
+    include_pme_excl_erf: bool,
+    scale_14_vdw: float,
+    scale_14_elec: float,
+    rf_dielectric: float | None = None,
+    lj_combining_rule: str = "lorentz_berthelot",
+    lj_pme_alpha: float = 0.0,
+    include_ljpme_excl: bool = False,
+    is_triclinic: bool = False,
+    return_box_grad: Literal[False] = False,
+    interpret: bool | None = None,
+    electrostatic_splitting: str = "ewald",
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]: ...
+
+
+@overload
+def pallas_tile_pairs_param_grads(
+    B: int,
+    in_b: tuple[bool, ...],
+    positions: jax.Array,
+    charges: jax.Array,
+    sigmas: jax.Array,
+    epsilons: jax.Array,
+    atom_mask: jax.Array,
+    tile_pairs: jax.Array,
+    excl_full_mask: jax.Array,
+    excl_14_mask: jax.Array,
+    box: jax.Array,
+    lam_arr: jax.Array,
+    upstream_g: jax.Array,
+    *,
+    has_box: bool,
+    pme_alpha: float,
+    cutoff: float,
+    coulomb_constant: float,
+    lj_switch_width: float,
+    softcore_alpha: float,
+    softcore_exponent: int,
+    include_pme_excl_erf: bool,
+    scale_14_vdw: float,
+    scale_14_elec: float,
+    rf_dielectric: float | None = None,
+    lj_combining_rule: str = "lorentz_berthelot",
+    lj_pme_alpha: float = 0.0,
+    include_ljpme_excl: bool = False,
+    is_triclinic: bool = False,
+    return_box_grad: Literal[True],
+    interpret: bool | None = None,
+    electrostatic_splitting: str = "ewald",
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]: ...
 
 
 def pallas_tile_pairs_param_grads(  # noqa: PLR0913

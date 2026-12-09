@@ -99,6 +99,7 @@ class OptionalCudaBuildExt(build_ext):
     """Build ``.cu`` extensions with ``nvcc`` when available; no-op skip otherwise."""
 
     def build_extensions(self) -> None:
+        """Build CUDA extensions with ``nvcc`` when available, skipping otherwise."""
         if not self.extensions:
             return
         if os.environ.get("PROLIX_BUILD_CUDA", "").strip() == "0" or sys.platform != "linux":

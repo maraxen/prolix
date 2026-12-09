@@ -14,12 +14,13 @@ import os
 import pathlib
 import shutil
 import subprocess
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import jax
 from jax.experimental.pallas import triton as plt
 
-from prolix.types.integrators import LangevinState
+if TYPE_CHECKING:
+  from prolix.types.integrators import LangevinState
 
 _IN_EXPORT_CONTEXT: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "_IN_EXPORT_CONTEXT", default=False
@@ -62,15 +63,13 @@ def resolve_pallas_compiler_params(
   cc = compute_capability
   dk = (device_kind or "").upper()
   if cc is None and not dk:
-    try:
+    with contextlib.suppress(Exception):
       if jax.default_backend() == "gpu":
         dev = jax.devices("gpu")[0]
         raw_cc = getattr(dev, "compute_capability", None)
         if raw_cc is not None:
           cc = float(raw_cc)
         dk = str(getattr(dev, "device_kind", "")).upper()
-    except Exception:
-      pass
 
   if cc is None:
     if any(k in dk for k in ("B100", "B200", "B300", "GB200", "BLACKWELL", "RTX 50", "PRO 6000")):
@@ -284,7 +283,7 @@ def compile_stablehlo_mlir_to_wasm(
     raise TypeError(f"mlir must be pathlib.Path or str, got {type(mlir)!r}")
 
   cmd = [exe, *_IREE_WASM_COMPILE_ARGS, str(mlir_path), "-o", str(out_path)]
-  subprocess.run(cmd, check=True, capture_output=True, text=True)
+  subprocess.run(cmd, check=True, capture_output=True, text=True)  # noqa: S603
   return out_path
 
 

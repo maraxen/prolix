@@ -47,6 +47,7 @@ class KernelParityEvaluation:
     export_status: str
 
     def __post_init__(self) -> None:
+        """Validate ``export_status`` against allowed outcome literals."""
         if self.export_status not in ("pass", "fail", "not_measured"):
             raise ValueError(
                 f"export_status must be 'pass', 'fail', or 'not_measured', got {self.export_status!r}"
