@@ -301,12 +301,37 @@ def test_mk73_custom_vjp_all_six_params_vs_float64_fd(interpret: bool):
                 )
             )
 
+        ref_grads = None
+        if interpret:
+            ref_grads = jax.grad(
+                lambda p_, q_, r_, sr_, sig_, eps_: gbsa_tile_reference(
+                    p_,
+                    q_,
+                    r_,
+                    sr_,
+                    sig_,
+                    eps_,
+                    tl,
+                    atom_mask=m_j,
+                    kappa=kappa,
+                    softcore_lambda=0.85,
+                ),
+                argnums=(0, 1, 2, 3, 4, 5),
+            )(p64, q64, r64, sr64, sig64, eps64)
+
         h = 1e-6
         all_64 = [np.array(x, dtype=np.float64) for x in (p64, q64, r64, sr64, sig64, eps64)]
         for k, g_arr in enumerate(grads):
             g_np = np.asarray(g_arr, dtype=np.float64)
             # Ghost atoms (index >= 35) must receive exact zero gradient
             np.testing.assert_allclose(g_np[35:], 0.0, atol=1e-12)
+            if ref_grads is not None:
+                np.testing.assert_allclose(
+                    g_np,
+                    np.asarray(ref_grads[k], dtype=np.float64),
+                    rtol=1e-11,
+                    atol=1e-12,
+                )
             fd_np = np.zeros_like(g_np)
             it = np.ndindex(all_64[k].shape)
             for idx in it:
@@ -317,8 +342,8 @@ def test_mk73_custom_vjp_all_six_params_vs_float64_fd(interpret: bool):
                 em = _ref64(*(jnp.asarray(a) for a in all_64))
                 all_64[k][idx] = orig
                 fd_np[idx] = (ep - em) / (2.0 * h)
-            rtol = 1e-7 if interpret else 1e-5
-            atol = 1e-7 if interpret else 5e-5
+            rtol = 5e-7 if interpret else 1e-5
+            atol = 5e-7 if interpret else 5e-5
             np.testing.assert_allclose(g_np, fd_np, rtol=rtol, atol=atol)
     finally:
         jax.config.update("jax_enable_x64", prev_x64)

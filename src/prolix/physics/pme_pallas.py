@@ -618,8 +618,9 @@ def _spread_charges_3pt_pallas_soa(
     *,
     is_triclinic: bool = False,
 ) -> jax.Array:
-    """Zero-glue SoA Pallas C2OSpline<3> charge spread using single-shot masked (16, 32) stencil."""
-    interpret = bool(interpret) or in_export_context()
+    """Zero-glue SoA Pallas C2OSpline<3> charge spread with MK-70 8x8x8 register-brick coalescing."""
+    in_export = in_export_context()
+    interpret = bool(interpret) or in_export
     b_pos, b_q, b_m, b_box = in_batched
     box_stride = 9 if is_triclinic else 3
     eff_b_box = bool(b_box) and int(box_flat.size) >= B * box_stride
@@ -628,6 +629,17 @@ def _spread_charges_3pt_pallas_soa(
     n_blocks = max(1, (n_act + _SPME_BLOCK_N - 1) // _SPME_BLOCK_N)
     dtype = pos_x.dtype
     mesh0_flat = jnp.zeros((B * mesh_stride,), dtype=dtype)
+    force_brick = (not in_export) and (
+        os.environ.get("PROLIX_PME_FORCE_BRICK", "").strip() == "1"
+    )
+    disable_brick = os.environ.get("PROLIX_PME_DISABLE_BRICK", "").strip() == "1"
+    use_brick = (
+        ((not interpret) or force_brick)
+        and (Kx >= 8)
+        and (Ky >= 8)
+        and (Kz >= 8)
+        and (not disable_brick)
+    )
 
     def _spread3_kernel(
         px_ref, py_ref, pz_ref, charges_ref, mask_ref, box_ref, mesh_in_ref, mesh_out_ref
@@ -703,44 +715,162 @@ def _spread_charges_3pt_pallas_soa(
             gxi = gx.astype(jnp.int32)
             gyi = gy.astype(jnp.int32)
             gzi = gz.astype(jnp.int32)
+            ky_kz = Ky * Kz
 
-            s32 = jnp.arange(32, dtype=jnp.int32)
-            in_s = s32 < 27
-            ox_1d = s32 // 9
-            rem_1d = s32 - 9 * ox_1d
-            oy_1d = rem_1d // 3
-            oz_1d = rem_1d - 3 * oy_1d
-            ox = ox_1d[None, :]
-            oy = oy_1d[None, :]
-            oz = oz_1d[None, :]
+            def _scatter_fallback(_):
+                # Separable (_SPME_BLOCK_N=16, 16) YZ-plane stencil (9 active 3x3 points)
+                # streamed across 3 X-planes via fori_loop to keep peak live regs minimal.
+                s_yz = jnp.arange(16, dtype=jnp.int32)
+                in_yz = s_yz < 9
+                oy_1d = jnp.where(
+                    s_yz < 3,
+                    jnp.int32(0),
+                    jnp.where(s_yz < 6, jnp.int32(1), jnp.int32(2)),
+                )
+                oz_1d = s_yz - jnp.int32(3) * oy_1d
+                oy = oy_1d[None, :]
+                oz = oz_1d[None, :]
 
-            ix = _wrap_grid_idx(gxi[:, None] + ox - 1, Kx)
-            iy = _wrap_grid_idx(gyi[:, None] + oy - 1, Ky)
-            iz = _wrap_grid_idx(gzi[:, None] + oz - 1, Kz)
-            flat_idx = (
-                mesh_base + (ix * jnp.int32(Ky) + iy) * jnp.int32(Kz) + iz
-            ).reshape(_SPME_BLOCK_N * 32)
+                iy_16 = _wrap_grid_idx(gyi[:, None] + oy - 1, Ky)
+                iz_16 = _wrap_grid_idx(gzi[:, None] + oz - 1, Kz)
+                iyz_16 = mesh_base + iy_16 * jnp.int32(Kz) + iz_16
 
-            wx_32 = _select_stencil3(wx, ox)
-            wy_32 = _select_stencil3(wy, oy)
-            wz_32 = _select_stencil3(wz, oz)
-            active_27 = active_q[:, None] & in_s[None, :]
-            w_32 = (
-                jnp.where(active_27, qi[:, None] * (wx_32 * wy_32 * wz_32), zero)
-                .astype(dtype)
-                .reshape(_SPME_BLOCK_N * 32)
-            )
-            mask_512 = active_27.reshape(_SPME_BLOCK_N * 32)
-            if interpret:
-                def _serial_atomic(k, _, idx_vec=flat_idx, w_vec=w_32, m_vec=mask_512):
-                    def _add(_a):
-                        plt.atomic_add(mesh_out_ref, (idx_vec[k],), w_vec[k])
+                wy_16 = _select_stencil3(wy, oy)
+                wz_16 = _select_stencil3(wz, oz)
+                active_yz = active_q[:, None] & in_yz[None, :]
+                q_wyz_16 = jnp.where(active_yz, qi[:, None] * (wy_16 * wz_16), zero)
+                mask_16 = active_yz.reshape(_SPME_BLOCK_N * 16)
 
-                    jax.lax.cond(m_vec[k], _add, lambda _a: None, None)
+                def _ox_step(ox_i, _):
+                    ix_plane = _wrap_grid_idx(gxi + (ox_i - jnp.int32(1)), Kx)[:, None] * jnp.int32(
+                        ky_kz
+                    )
+                    flat_idx_16 = (ix_plane + iyz_16).reshape(_SPME_BLOCK_N * 16)
+                    wx_i = jnp.where(
+                        ox_i == 0,
+                        wx[0],
+                        jnp.where(ox_i == 1, wx[1], wx[2]),
+                    )
+                    w_16 = (wx_i[:, None] * q_wyz_16).astype(dtype).reshape(_SPME_BLOCK_N * 16)
+                    if interpret:
+                        def _serial_atomic(k, _, idx_vec=flat_idx_16, w_vec=w_16, m_vec=mask_16):
+                            def _add(_a):
+                                plt.atomic_add(mesh_out_ref, (idx_vec[k],), w_vec[k])
 
-                jax.lax.fori_loop(0, _SPME_BLOCK_N * 32, _serial_atomic, None)
+                            jax.lax.cond(m_vec[k], _add, lambda _a: None, None)
+
+                        jax.lax.fori_loop(0, _SPME_BLOCK_N * 16, _serial_atomic, None)
+                    else:
+                        plt.atomic_add(mesh_out_ref, (flat_idx_16,), w_16, mask=mask_16)
+
+                jax.lax.fori_loop(jnp.int32(0), jnp.int32(3), _ox_step, None)
+
+            if use_brick:
+                # Track C3 / MK-70: Coalesced 8x8x8 local register brick when all 16
+                # spatially sorted atoms' 3x3x3 C2OSpline<3> stencils lie within an
+                # 8x8x8 sub-brick (center span <= 5 cells per axis, active X-planes <= 8).
+                first_lane = jnp.min(
+                    jnp.where(active_q, local_idx, jnp.int32(_SPME_BLOCK_N))
+                ).astype(jnp.int32)
+                is_first = local_idx == first_lane
+                g0_x = jnp.sum(jnp.where(is_first, gxi, jnp.int32(0)), dtype=jnp.int32).astype(
+                    jnp.int32
+                )
+                g0_y = jnp.sum(jnp.where(is_first, gyi, jnp.int32(0)), dtype=jnp.int32).astype(
+                    jnp.int32
+                )
+                g0_z = jnp.sum(jnp.where(is_first, gzi, jnp.int32(0)), dtype=jnp.int32).astype(
+                    jnp.int32
+                )
+
+                rel_x = jnp.where(
+                    active_q,
+                    _wrap_grid_idx(gxi - g0_x + jnp.int32(Kx // 2), Kx) - jnp.int32(Kx // 2),
+                    jnp.int32(0),
+                ).astype(jnp.int32)
+                rel_y = jnp.where(
+                    active_q,
+                    _wrap_grid_idx(gyi - g0_y + jnp.int32(Ky // 2), Ky) - jnp.int32(Ky // 2),
+                    jnp.int32(0),
+                ).astype(jnp.int32)
+                rel_z = jnp.where(
+                    active_q,
+                    _wrap_grid_idx(gzi - g0_z + jnp.int32(Kz // 2), Kz) - jnp.int32(Kz // 2),
+                    jnp.int32(0),
+                ).astype(jnp.int32)
+
+                min_rx = jnp.min(rel_x).astype(jnp.int32)
+                max_rx = jnp.max(rel_x).astype(jnp.int32)
+                min_ry = jnp.min(rel_y).astype(jnp.int32)
+                max_ry = jnp.max(rel_y).astype(jnp.int32)
+                min_rz = jnp.min(rel_z).astype(jnp.int32)
+                max_rz = jnp.max(rel_z).astype(jnp.int32)
+
+                fits_brick = (
+                    ((max_rx - min_rx) <= 5)
+                    & ((max_ry - min_ry) <= 5)
+                    & ((max_rz - min_rz) <= 5)
+                )
+
+                def _brick_spread(_):
+                    dx = (rel_x - min_rx).astype(jnp.int32)
+                    dy = (rel_y - min_ry).astype(jnp.int32)
+                    dz = (rel_z - min_rz).astype(jnp.int32)
+                    u8 = jnp.arange(8, dtype=jnp.int32)[None, :]
+
+                    wy_8 = jnp.where(
+                        active_q[:, None], _select_stencil3(wy, u8 - dy[:, None]), zero
+                    )
+                    wz_8 = jnp.where(
+                        active_q[:, None], _select_stencil3(wz, u8 - dz[:, None]), zero
+                    )
+
+                    u8_1d = jnp.arange(8, dtype=jnp.int32)
+                    iy_8 = _wrap_grid_idx(g0_y + min_ry - jnp.int32(1) + u8_1d, Ky)
+                    iz_8 = _wrap_grid_idx(g0_z + min_rz - jnp.int32(1) + u8_1d, Kz)
+                    iyz_64 = (
+                        mesh_base + (iy_8[:, None] * jnp.int32(Kz) + iz_8[None, :]).reshape(64)
+                    ).astype(jnp.int32)
+
+                    ix_base = (g0_x + min_rx - jnp.int32(1)).astype(jnp.int32)
+                    n_x_planes = (max_rx - min_rx + jnp.int32(3)).astype(jnp.int32)
+
+                    def _ux_step(ux_i, _):
+                        off_x = (ux_i - dx).astype(jnp.int32)
+                        wx_u = jnp.where(
+                            off_x == 0,
+                            wx[0],
+                            jnp.where(
+                                off_x == 1,
+                                wx[1],
+                                jnp.where(off_x == 2, wx[2], zero),
+                            ),
+                        )
+                        q_wx_u = jnp.where(active_q, qi * wx_u, zero)
+                        q_wxy_8 = q_wx_u[:, None] * wy_8
+                        brick_plane = jnp.sum(
+                            (q_wxy_8[:, :, None] * wz_8[:, None, :]).reshape(_SPME_BLOCK_N, 64),
+                            axis=0,
+                        ).astype(dtype)
+                        ix_u = _wrap_grid_idx(ix_base + ux_i, Kx)
+                        flat_idx_64 = (ix_u * jnp.int32(ky_kz) + iyz_64).astype(jnp.int32)
+                        nz_mask = jnp.abs(brick_plane) > zero
+                        if interpret:
+                            def _serial_b(k, _, idx_v=flat_idx_64, p_v=brick_plane, m_v=nz_mask):
+                                def _add(_a):
+                                    plt.atomic_add(mesh_out_ref, (idx_v[k],), p_v[k])
+
+                                jax.lax.cond(m_v[k], _add, lambda _a: None, None)
+
+                            jax.lax.fori_loop(0, 64, _serial_b, None)
+                        else:
+                            plt.atomic_add(mesh_out_ref, (flat_idx_64,), brick_plane, mask=nz_mask)
+
+                    jax.lax.fori_loop(jnp.int32(0), n_x_planes, _ux_step, None)
+
+                jax.lax.cond(fits_brick, _brick_spread, _scatter_fallback, None)
             else:
-                plt.atomic_add(mesh_out_ref, (flat_idx,), w_32, mask=mask_512)
+                _scatter_fallback(None)
 
         jax.lax.cond(
             jnp.max(active_q.astype(jnp.int32)) > 0,
@@ -1544,7 +1674,7 @@ def _gather_3pt_pallas_soa(  # noqa: PLR0913
     force_accum: tuple[jax.Array, jax.Array, jax.Array] | None = None,
     is_triclinic: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array | None]:
-    """Zero-glue SoA Pallas C2OSpline<3> force/potential gather using single-shot masked (16, 32) stencil."""
+    """Zero-glue SoA Pallas C2OSpline<3> force/potential gather with streamed 3-plane (16, 16) stencil."""
     interpret = bool(interpret) or in_export_context()
     b_pos, b_q, b_m, b_box, b_mesh = in_batched
     box_stride = 9 if is_triclinic else 3
@@ -1648,42 +1778,63 @@ def _gather_3pt_pallas_soa(  # noqa: PLR0913
             gyi = gy.astype(jnp.int32)
             gzi = gz.astype(jnp.int32)
 
-            s32 = jnp.arange(32, dtype=jnp.int32)
-            in_s = s32 < 27
-            ox_1d = s32 // 9
-            rem_1d = s32 - 9 * ox_1d
-            oy_1d = rem_1d // 3
-            oz_1d = rem_1d - 3 * oy_1d
-            ox = ox_1d[None, :]
+            # Track C3: Separable (_SPME_BLOCK_N=16, 16) YZ-plane stencil (9 active 3x3
+            # points) streamed across 3 X-planes via fori_loop to cut peak live stencil
+            # registers (~4.5x vs single-shot (16, 32)) and eliminate .local stack alloc.
+            s_yz = jnp.arange(16, dtype=jnp.int32)
+            in_yz = s_yz < 9
+            oy_1d = jnp.where(
+                s_yz < 3,
+                jnp.int32(0),
+                jnp.where(s_yz < 6, jnp.int32(1), jnp.int32(2)),
+            )
+            oz_1d = s_yz - jnp.int32(3) * oy_1d
             oy = oy_1d[None, :]
             oz = oz_1d[None, :]
 
-            ix = _wrap_grid_idx(gxi[:, None] + ox - 1, Kx)
-            iy = _wrap_grid_idx(gyi[:, None] + oy - 1, Ky)
-            iz = _wrap_grid_idx(gzi[:, None] + oz - 1, Kz)
-            flat_idx_512 = (
-                mesh_base + (ix * jnp.int32(Ky) + iy) * jnp.int32(Kz) + iz
-            ).reshape(_SPME_BLOCK_N * 32)
-            mask_512 = (active_lane[:, None] & in_s[None, :]).reshape(_SPME_BLOCK_N * 32)
-            t_32 = _pl_load(
-                theta_flat_ref,
-                (flat_idx_512,),
-                mask=mask_512,
-                other=zero,
-            ).reshape(_SPME_BLOCK_N, 32)
+            iy_16 = _wrap_grid_idx(gyi[:, None] + oy - 1, Ky)
+            iz_16 = _wrap_grid_idx(gzi[:, None] + oz - 1, Kz)
+            iyz_16 = mesh_base + iy_16 * jnp.int32(Kz) + iz_16
 
-            wx_32 = _select_stencil3(wx, ox)
-            wy_32 = _select_stencil3(wy, oy)
-            wz_32 = _select_stencil3(wz, oz)
-            dwx_32 = _select_stencil3(dwx, ox)
-            dwy_32 = _select_stencil3(dwy, oy)
-            dwz_32 = _select_stencil3(dwz, oz)
+            # Precompute only wyz_16 outside the 3-plane X loop; compute dwyz_16 and
+            # wdyz_16 sequentially on the fly inside the loop to reduce live (16, 16)
+            # register arrays across the global theta load.
+            wyz_16 = _select_stencil3(wy, oy) * _select_stencil3(wz, oz)
 
-            wyz_32 = wy_32 * wz_32
-            acc_dx = jnp.sum(dwx_32 * wyz_32 * t_32, axis=-1)
-            acc_dy = jnp.sum(wx_32 * dwy_32 * wz_32 * t_32, axis=-1)
-            acc_dz = jnp.sum(wx_32 * wy_32 * dwz_32 * t_32, axis=-1)
-            acc_dq = jnp.sum(wx_32 * wyz_32 * t_32, axis=-1) if compute_dq else zero_vec
+            mask_16 = (active_lane[:, None] & in_yz[None, :]).reshape(_SPME_BLOCK_N * 16)
+            ky_kz = Ky * Kz
+
+            def _x_plane_step(ox_i, carry):
+                acc_dx_c, acc_dy_c, acc_dz_c, acc_dq_c = carry
+                ix_plane = _wrap_grid_idx(gxi + (ox_i - jnp.int32(1)), Kx)[:, None] * jnp.int32(
+                    ky_kz
+                )
+                flat_idx_16 = (ix_plane + iyz_16).reshape(_SPME_BLOCK_N * 16)
+                t_16 = _pl_load(
+                    theta_flat_ref,
+                    (flat_idx_16,),
+                    mask=mask_16,
+                    other=zero,
+                ).reshape(_SPME_BLOCK_N, 16)
+                sum_wyz = jnp.sum(wyz_16 * t_16, axis=-1)
+                dwyz_16 = _select_stencil3(dwy, oy) * _select_stencil3(wz, oz)
+                sum_dwyz = jnp.sum(dwyz_16 * t_16, axis=-1)
+                wdyz_16 = _select_stencil3(wy, oy) * _select_stencil3(dwz, oz)
+                sum_wdyz = jnp.sum(wdyz_16 * t_16, axis=-1)
+                wx_i = jnp.where(ox_i == 0, wx[0], jnp.where(ox_i == 1, wx[1], wx[2]))
+                dwx_i = jnp.where(ox_i == 0, dwx[0], jnp.where(ox_i == 1, dwx[1], dwx[2]))
+                acc_dx_n = acc_dx_c + dwx_i * sum_wyz
+                acc_dy_n = acc_dy_c + wx_i * sum_dwyz
+                acc_dz_n = acc_dz_c + wx_i * sum_wdyz
+                acc_dq_n = acc_dq_c + wx_i * sum_wyz if compute_dq else acc_dq_c
+                return (acc_dx_n, acc_dy_n, acc_dz_n, acc_dq_n)
+
+            acc_dx, acc_dy, acc_dz, acc_dq = jax.lax.fori_loop(
+                jnp.int32(0),
+                jnp.int32(3),
+                _x_plane_step,
+                (zero_vec, zero_vec, zero_vec, zero_vec),
+            )
 
             f_scale = jnp.asarray(force_scale, dtype=dtype)
             q_scale = jnp.asarray(pot_scale, dtype=dtype)
