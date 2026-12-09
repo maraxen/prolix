@@ -453,7 +453,9 @@ def _eval_ensemble_forces_morton(
         precision="mixed",
         knob_surface=ks,
     )
-    entry = plan._build_morton_soa_runner([bun], gamma=0.0, nl_update_every=25)
+    entry = plan._build_morton_soa_runner(
+        [bun], integration_prefix=None, gamma=0.0, nl_update_every=25, nb_cfg=None
+    )
     tp0 = entry["tp0"]
     n_act = int(entry["n_act"])
     n_act_pad = int(entry["n_act_pad"])
@@ -513,7 +515,9 @@ def _run_nve_drift_morton(
         precision="mixed",
         knob_surface=ks,
     )
-    entry = plan._build_morton_soa_runner([bun_f64], gamma=0.0, nl_update_every=sample_every)
+    entry = plan._build_morton_soa_runner(
+        [bun_f64], integration_prefix=None, gamma=0.0, nl_update_every=sample_every, nb_cfg=None
+    )
     eval_f = entry["eval_morton_forces"]
     N = int(entry["N"])
     n_real = int(entry["n_reals"][0])
@@ -533,7 +537,7 @@ def _run_nve_drift_morton(
     sig_b = jnp_mod.asarray(bun_f64.sigmas[:N], dtype=jnp_mod.float32)[None, :]
     eps_b = jnp_mod.asarray(bun_f64.epsilons[:N], dtype=jnp_mod.float32)[None, :]
     wi_b = jnp_mod.asarray(bun_f64.water_indices, dtype=jnp_mod.int32)[None, :, :]
-    wm_b = jnp_mod.asarray(bun_f64.water_mask, dtype=jnp_mod.bool_)[None, :]
+    wm_b = jnp_mod.asarray(bun_f64.water_mask, dtype=jnp_mod.int32)[None, :]
     n_waters_real = int(jnp_mod.sum(wm_b))
     has_cons = (
         getattr(bun_f64, "constraint_pairs", None) is not None
