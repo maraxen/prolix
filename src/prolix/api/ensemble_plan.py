@@ -751,7 +751,19 @@ def _extract_water_settle_params(
                     if cand_mo > 0.0 and cand_mh > 0.0:
                         m_o = cand_mo
                         m_h = cand_mh
-    return r_oh, r_hh, m_o, m_h
+
+    # Snap float32-quantized canonical TIP3P values back to exact float64 literals
+    # so float64 Bundle/EnsemblePlan runs stay bitwise-consistent with settle_langevin
+    # defaults while preserving genuine HMR or non-TIP3P water parameters.
+    def _snap_tip3p(val: float, default: float) -> float:
+        return default if abs(val - default) <= 1e-6 else val
+
+    return (
+        _snap_tip3p(r_oh, 0.9572),
+        _snap_tip3p(r_hh, 1.5139),
+        _snap_tip3p(m_o, 15.999),
+        _snap_tip3p(m_h, 1.008),
+    )
 
 
 def _canonical_box_mat_np(box_raw: Any) -> tuple[np.ndarray, bool]:

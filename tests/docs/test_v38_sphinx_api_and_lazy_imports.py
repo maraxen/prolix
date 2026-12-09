@@ -40,7 +40,18 @@ def test_allowed_physics_lazy_is_empty_and_ast_graph_has_at_most_two_lazy_import
   assert graph.cycles == [], f"Unexpected top-level import cycles: {graph.cycles}"
 
   all_lazy = [(mod, target, lineno) for mod, items in graph.lazy.items() for target, lineno in items]
-  assert len(all_lazy) <= 2, f"Expected <= 2 lazy intra-package imports, got {len(all_lazy)}: {all_lazy}"
+  allowed_lazy = arch_mod.ALLOWED_CYCLE_DODGES | arch_mod.ALLOWED_AGENT_LAZY
+  assert {(mod, target) for mod, target, _lineno in all_lazy} <= allowed_lazy, (
+    f"Unexpected lazy intra-package imports outside allowlist: {all_lazy}"
+  )
+  non_agent_lazy = [
+    (mod, target, lineno)
+    for mod, target, lineno in all_lazy
+    if (mod, target) not in arch_mod.ALLOWED_AGENT_LAZY
+  ]
+  assert len(non_agent_lazy) <= 2, (
+    f"Expected <= 2 non-agent lazy intra-package imports, got {len(non_agent_lazy)}: {non_agent_lazy}"
+  )
   assert "prolix.physics.flash_explicit" not in graph.lazy
   assert "prolix.physics.pme" not in graph.lazy
 

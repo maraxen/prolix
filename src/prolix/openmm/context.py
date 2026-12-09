@@ -3207,12 +3207,29 @@ def _build_context_morton_runner(  # noqa: PLR0913
                 qp = _pad_atom_1d(q_b_in, 0.0)
                 sp = _pad_atom_1d(sig_b_in, 1.0)
                 ep = _pad_atom_1d(eps_b_in, 0.0)
+                sig_m_new = jnp.take_along_axis(sp, tp_in.perm, axis=1)
+                eps_m_new = jnp.take_along_axis(ep, tp_in.perm, axis=1)
+                sig_half_m_new = (
+                    (0.5 * sig_m_new).astype(jnp.float32)
+                    if tp_in.sig_half_m is not None
+                    else None
+                )
+                sq_eps_m_new = (
+                    jnp.sqrt(
+                        jnp.maximum(
+                            eps_m_new.astype(jnp.float32),
+                            jnp.asarray(0.0, dtype=jnp.float32),
+                        )
+                    )
+                    if tp_in.sq_eps_m is not None
+                    else None
+                )
                 return MortonTilePairState(
                     tp_in.perm,
                     tp_in.inv_perm,
                     jnp.take_along_axis(qp, tp_in.perm, axis=1),
-                    jnp.take_along_axis(sp, tp_in.perm, axis=1),
-                    jnp.take_along_axis(ep, tp_in.perm, axis=1),
+                    sig_m_new,
+                    eps_m_new,
                     tp_in.mask_m,
                     tp_in.pair_ti,
                     tp_in.pair_tj,
@@ -3224,6 +3241,8 @@ def _build_context_morton_runner(  # noqa: PLR0913
                     n_act_blocks=n_act_blocks,
                     max_pairs=max_pairs,
                     pair_chunk_mask=tp_in.pair_chunk_mask,
+                    sig_half_m=sig_half_m_new,
+                    sq_eps_m=sq_eps_m_new,
                 )
 
             tp_k = jax.lax.cond(forces_dirty_b, _refresh_params, lambda _: tp_in, None)
@@ -4204,12 +4223,29 @@ def _build_context_morton_runner(  # noqa: PLR0913
                 qp = _pad_atom_1d(q_b_in, 0.0)
                 sp = _pad_atom_1d(sig_b_in, 1.0)
                 ep = _pad_atom_1d(eps_b_in, 0.0)
+                sig_m_new = jnp.take_along_axis(sp, tp_in.perm, axis=1)
+                eps_m_new = jnp.take_along_axis(ep, tp_in.perm, axis=1)
+                sig_half_m_new = (
+                    (0.5 * sig_m_new).astype(jnp.float32)
+                    if tp_in.sig_half_m is not None
+                    else None
+                )
+                sq_eps_m_new = (
+                    jnp.sqrt(
+                        jnp.maximum(
+                            eps_m_new.astype(jnp.float32),
+                            jnp.asarray(0.0, dtype=jnp.float32),
+                        )
+                    )
+                    if tp_in.sq_eps_m is not None
+                    else None
+                )
                 return MortonTilePairState(
                     tp_in.perm,
                     tp_in.inv_perm,
                     jnp.take_along_axis(qp, tp_in.perm, axis=1),
-                    jnp.take_along_axis(sp, tp_in.perm, axis=1),
-                    jnp.take_along_axis(ep, tp_in.perm, axis=1),
+                    sig_m_new,
+                    eps_m_new,
                     tp_in.mask_m,
                     tp_in.pair_ti,
                     tp_in.pair_tj,
@@ -4221,6 +4257,8 @@ def _build_context_morton_runner(  # noqa: PLR0913
                     n_act_blocks=n_act_blocks,
                     max_pairs=max_pairs,
                     pair_chunk_mask=tp_in.pair_chunk_mask,
+                    sig_half_m=sig_half_m_new,
+                    sq_eps_m=sq_eps_m_new,
                 )
 
             tp_k = jax.lax.cond(forces_dirty_b, _refresh_params, lambda _: tp_in, None)
