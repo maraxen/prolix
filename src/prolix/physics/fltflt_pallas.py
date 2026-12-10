@@ -47,10 +47,40 @@ class FltFlt(NamedTuple):
 FltFltLike = FltFlt | tuple[jax.Array, jax.Array]
 
 
+def _ensure_multi_result_inline_asm_lowering() -> None:
+    """Unwrap JAX 0.10.2's extra list around multi-result Triton inline asm OpResultList."""
+    try:
+        from jax._src.pallas.triton import lowering as _triton_lowering
+        from jax._src.pallas.triton import primitives as _triton_primitives
+    except ImportError:
+        return
+    prim = _triton_primitives.elementwise_inline_asm_p
+    orig = _triton_lowering.triton_lowering_rules.get(prim)
+    if orig is None or getattr(orig, "__module__", None) == __name__:
+        return
+
+    def _patched_inline_asm_lowering(ctx, *args, **kwargs):
+        out = orig(ctx, *args, **kwargs)
+        if (
+            len(ctx.avals_out) > 1
+            and isinstance(out, list)
+            and len(out) == 1
+            and hasattr(out[0], "__len__")
+            and len(out[0]) == len(ctx.avals_out)
+        ):
+            return list(out[0])
+        return out
+
+    _patched_inline_asm_lowering.__module__ = __name__
+    _triton_lowering.triton_lowering_rules[prim] = _patched_inline_asm_lowering
+
+
 @contextlib.contextmanager
 def fltflt_triton_asm_context(enabled: bool = True):
     """Enable PTX ``rn.f32`` ``elementwise_inline_asm`` lowering inside a GPU Pallas kernel."""
     use_asm = bool(enabled) and (not in_export_context()) and (jax.default_backend() == "gpu")
+    if use_asm:
+        _ensure_multi_result_inline_asm_lowering()
     token = _IN_TRITON_ASM_CONTEXT.set(use_asm)
     try:
         yield
@@ -99,6 +129,7 @@ def _ptx_f32_op(asm: str, constraints: str, *xs: jax.Array | float) -> jax.Array
 
 
 def _ptx_f32_pair_op(asm: str, constraints: str, *xs: jax.Array | float) -> FltFlt:
+    _ensure_multi_result_inline_asm_lowering()
     bcast, orig_shape = _as_f32_same_shape(*xs)
     spec = jax.ShapeDtypeStruct(bcast[0].shape, jnp.float32)
     hi, lo = plt.elementwise_inline_asm(
