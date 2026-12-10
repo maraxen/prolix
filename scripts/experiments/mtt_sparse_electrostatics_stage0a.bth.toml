@@ -1,0 +1,57 @@
+[experiment]
+hypothesis = "Stage 0A static falsification screen (#7219): test whether Kirchhoff MTT / effective-resistance sparsification resists spectral collapse (delta_collapse >= 0.15) and beats Neyman force/heating-optimal sampling (>= 20%), while measuring exact thermostat feasibility (max_i dT_i <= 150 K) and N-scaling slope (beta <= 0.25) across atom, neutral-group, control-variate, RBE, and deterministic O(Nk) baselines under pinned AKMA parameters."
+stage_name = "exploration"
+novel = true
+claim_discriminates = ["H_mtt_sparse_viable", "H_non_mtt_sparse_viable", "H_sparse_farfield_falsified"]
+claim_isolates = ["C_spectral_collapse", "C_atom_vs_group_heating", "C_f2d_spanning_tree_anticancellation"]
+
+[controls]
+positive_outcome = ["mtt_survives", "pivot_to_non_mtt_survivor"]
+negative_outcome = ["falsified_all_sparse", "control_failure"]
+
+[outcomes.mtt_survives]
+condition = "p1_control_passed = true AND n3_control_passed = true AND any_mtt_passed_stage0a = true"
+decision = "advance surviving MTT variant(s) to Stage 1 FDT dynamics validation"
+reasoning = "Both synthetic controls passed, MTT avoided spectral collapse, beat Neyman by >=20%, stayed under thermostat ceiling (<=150 K), and achieved sub-divergent N-scaling (beta <= 0.25)"
+is_residual = false
+
+[outcomes.pivot_to_non_mtt_survivor]
+condition = "p1_control_passed = true AND n3_control_passed = true AND any_mtt_passed_stage0a = false AND any_sparse_survivor_for_stage1 = true"
+decision = "falsify dense-kernel MTT R_eff and pivot sparse Stage 1 validation to surviving non-MTT estimator(s)"
+reasoning = "Synthetic controls passed; dense-kernel MTT R_eff failed G0.1/G0.2/G0.3/G0.4, while neutral-group/control-variate Neyman or RBE cleared thermostat ceiling and scaling gates"
+is_residual = false
+
+[outcomes.falsified_all_sparse]
+condition = "p1_control_passed = true AND n3_control_passed = true AND any_mtt_passed_stage0a = false AND any_sparse_survivor_for_stage1 = false"
+decision = "halt sparse far-field electrostatics MD path; pivot MTT to low-conductance dielectric/QEq/allostery graphs"
+reasoning = "Synthetic controls passed, but neither MTT nor any sparse real/reciprocal candidate cleared Stage 0A feasibility and N-scaling gates at k<=64"
+is_residual = false
+
+[outcomes.control_failure]
+condition = "p1_control_passed = false OR n3_control_passed = false"
+decision = "reject run and debug estimator or Laplacian oracle"
+reasoning = "Synthetic control P1 (dumbbell R_eff non-collapse) or N3 (1/12 half-batch noise variance calibration) failed"
+is_residual = true
+
+[result_schema]
+p1_control_passed = "bool"
+p1_bridge_ratio = "float"
+n3_control_passed = "bool"
+n3_rel_err = "float"
+g01_mtt5a_s3_collapse_p90 = "float"
+g01_mtt5b_s3_collapse_p90 = "float"
+g01_mtt5b_budget_theft_ratio = "float"
+g02_mtt5b_vs_neyman_heat_ratio = "float"
+g02_mtt5c_vs_group_neyman_heat_ratio = "float"
+g03_atom_neyman_max_dT_K = "float"
+g03_group_neyman_max_dT_K = "float"
+g03_cv_group_neyman_max_dT_K = "float"
+g03_rbe_s2_max_dT_K = "float"
+g04_atom_neyman_beta = "float"
+g04_group_neyman_beta = "float"
+g04_cv_group_neyman_beta = "float"
+f2d_tree_vs_indep_var_ratio = "float"
+f6_efa_s3_min_kernel = "float"
+any_mtt_passed_stage0a = "bool"
+any_sparse_survivor_for_stage1 = "bool"
+best_survivor_name = "str"
