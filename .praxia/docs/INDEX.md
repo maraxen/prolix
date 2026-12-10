@@ -1,6 +1,9 @@
-# prolix Internal Docs
+# lever4-sub80us Internal Docs
+
+Superseded and archived docs: [HISTORY.md](HISTORY.md).
 
 ## Daily
+- [260904_overnight-decisions](daily/260904_overnight-decisions.md) — Decisions taken without a human gate during the L5 autonomous run on
 - [260426_sprint5-kups-crossval](daily/260426_sprint5-kups-crossval.md)
 - [260426_sprint6-npt-barostat](daily/260426_sprint6-npt-barostat.md)
 - [260425_sprint4-temperature-validation](daily/260425_sprint4-temperature-validation.md)
@@ -19,6 +22,7 @@
 - [260423_v030-phase1-complete](daily/260423_v030-phase1-complete.md)
 
 ## Handoffs
+- [261016_harness-state-snapshot](handoffs/261016_harness-state-snapshot.md) — Verbatim relocation of the sprint-status, epic phase-plan and backlog-priority blocks from the retired root GEMINI.md; a dated snapshot, not a ledger.
 - [260601_hp4-s71-campaign-close](handoffs/260601_hp4-s71-campaign-close.md) — HP4 §7.1 campaign close
 - [260601_p0-parallel-close](handoffs/260601_p0-parallel-close.md) — P0 closed: LFMiddle FALSIFIED, NPT KE fix confirmed (b6e5bb9)
 - [260601_p1a-close](handoffs/260601_p1a-close.md) — P1a MolecularBundle closed + NPT confirmed; next: P2b cross-val harness or Phase 5 thermostat
@@ -55,6 +59,8 @@
 - [260410_phase4-solvation-implementation-plan](plans/260410_phase4-solvation-implementation-plan.md)
 
 ## Specs
+- [261123_prolix-cli-mcp](specs/261123_prolix-cli-mcp.md) — Implementation spec for debt #3555: a cisternal-wired prolix CLI and MCP server (src/prolix/agent) exposing seconds-scale operations in-process on CPU and rendering or submitting long runs through myxcel; built on xtrax.agent.
+- [261026_epic-knob-governance-and-naurmalade-parity](specs/261026_epic-knob-governance-and-naurmalade-parity.md) — EPIC: Control-Knob Governance (redsox + bathos) & naurmalade Feature Parity
 - [260827_nb-parity-1vii-nl-switch-energy-compare](specs/260827_nb-parity-1vii-nl-switch-energy-compare.md) — NB-PARITY-1VII-NL — Prolix NL+switch vs vendored 1vii gold (energy_fn_from_bundle)
 - [260824_neighbor-list-config](specs/260824_neighbor-list-config.md) — OpenMM-shaped NonbondedConfig / NL Verlet+LJ-switch; flash tile JAX; vendored OpenMM 8.3.1 gold campaign (Pallas deferred)
 - [260820_jax-profiling-skill-DRAFT](specs/260820_jax-profiling-skill-DRAFT.md) — DRAFT source for the xtrax `jax-profiling` skill (not P9; fill §Open after Stage-2 pull → rank → kernel decision)
@@ -89,7 +95,6 @@
 - [260709_xr-shadow](specs/260709_xr-shadow.md) — XR-SHADOW — fitting↔MD plan equality
 - [260709_xr-sink-xtc](specs/260709_xr-sink-xtc.md) — XR-SINK-XTC
 - [260709_xr-vacuum-dt](specs/260709_xr-vacuum-dt.md) — XR-VACUUM-DT — vacuum-protein timestep policy
-- [260709_xtrax-rewire-epic-DRAFT](specs/260709_xtrax-rewire-epic-DRAFT.md) — DRAFT — Prolix × xtrax 0.4 rewire epic
 - [260709_xtrax-rewire-epic](specs/260709_xtrax-rewire-epic.md) — Prolix × xtrax 0.4 rewire epic
 - [260706_b1-core-md-path-fix](specs/260706_b1-core-md-path-fix.md) — Prolix core MD-path fix — make MolecularBundle run real proteins (B1 unblock)
 - [260601_p2b-crossval-harness](specs/260601_p2b-crossval-harness.md) — P2b nonbonded parity leg (f1–f7, already implemented); scope + forward pointers
@@ -101,6 +106,8 @@
 - [260526_p2a-openmm-parity-bonded](specs/260526_p2a-openmm-parity-bonded.md) — Fixer-executable spec with task decomposition and gates
 - [260521_bundle-port-spec](specs/260521_bundle-port-spec.md)
 - [260423_v030-phase2-validation-spec](specs/260423_v030-phase2-validation-spec.md)
+
+## Manifests
 
 ## Actuation Surfaces
 
@@ -126,6 +133,7 @@
 - [praxia_id_map](audits/xr_rewire_challenges/praxia_id_map.json)
 
 ## Research
+- [261210_acemd-engine-audit](research/261210_acemd-engine-audit.md) — Audit of Acellera's AI-written MIT-licensed GPU MD engine (reference-2, commit bbb8729), separating silent Hamiltonian truncation and benchmark-overfitted dispatch guards from genuine BCC mesh, role-split pair list, Tensor-Core screening, and CUDA graph insights, plus verifier-hardening lessons for Prolix and Bathos.
 - [260901_nl-bucketing-runtime-tax-single-system-production](research/260901_nl-bucketing-runtime-tax-single-system-production.md) — Size-bucketing (meant to share compiled programs across differently-shaped systems) inflates neighbor-list capacity K by ~2.1x based on bucket padding, imposing a permanent ~2.7x per-step runtime tax on single-protein production trajectories that have no other shape to share a compile with.
 - [260831_stage-2-profiling-sweep-synthesis-full-md-path-matrix-p7-stage2-full-md-production-defaults](research/260831_stage-2-profiling-sweep-synthesis-full-md-path-matrix-p7-stage2-full-md-production-defaults.md) — Synthesizes 3 open bathos campaigns (#4326): NL vs flash vs dense harness quality + preliminary ranking, a sidecar-schema-mismatch bug that made every p7-stage2 flash-vs-dense sweep run gate-fail regardless of content, and confirmation that full-md-production-defaults was pre-registered but never executed.
 - [260710_xtrax-rewire-epic-closeout-audit](research/260710_xtrax-rewire-epic-closeout-audit.md)
@@ -175,7 +183,21 @@
 ## Preregistration
 
 ## Reference
+- [261026_main_vs_b1full_trial_merge](reference/261026_main_vs_b1full_trial_merge.md)
+- [261025_import_architecture_hardening](reference/261025_import_architecture_hardening.md)
+- [261024_pallas_vs_xla_scaling_results](reference/261024_pallas_vs_xla_scaling_results.md)
 - [261023_xtrax_composition_and_pallas_optimization_guide](reference/261023_xtrax_composition_and_pallas_optimization_guide.md)
+- [261007_batched-production-simulations](reference/261007_batched-production-simulations.md) — Cold-start LangevinState initialization for batched_produce, moved verbatim from CLAUDE.md.
+- [261007_bathos-anti-patterns](reference/261007_bathos-anti-patterns.md) — bathos provenance failures and the fix for each, moved verbatim from CLAUDE.md.
+- [261007_bathos-query-patterns](reference/261007_bathos-query-patterns.md) — bathos sql, campaign review, and compact commands, moved verbatim from CLAUDE.md.
+- [261007_cluster-common-commands](reference/261007_cluster-common-commands.md) — Engaging cluster login, workspace sync, submit, and queue commands moved verbatim from CLAUDE.md.
+- [261007_phase2-background](reference/261007_phase2-background.md) — Explicit-solvent temperature-control approaches investigated in Phase 2, moved verbatim from CLAUDE.md.
+- [261007_phase2-dt-cap](reference/261007_phase2-dt-cap.md) — SETTLE-thermostat kinetic-energy feedback explanation and the production-scale dt lift, moved verbatim from CLAUDE.md.
+- [261007_phase2-files-affected](reference/261007_phase2-files-affected.md) — Per-file inventory for the explicit-solvent integrator, moved verbatim from CLAUDE.md.
+- [261007_phase2-production-usage](reference/261007_phase2-production-usage.md) — NVT and NPT call patterns for settle_langevin and settle_csvr_npt, moved verbatim from CLAUDE.md.
+- [261007_phase2-references](reference/261007_phase2-references.md) — SETTLE and stochastic cell rescaling citations, moved verbatim from CLAUDE.md.
+- [261007_project-state-snapshot](reference/261007_project-state-snapshot.md) — Verbatim relocation of CLAUDE.md blocks that record sprint status, release history, roadmap plans, and dated campaign results.
+- [261007_testing-and-validation](reference/261007_testing-and-validation.md) — Pytest command catalog and CI JSON report queries moved verbatim from CLAUDE.md.
 - [260901_named-scope-attribution-limits](reference/260901_named-scope-attribution-limits.md) — Why some prolix named_scope labels never resolve under XLA fusion, preserved from scripts/profiling/trace.py before the xtrax.profiling migration
 - [260415_explicit-solvent-runbook](reference/260415_explicit-solvent-runbook.md)
 - [230912_dmff](reference/230912_dmff.md) — DMFF: An Open-Source Automatic Differentiable Platform for Molecular Force Field Development and MD Simulation — Wang, Li, Yang et al., JCTC, 2023
