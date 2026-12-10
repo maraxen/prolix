@@ -59,6 +59,7 @@ Superseded and archived docs: [HISTORY.md](HISTORY.md).
 - [260410_phase4-solvation-implementation-plan](plans/260410_phase4-solvation-implementation-plan.md)
 
 ## Specs
+- [261210_mtt-effective-resistance-sparse-electrostatics-spike](specs/261210_mtt-effective-resistance-sparse-electrostatics-spike.md) — Falsifiable Stage 0A/1/2 specification testing effective-resistance graph sparsification, neutral-group/control-variate Neyman sampling, and FDT-consistent thermostat/DPD compensation for sparse far-field electrostatics in Prolix, hardened against spectral collapse, diagonal-cancellation blowup, FDT violation, and O(N^2) sampling walls.
 - [261123_prolix-cli-mcp](specs/261123_prolix-cli-mcp.md) — Implementation spec for debt #3555: a cisternal-wired prolix CLI and MCP server (src/prolix/agent) exposing seconds-scale operations in-process on CPU and rendering or submitting long runs through myxcel; built on xtrax.agent.
 - [261026_epic-knob-governance-and-naurmalade-parity](specs/261026_epic-knob-governance-and-naurmalade-parity.md) — EPIC: Control-Knob Governance (redsox + bathos) & naurmalade Feature Parity
 - [260827_nb-parity-1vii-nl-switch-energy-compare](specs/260827_nb-parity-1vii-nl-switch-energy-compare.md) — NB-PARITY-1VII-NL — Prolix NL+switch vs vendored 1vii gold (energy_fn_from_bundle)
