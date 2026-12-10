@@ -5,6 +5,11 @@ novel = true
 claim_discriminates = ["H_mtt_sparse_viable", "H_non_mtt_sparse_viable", "H_sparse_farfield_falsified"]
 claim_isolates = ["C_spectral_collapse", "C_atom_vs_group_heating", "C_f2d_spanning_tree_anticancellation"]
 
+[observe]
+outputs = ["outputs/experiments/mtt_stage0a/mtt_stage0a_results.json"]
+looking_for = "Whether Kirchhoff MTT/R_eff avoids spectral collapse (delta_collapse >= 0.15) and beats Neyman heating variance by >= 20%, and whether any sparse far-field estimator stays under max_i dT_i <= 150 K with sub-divergent N-scaling (beta <= 0.25)."
+sanity = ["p1_control_passed = true", "n3_control_passed = true"]
+
 [controls]
 positive_outcome = ["mtt_survives", "pivot_to_non_mtt_survivor"]
 negative_outcome = ["falsified_all_sparse", "control_failure"]
@@ -14,18 +19,21 @@ condition = "p1_control_passed = true AND n3_control_passed = true AND any_mtt_p
 decision = "advance surviving MTT variant(s) to Stage 1 FDT dynamics validation"
 reasoning = "Both synthetic controls passed, MTT avoided spectral collapse, beat Neyman by >=20%, stayed under thermostat ceiling (<=150 K), and achieved sub-divergent N-scaling (beta <= 0.25)"
 is_residual = false
+source = "provisional:Stage 0A falsification gates G0.1-G0.4 from adversarially cohered spike spec 261210_mtt-effective-resistance-sparse-electrostatics-spike.md"
 
 [outcomes.pivot_to_non_mtt_survivor]
 condition = "p1_control_passed = true AND n3_control_passed = true AND any_mtt_passed_stage0a = false AND any_sparse_survivor_for_stage1 = true"
 decision = "falsify dense-kernel MTT R_eff and pivot sparse Stage 1 validation to surviving non-MTT estimator(s)"
 reasoning = "Synthetic controls passed; dense-kernel MTT R_eff failed G0.1/G0.2/G0.3/G0.4, while neutral-group/control-variate Neyman or RBE cleared thermostat ceiling and scaling gates"
 is_residual = false
+source = "provisional:Stage 0A falsification gates G0.1-G0.4 from adversarially cohered spike spec 261210_mtt-effective-resistance-sparse-electrostatics-spike.md"
 
 [outcomes.falsified_all_sparse]
 condition = "p1_control_passed = true AND n3_control_passed = true AND any_mtt_passed_stage0a = false AND any_sparse_survivor_for_stage1 = false"
 decision = "halt sparse far-field electrostatics MD path; pivot MTT to low-conductance dielectric/QEq/allostery graphs"
 reasoning = "Synthetic controls passed, but neither MTT nor any sparse real/reciprocal candidate cleared Stage 0A feasibility and N-scaling gates at k<=64"
 is_residual = false
+source = "provisional:Stage 0A falsification gates G0.1-G0.4 from adversarially cohered spike spec 261210_mtt-effective-resistance-sparse-electrostatics-spike.md"
 
 [outcomes.control_failure]
 condition = "p1_control_passed = false OR n3_control_passed = false"
