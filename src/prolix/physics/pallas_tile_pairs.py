@@ -1157,12 +1157,10 @@ def _pl_atomic_or_i32_1d(
         def _do(_):
             cur = _pl_load(ref, (ik + z0,))[0]
             _pl_store(ref, (ik + z0,), (cur | vk)[None])
-            return jnp.int32(0)
 
-        _ = jax.lax.cond(mk, _do, lambda _: jnp.int32(0), None)
-        return jnp.int32(0)
+        jax.lax.cond(mk, _do, lambda _: None, None)
 
-    _ = jax.lax.fori_loop(jnp.int32(0), jnp.int32(n_el), _step, jnp.int32(0))
+    jax.lax.fori_loop(jnp.int32(0), jnp.int32(n_el), _step, None)
 
 
 def _stamp_excl_bitmasks_gpu(
@@ -1318,13 +1316,11 @@ def _stamp_excl_bitmasks_gpu(
 
             def _st_full(_):
                 _pl_atomic_or_i32_1d(ef_out_ref, dst, bit_val, ok, interpret)
-                return jnp.int32(0)
 
             def _st_14(_):
                 _pl_atomic_or_i32_1d(e14_out_ref, dst, bit_val, ok, interpret)
-                return jnp.int32(0)
 
-            _ = jax.lax.cond(is_14_blk, _st_14, _st_full, None)
+            jax.lax.cond(is_14_blk, _st_14, _st_full, None)
         elif n_full > 0:
             _pl_atomic_or_i32_1d(ef_out_ref, dst, bit_val, ok, interpret)
         else:
@@ -1712,12 +1708,11 @@ def _discover_pairs_gpu(  # noqa: PLR0913
                                 jnp.zeros(tj_v.shape, dtype=jnp.int32),
                             )
                             _pl_store(out_refs[2], (s_dst,), cm_v.astype(jnp.int32), mask=w_ok)
-                            return jnp.int32(0)
 
-                        _ = jax.lax.cond(
+                        jax.lax.cond(
                             jnp.max(w_ok.astype(jnp.int32)) > 0,
                             _emit_cmask,
-                            lambda _: jnp.int32(0),
+                            lambda _: None,
                             None,
                         )
                 return (cur_cnt + n_add).astype(jnp.int32)
