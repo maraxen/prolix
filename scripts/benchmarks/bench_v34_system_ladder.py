@@ -445,6 +445,11 @@ def _build_openmm_explicit_system(
         if ow < n_real and h1 < n_real and h2 < n_real:
             bonded_pairs.append((ow, h1))
             bonded_pairs.append((ow, h2))
+    seen_bonds: set[tuple[int, int]] = {(min(a, b), max(a, b)) for a, b in bonded_pairs}
+    for ci, cj in sorted(constrained_solute_set):
+        if (ci, cj) not in seen_bonds:
+            bonded_pairs.append((ci, cj))
+            seen_bonds.add((ci, cj))
     nb_force.createExceptionsFromBonds(bonded_pairs, 1.0 / 1.2, 0.5)
     if getattr(bundle, "exception_pairs", None) is not None and getattr(bundle, "exception_mask", None) is not None:
         ep_np = np.asarray(bundle.exception_pairs, dtype=np.int32)
