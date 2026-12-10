@@ -12,6 +12,17 @@ source "$(dirname "${BASH_SOURCE[0]}")/_common_env.sh"
 
 # bath conventions
 export BTH_PROJECT_SLUG="${BTH_PROJECT_SLUG:-prolix}"
+# Ensure user-installed `bth` (`uv tool install bathos`) is on PATH even under
+# minimal non-login sbatch shells where ~/.bashrc is not sourced.
+for _bth_dir in "${HOME}/.local/bin" "${HOME}/.local/share/uv/tools/bathos/bin"; do
+    if [[ -d "${_bth_dir}" ]]; then
+        case ":${PATH}:" in
+            *":${_bth_dir}:"*) ;;
+            *) export PATH="${_bth_dir}:${PATH}" ;;
+        esac
+    fi
+done
+unset _bth_dir
 # SLURM_JOB_ID auto-captured by `bth run`.
 #
 # Do NOT pin BTH_CATALOG_DIR here. Since the bathos run-log cut-over (Engaging
