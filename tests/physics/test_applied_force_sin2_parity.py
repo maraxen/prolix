@@ -620,7 +620,7 @@ def test_sin2_12step_openmm_custom_external_force_parity():
     box_len = 28.0
     cutoff = 7.5
     pme_alpha = 0.34
-    pme_grid = 48
+    pme_grid = 64
     n_steps = 12
     dt_fs = 1.0
     dt_akma = dt_fs / float(AKMA_TIME_UNIT_FS)
