@@ -223,7 +223,7 @@ def ffi_nonbonded_tile_pairs_fwd(  # noqa: PLR0913
     c_rf: float,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Invoke the CUDA XLA FFI warp-shuffle 32x32 nonbonded forward kernel."""
-    if not _ensure_ffi_registered():
+    if not ffi_available():
         raise RuntimeError(
             "Prolix CUDA FFI nonbonded library is not available. "
             "Build with `setup.py build_ext --inplace` in a CUDA environment."

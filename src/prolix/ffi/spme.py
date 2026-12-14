@@ -188,7 +188,7 @@ def ffi_spme_fused_f32(  # noqa: PLR0913
     """Invoke the CUDA XLA FFI graph-capturable fused SPME kernel."""
     if int(order) not in (3, 4):
         raise ValueError(f"ffi_spme_fused_f32 supports order in (3, 4), got {order}")
-    if not _ensure_spme_ffi_registered():
+    if not ffi_spme_available():
         raise RuntimeError(
             "Prolix CUDA FFI SPME library is not available. "
             "Build with `scripts/build_ffi_cuda.py` or `setup.py build_ext --inplace` in a CUDA environment."
