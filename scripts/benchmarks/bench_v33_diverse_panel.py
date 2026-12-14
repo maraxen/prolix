@@ -68,6 +68,12 @@ from prolix.pallas_kernels import (
     pallas_nonbonded_tile_pairs,
 )
 from prolix.physics.cmap import precompute_cmap_coefficients
+from scripts.benchmarks.openmm_cuda_guard import (
+    all_floats_finite,
+    get_openmm_platform_inventory,
+    resolve_git_provenance,
+    resolve_openmm_platform_name,
+)
 from prolix.physics.neighbor_list import (
     ExclusionSpec,
     build_tile_pair_neighbor_list_gpu,
@@ -1918,8 +1924,10 @@ def run_v33_diverse_benchmark_panel(
     if dhfr_bundle is None and any(a in axes for a in (2, 4, 5)):
         dhfr_bundle, _ = B_dhfr.build_dhfr_prolix_bundle()
 
+    t_wall0 = time.perf_counter()
     dev = jax.devices()[0]
     results: dict[str, Any] = {
+        "schema_version": "pallas_v33_diverse_panel_v1",
         "benchmark": "pallas_v33_diverse_6axis_panel",
         "gpu_tag": gpu_tag,
         "backend": jax.default_backend(),
@@ -1948,6 +1956,15 @@ def run_v33_diverse_benchmark_panel(
             dhfr_bundle, quick=quick
         )
 
+    axis_results = {k: v for k, v in results.items() if k.startswith("axis")}
+    git_sha, git_dirty = resolve_git_provenance(ROOT)
+    results["openmm_inventory"] = get_openmm_platform_inventory()
+    results["xla_flags"] = os.environ.get("XLA_FLAGS", "")
+    results["git_sha"] = git_sha
+    results["git_dirty"] = git_dirty
+    results["openmm_platform"] = resolve_openmm_platform_name(results, cpu_smoke=False)
+    results["all_finite"] = all_floats_finite(axis_results)
+    results["total_wall_s"] = float(time.perf_counter() - t_wall0)
     return results
 
 

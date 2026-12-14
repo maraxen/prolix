@@ -12,25 +12,29 @@ calibrated against an independent-seed OpenMM-A vs OpenMM-B (B=8 vs B=8) control
 """
 
 [outcomes.pass]
-condition = "openmm_platform = 'CUDA' AND n_tiers_executed >= 1 AND total_wall_time_s > 0"
+condition = "schema_version = 'validate_release_physics_and_observables_v1' AND openmm_platform = 'CUDA' AND git_sha != 'unknown' AND all_finite = true AND n_tiers_executed >= 1 AND total_wall_time_s > 0"
 decision = "L40S release physics & observable validation completed on verified OpenMM CUDA platform; populate Section 7 tables in docs/validation/261111_math_and_physics_audit.md."
 reasoning = """
 All requested validation tiers ran to completion with OpenMM CUDA anti-fallback
-provenance verified (libOpenMMCUDA.so mapped, zero CPU/OpenCL fallback) and
-wrote structured metrics to the target JSON artifact.
+provenance verified (libOpenMMCUDA.so mapped, zero CPU/OpenCL fallback), finite outputs,
+and non-unknown git_sha written to the target JSON artifact.
 """
 
 [outcomes.non_cuda_or_incomplete]
-condition = "openmm_platform != 'CUDA' OR n_tiers_executed < 1 OR total_wall_time_s IS NULL"
-decision = "Do not use non-CUDA smoke outputs for release tables; re-run on Engaging L40S without --allow-cpu-smoke."
+condition = "schema_version != 'validate_release_physics_and_observables_v1' OR openmm_platform != 'CUDA' OR git_sha = 'unknown' OR all_finite = false OR n_tiers_executed < 1 OR total_wall_time_s IS NULL OR total_wall_time_s <= 0"
+decision = "Do not use non-CUDA smoke or non-finite/incomplete outputs for release tables; re-run on Engaging GPU without --allow-cpu-smoke."
 reasoning = """
-Release validation requires NVIDIA L40S hardware with OpenMM CUDA platform
-provenance enforced by openmm_cuda_guard.py.
+Release validation requires NVIDIA CUDA hardware with OpenMM CUDA platform provenance
+enforced by openmm_cuda_guard.py, valid git provenance, and finite tier outputs.
 """
 is_residual = true
 
 [result_schema]
+schema_version = "str"
 mode = "str"
 n_tiers_executed = "int"
 openmm_platform = "str"
+git_sha = "str"
+git_dirty = "bool"
+all_finite = "bool"
 total_wall_time_s = "float"

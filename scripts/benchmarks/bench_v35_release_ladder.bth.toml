@@ -10,26 +10,26 @@ A100-SXM4-80GB (sm_80) against verified OpenMM CUDA + MPS baselines.
 """
 
 [outcomes.release_sweep_complete]
-condition = "schema_version = 'pallas_v35_release_ladder_v1' AND quick_mode = false AND total_wall_s > 0"
+condition = "schema_version = 'pallas_v35_release_ladder_v1' AND quick_mode = false AND openmm_platform = 'CUDA' AND git_sha != 'unknown' AND all_finite = true AND total_wall_s > 0"
 decision = "Full Pallas v3.5 release benchmark ladder completed with verified OpenMM CUDA provenance; record results in 261111_pallas_v35_release_ladder_report.md and ledger MK-65..74."
 reasoning = """
 Full-mode 6-suite Pallas v3.5 benchmark completed on target GPU hardware with
-strict OpenMM CUDA anti-fallback guard enforced.
+strict OpenMM CUDA anti-fallback guard enforced, valid git provenance, and finite metrics.
 """
 
 [outcomes.quick_smoke_complete]
-condition = "schema_version = 'pallas_v35_release_ladder_v1' AND quick_mode = true AND total_wall_s > 0"
+condition = "schema_version = 'pallas_v35_release_ladder_v1' AND quick_mode = true AND openmm_platform = 'CUDA' AND git_sha != 'unknown' AND all_finite = true AND total_wall_s > 0"
 decision = "Quick smoke target gate completed on GPU; verify MK-65..69 latency gates before launching the full 4-GPU release sweep."
 reasoning = """
-Quick-mode smoke verification completed with valid timing and OpenMM CUDA
-provenance, suitable for fast gate triage prior to full multi-GPU runs.
+Quick-mode smoke verification completed with valid timing, OpenMM CUDA provenance,
+finite outputs, and valid git_sha prior to full multi-GPU runs.
 """
 
 [outcomes.incomplete_or_failed]
-condition = "schema_version != 'pallas_v35_release_ladder_v1' OR total_wall_s IS NULL OR total_wall_s <= 0"
+condition = "schema_version != 'pallas_v35_release_ladder_v1' OR openmm_platform != 'CUDA' OR git_sha = 'unknown' OR all_finite = false OR total_wall_s IS NULL OR total_wall_s <= 0"
 decision = "Inspect Slurm log and re-run benchmark suite after resolving error."
 reasoning = """
-Benchmark output lacks a completed schema_version or positive wall-clock timing.
+Benchmark output lacks completed schema_version, OpenMM CUDA provenance, valid git_sha, finite outputs, or positive wall-clock timing.
 """
 is_residual = true
 
@@ -40,4 +40,8 @@ suites_requested = "str"
 device_kind = "str"
 jax_version = "str"
 quick_mode = "bool"
+openmm_platform = "str"
+git_sha = "str"
+git_dirty = "bool"
+all_finite = "bool"
 total_wall_s = "float"

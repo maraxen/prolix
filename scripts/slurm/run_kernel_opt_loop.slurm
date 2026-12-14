@@ -1,6 +1,7 @@
 #!/bin/bash
 #SBATCH --job-name=prolix_kernel_opt_loop
 #SBATCH --partition=mit_preemptable
+#SBATCH --nice=5000
 #SBATCH --gres=gpu:h200:1
 #SBATCH --time=01:30:00
 #SBATCH --nodes=1

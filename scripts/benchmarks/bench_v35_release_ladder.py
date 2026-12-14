@@ -109,8 +109,11 @@ from scripts.benchmarks.bench_v34_system_ladder import (
     build_holo_protein_ligand_bundle,
 )
 from scripts.benchmarks.openmm_cuda_guard import (
+    all_floats_finite,
     get_openmm_platform_inventory,
     require_openmm_cuda_context,
+    resolve_git_provenance,
+    resolve_openmm_platform_name,
     run_openmm_cuda_mps_replicas,
 )
 
@@ -683,9 +686,11 @@ def run_suites_a_and_b_ladder(
     existing_explicit: dict[str, dict[str, Any]] = {}
     ckpt_candidates: list[Path] = []
     if checkpoint_out is not None:
-        mirror_dir = Path("/orcd/pool/007/maarxaru/slurm_logs/prolix/ckpt_v35")
-        if mirror_dir.parent.exists():
-            ckpt_candidates.append(mirror_dir / checkpoint_out.name)
+        mirror_env = os.environ.get("PROLIX_V35_MIRROR_DIR", "").strip()
+        if mirror_env:
+            mirror_dir = Path(mirror_env)
+            if mirror_dir.parent.exists():
+                ckpt_candidates.append(mirror_dir / checkpoint_out.name)
         ckpt_candidates.append(checkpoint_out)
     if resume_checkpoint:
         for cand_path in ckpt_candidates:
@@ -2389,8 +2394,12 @@ def main() -> None:
         suite_f = run_suite_f_differentiable_moat(dhfr_bundle, quick=args.quick)
 
     total_s = time.perf_counter() - t_start
+    git_sha, git_dirty = resolve_git_provenance(ROOT)
     payload: dict[str, Any] = {
         **ckpt_meta,
+        "xla_flags": os.environ.get("XLA_FLAGS", ""),
+        "git_sha": git_sha,
+        "git_dirty": git_dirty,
         "total_wall_s": float(total_s),
         "suites_a_and_b": suites_ab,
         "suite_c": suite_c,
@@ -2398,15 +2407,27 @@ def main() -> None:
         "suite_e_high_batch_oom_cliff": suite_e,
         "suite_f_differentiable_moat": suite_f,
     }
+    payload["openmm_platform"] = resolve_openmm_platform_name(payload, cpu_smoke=False)
+    payload["all_finite"] = all_floats_finite(
+        {
+            "suites_a_and_b": suites_ab,
+            "suite_c": suite_c,
+            "suite_d_openmm_frontend_and_npt": suite_d,
+            "suite_e_high_batch_oom_cliff": suite_e,
+            "suite_f_differentiable_moat": suite_f,
+        }
+    )
     payload["v35_gate_summary"] = _evaluate_v35_gates(payload)
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(payload, indent=2))
     if systems_filter is None:
-        mirror_dir = Path("/orcd/pool/007/maarxaru/slurm_logs/prolix/ckpt_v35")
-        if mirror_dir.parent.exists():
-            mirror_dir.mkdir(parents=True, exist_ok=True)
-            (mirror_dir / args.out.name).write_text(json.dumps(payload, indent=2))
+        mirror_env = os.environ.get("PROLIX_V35_MIRROR_DIR", "").strip()
+        if mirror_env:
+            mirror_dir = Path(mirror_env)
+            if mirror_dir.parent.exists():
+                mirror_dir.mkdir(parents=True, exist_ok=True)
+                (mirror_dir / args.out.name).write_text(json.dumps(payload, indent=2))
 
     print("=== V35_GATE_SUMMARY ===")
     print(json.dumps(payload["v35_gate_summary"], indent=2))

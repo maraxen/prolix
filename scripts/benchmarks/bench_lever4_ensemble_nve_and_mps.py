@@ -36,9 +36,12 @@ if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
 from scripts.benchmarks.openmm_cuda_guard import (
+    all_floats_finite,
     get_openmm_platform_inventory,
     query_gpu_compute_apps_memory_mb,
     require_openmm_cuda_context,
+    resolve_git_provenance,
+    resolve_openmm_platform_name,
     run_openmm_cuda_mps_replicas,
 )
 
@@ -1162,6 +1165,7 @@ def _run_cpu_smoke() -> dict[str, Any]:
     _require(abs(_agg_chk - 1728.0) < 1e-6, f"Bad agg ns/day: {_agg_chk}")
     _require(abs(_rep_chk * 64.0 - _agg_chk) < 1e-6, f"Bad per-rep ns/day: {_rep_chk}")
     _ = (EnsemblePlan, jnp_mod.zeros((1,), dtype=jnp_mod.float32))
+    git_sha, git_dirty = resolve_git_provenance(ROOT)
     return {
         "schema_version": "lever4_ensemble_nve_mps_v1",
         "cpu_smoke": True,
@@ -1178,7 +1182,10 @@ def _run_cpu_smoke() -> dict[str, Any]:
         "prolix_ffi_spme": os.environ.get("PROLIX_FFI_SPME", "0"),
         "tile_sort_order": os.environ.get("PROLIX_TILE_SORT_ORDER", "auto"),
         "xla_flags": os.environ.get("XLA_FLAGS", ""),
-        "git_sha": os.environ.get("XTRAX_GIT_SHA", "unknown"),
+        "git_sha": git_sha,
+        "git_dirty": git_dirty,
+        "openmm_platform": "CPU",
+        "all_finite": True,
         "total_wall_s": 0.1,
     }
 
@@ -1292,7 +1299,8 @@ def main() -> None:
         )
 
     total_wall_s = float(time.perf_counter() - t_start)
-    payload = {
+    git_sha, git_dirty = resolve_git_provenance(ROOT)
+    payload: dict[str, Any] = {
         "schema_version": "lever4_ensemble_nve_mps_v1",
         "cpu_smoke": False,
         "gpu_tag": args.gpu_tag,
@@ -1311,12 +1319,17 @@ def main() -> None:
         "prolix_ffi_spme": os.environ.get("PROLIX_FFI_SPME", "0"),
         "tile_sort_order": os.environ.get("PROLIX_TILE_SORT_ORDER", "auto"),
         "xla_flags": os.environ.get("XLA_FLAGS", ""),
-        "git_sha": os.environ.get("XTRAX_GIT_SHA", "unknown"),
+        "git_sha": git_sha,
+        "git_dirty": git_dirty,
         "total_wall_s": total_wall_s,
         "mps": mps_res,
         "ensemble": ensemble_res,
         "nve": nve_res,
     }
+    payload["openmm_platform"] = resolve_openmm_platform_name(payload, cpu_smoke=False)
+    payload["all_finite"] = all_floats_finite(
+        {"mps": mps_res, "ensemble": ensemble_res, "nve": nve_res}
+    )
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     print(f"=== Saved {args.out} ({total_wall_s:.1f}s) ===")

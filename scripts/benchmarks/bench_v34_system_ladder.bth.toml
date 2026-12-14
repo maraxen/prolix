@@ -1,0 +1,45 @@
+[experiment]
+hypothesis = """
+Prolix Pallas v3.4 Suite A (OpenMM benchmark.py systems), Suite B (7-step solvated size
++ Holo protein-ligand ladder from 1UAO to ApoA1 across B=1..32), and Suite C
+(heterogeneous congeneric protein-ligand screen + cross-size ragged screen) achieve
+release throughput and VRAM efficiency against verified OpenMM CUDA and CUDA MPS baselines.
+"""
+
+[outcomes.ladder_complete]
+condition = "schema_version = 'pallas_v34_cuda_mps_ladder_v1' AND quick_mode = false AND openmm_platform = 'CUDA' AND git_sha != 'unknown' AND all_finite = true AND total_wall_s > 0"
+decision = "Full Pallas v3.4 CUDA + MPS ladder completed cleanly; record Suite A/B/C throughput and VRAM tables."
+reasoning = """
+All requested Suite A/B/C sweeps ran to completion on GPU with OpenMM CUDA
+anti-fallback provenance verified, valid git_sha, finite outputs, and positive wall time.
+"""
+
+[outcomes.quick_smoke_complete]
+condition = "schema_version = 'pallas_v34_cuda_mps_ladder_v1' AND quick_mode = true AND openmm_platform = 'CUDA' AND git_sha != 'unknown' AND all_finite = true AND total_wall_s > 0"
+decision = "Quick v3.4 smoke ladder passed with OpenMM CUDA provenance; proceed to full ladder."
+reasoning = """
+Quick smoke sweep completed with OpenMM CUDA provenance, valid git_sha,
+finite outputs, and positive timing.
+"""
+
+[outcomes.incomplete_or_failed]
+condition = "schema_version != 'pallas_v34_cuda_mps_ladder_v1' OR openmm_platform != 'CUDA' OR git_sha = 'unknown' OR all_finite = false OR total_wall_s IS NULL OR total_wall_s <= 0"
+decision = "Inspect Slurm log and re-run after resolving failure."
+reasoning = """
+Output lacks expected schema_version, OpenMM CUDA provenance, valid git_sha,
+finite metrics, or positive total_wall_s.
+"""
+is_residual = true
+
+[result_schema]
+schema_version = "str"
+gpu_tag = "str"
+suites_requested = "str"
+device_kind = "str"
+jax_version = "str"
+quick_mode = "bool"
+openmm_platform = "str"
+git_sha = "str"
+git_dirty = "bool"
+all_finite = "bool"
+total_wall_s = "float"

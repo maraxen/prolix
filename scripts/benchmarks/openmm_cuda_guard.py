@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import ctypes.util
 import json
+import math
 import multiprocessing as mp
 import os
 import shutil
@@ -870,6 +871,101 @@ def run_openmm_cuda_mps_replicas(
         "mps_info": mps_info,
         "provenance": results[0].get("provenance", {}),
     }
+
+
+def resolve_git_provenance(repo_root: Path | None = None) -> tuple[str, bool]:
+    """Return ``(git_sha, git_dirty)`` from live git, env vars, or ``.git_sha``."""
+    root = repo_root or Path(__file__).resolve().parents[2]
+    sha = ""
+    dirty = False
+    try:
+        head_proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if head_proc.returncode == 0 and head_proc.stdout.strip():
+            sha = head_proc.stdout.strip()
+            stat_proc = subprocess.run(
+                ["git", "-C", str(root), "status", "--porcelain"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if stat_proc.returncode == 0:
+                dirty = bool(stat_proc.stdout.strip())
+    except Exception:
+        sha = ""
+
+    if not sha or sha == "unknown":
+        for key in ("PROLIX_GIT_SHA", "XTRAX_GIT_SHA"):
+            env_val = os.environ.get(key, "").strip()
+            if env_val and env_val != "unknown":
+                if env_val.endswith("-dirty"):
+                    sha = env_val[: -len("-dirty")]
+                    dirty = True
+                else:
+                    sha = env_val
+                break
+
+    if not sha or sha == "unknown":
+        sha_file = root / ".git_sha"
+        if sha_file.is_file():
+            raw = sha_file.read_text(encoding="utf-8", errors="ignore").strip().splitlines()
+            if raw:
+                cand = raw[0].strip()
+                if cand.endswith("-dirty"):
+                    sha = cand[: -len("-dirty")]
+                    dirty = True
+                elif cand:
+                    sha = cand
+
+    return (sha or "unknown"), bool(dirty)
+
+
+def all_floats_finite(obj: Any) -> bool:
+    """Recursively verify every nested float/real scalar is finite."""
+    if isinstance(obj, bool) or obj is None or isinstance(obj, str):
+        return True
+    if isinstance(obj, (int, float)):
+        return math.isfinite(float(obj))
+    if isinstance(obj, dict):
+        return all(all_floats_finite(v) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return all(all_floats_finite(v) for v in obj)
+    if hasattr(obj, "tolist"):
+        return all_floats_finite(obj.tolist())
+    return True
+
+
+def resolve_openmm_platform_name(payload: dict[str, Any], *, cpu_smoke: bool = False) -> str:
+    """Infer verified OpenMM platform string (``'CUDA'``, ``'OpenCL'``, ``'CPU'``, or ``'unknown'``)."""
+    if cpu_smoke:
+        return "CPU"
+    inv = payload.get("openmm_inventory")
+    if isinstance(inv, dict) and inv.get("has_cuda_platform"):
+        return "CUDA"
+    mps = payload.get("mps")
+    if isinstance(mps, dict):
+        b1 = mps.get("b1")
+        if isinstance(b1, dict):
+            for prec_entry in b1.values():
+                if isinstance(prec_entry, dict):
+                    prov = prec_entry.get("provenance")
+                    if isinstance(prov, dict) and prov.get("platform_name"):
+                        return str(prov["platform_name"])
+    nve = payload.get("nve")
+    if isinstance(nve, dict):
+        prov = nve.get("openmm_double_force_provenance")
+        if isinstance(prov, dict) and prov.get("platform_name"):
+            return str(prov["platform_name"])
+    omm_comp = payload.get("openmm_cuda_comparison")
+    if isinstance(omm_comp, dict) and omm_comp.get("platform"):
+        return str(omm_comp["platform"])
+    return "unknown"
 
 
 def main() -> None:

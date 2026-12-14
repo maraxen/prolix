@@ -84,8 +84,11 @@ from scripts.benchmarks.bench_v33_diverse_panel import (
     build_solvated_1ake_bundle,
 )
 from scripts.benchmarks.openmm_cuda_guard import (
+    all_floats_finite,
     get_openmm_platform_inventory,
     require_openmm_cuda_context,
+    resolve_git_provenance,
+    resolve_openmm_platform_name,
     run_openmm_cuda_mps_replicas,
 )
 
@@ -840,9 +843,11 @@ def run_suites_a_and_b_ladder(
     existing_explicit: dict[str, dict[str, Any]] = {}
     ckpt_candidates: list[Path] = []
     if checkpoint_out is not None:
-        mirror_dir = Path("/orcd/pool/007/maarxaru/slurm_logs/prolix/ckpt_v34")
-        if mirror_dir.parent.exists():
-            ckpt_candidates.append(mirror_dir / checkpoint_out.name)
+        mirror_env = os.environ.get("PROLIX_V34_MIRROR_DIR", "").strip()
+        if mirror_env:
+            mirror_dir = Path(mirror_env)
+            if mirror_dir.parent.exists():
+                ckpt_candidates.append(mirror_dir / checkpoint_out.name)
         ckpt_candidates.append(checkpoint_out)
     for cand_path in ckpt_candidates:
         if not cand_path.exists():
@@ -1627,7 +1632,8 @@ def main() -> None:
     suite_c = run_suite_c_congeneric_and_ragged(dhfr_bundle, quick=args.quick)
     total_s = time.perf_counter() - t_start
 
-    payload = {
+    git_sha, git_dirty = resolve_git_provenance(ROOT)
+    payload: dict[str, Any] = {
         "schema_version": "pallas_v34_cuda_mps_ladder_v1",
         "gpu_tag": args.gpu_tag,
         "suites_requested": args.suites,
@@ -1635,16 +1641,23 @@ def main() -> None:
         "jax_version": jax.__version__,
         "openmm_inventory": omm_inv,
         "quick_mode": bool(args.quick),
+        "xla_flags": os.environ.get("XLA_FLAGS", ""),
+        "git_sha": git_sha,
+        "git_dirty": git_dirty,
         "total_wall_s": float(total_s),
         "suites_a_and_b": suites_ab,
         "suite_c": suite_c,
     }
+    payload["openmm_platform"] = resolve_openmm_platform_name(payload, cpu_smoke=False)
+    payload["all_finite"] = all_floats_finite({"suites_a_and_b": suites_ab, "suite_c": suite_c})
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(payload, indent=2))
-    mirror_dir = Path("/orcd/pool/007/maarxaru/slurm_logs/prolix/ckpt_v34")
-    if mirror_dir.parent.exists():
-        mirror_dir.mkdir(parents=True, exist_ok=True)
-        (mirror_dir / args.out.name).write_text(json.dumps(payload, indent=2))
+    mirror_env = os.environ.get("PROLIX_V34_MIRROR_DIR", "").strip()
+    if mirror_env:
+        mirror_dir = Path(mirror_env)
+        if mirror_dir.parent.exists():
+            mirror_dir.mkdir(parents=True, exist_ok=True)
+            (mirror_dir / args.out.name).write_text(json.dumps(payload, indent=2))
     print("=== V34_JSON_BEGIN ===")
     print(json.dumps(payload))
     print("=== V34_JSON_END ===")

@@ -8,15 +8,15 @@ VRAM per replica than OpenMM CUDA + MPS across L40S, H200, and Blackwell.
 """
 
 [outcomes.benchmark_complete]
-condition = "schema_version = 'lever4_ensemble_nve_mps_v1' AND cpu_smoke = false AND total_wall_s > 0"
+condition = "schema_version = 'lever4_ensemble_nve_mps_v1' AND cpu_smoke = false AND openmm_platform = 'CUDA' AND git_sha != 'unknown' AND all_finite = true AND total_wall_s > 0"
 decision = "GPU EnsemblePlan + NVE + OpenMM MPS benchmark completed cleanly; record cross-GPU speedup, VRAM, and NVE conservation numbers."
 reasoning = """
 Full GPU run completed with finite trajectories, verified OpenMM CUDA provenance,
-and non-zero wall-clock timing.
+non-unknown git SHA, and non-zero wall-clock timing.
 """
 
 [outcomes.cpu_smoke_complete]
-condition = "schema_version = 'lever4_ensemble_nve_mps_v1' AND cpu_smoke = true AND total_wall_s > 0"
+condition = "schema_version = 'lever4_ensemble_nve_mps_v1' AND cpu_smoke = true AND all_finite = true AND total_wall_s > 0"
 decision = "CPU smoke passed cleanly; proceed with Slurm GPU submission."
 reasoning = """
 Local CPU smoke verified fixture loading, EnsemblePlan imports, and KnobSurface
@@ -24,10 +24,10 @@ configuration before GPU dispatch.
 """
 
 [outcomes.incomplete_or_failed]
-condition = "schema_version != 'lever4_ensemble_nve_mps_v1' OR total_wall_s IS NULL OR total_wall_s <= 0"
+condition = "schema_version != 'lever4_ensemble_nve_mps_v1' OR (cpu_smoke = false AND (openmm_platform != 'CUDA' OR git_sha = 'unknown')) OR all_finite = false OR total_wall_s IS NULL OR total_wall_s <= 0"
 decision = "Inspect Slurm log and re-run after resolving failure."
 reasoning = """
-Benchmark output missing expected schema_version or valid timing.
+Benchmark output missing expected schema_version, OpenMM CUDA provenance, valid git_sha, finite outputs, or valid timing.
 """
 is_residual = true
 
@@ -40,4 +40,8 @@ parts_requested = "str"
 prolix_ffi_nonbonded = "str"
 prolix_ffi_spme = "str"
 tile_sort_order = "str"
+openmm_platform = "str"
+git_sha = "str"
+git_dirty = "bool"
+all_finite = "bool"
 total_wall_s = "float"
