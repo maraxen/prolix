@@ -717,7 +717,20 @@ def test_sin2_12step_openmm_custom_external_force_parity():
         )
     omm_sys.addForce(ext_f)
 
-    integrator = openmm.VerletIntegrator(dt_fs * omm_unit.femtoseconds)
+    integrator = openmm.CustomIntegrator(dt_fs * omm_unit.femtoseconds)
+    integrator.addGlobalVariable("amp_curr", 0.0)
+    integrator.addGlobalVariable("amp_next", 0.0)
+    integrator.addPerDofVariable("x_old", 0.0)
+    integrator.addUpdateContextState()
+    integrator.addComputeGlobal("amp", "amp_curr")
+    integrator.addComputePerDof("v", "v + 0.5*dt*f/m")
+    integrator.addComputePerDof("x_old", "x")
+    integrator.addComputePerDof("x", "x + dt*v")
+    integrator.addConstrainPositions()
+    integrator.addComputePerDof("v", "(x - x_old)/dt")
+    integrator.addComputeGlobal("amp", "amp_next")
+    integrator.addComputePerDof("v", "v + 0.5*dt*f/m")
+    integrator.addConstrainVelocities()
     platform = openmm.Platform.getPlatformByName("Reference")
     ctx = openmm.Context(omm_sys, integrator, platform)
     ctx.setPositions([openmm.Vec3(pos0[i, 0] / 10.0, pos0[i, 1] / 10.0, pos0[i, 2] / 10.0) for i in range(n_act)])
@@ -774,8 +787,10 @@ def test_sin2_12step_openmm_custom_external_force_parity():
     half_skin_sq = (0.5 * skin) ** 2
     box_np = np.asarray(box_vec, dtype=np.float64)
     for n in range(n_steps):
-        amp_val = math.sin(math.pi * float(n) / float(n_steps)) ** 2
-        ctx.setParameter("amp", amp_val)
+        amp_curr = math.sin(math.pi * float(n) / float(n_steps)) ** 2
+        amp_next = math.sin(math.pi * float(n + 1) / float(n_steps)) ** 2
+        integrator.setGlobalVariableByName("amp_curr", amp_curr)
+        integrator.setGlobalVariableByName("amp_next", amp_next)
         integrator.step(1)
 
         dr_tp = np.asarray(st_tp.positions[:n_act], dtype=np.float64) - np.asarray(
@@ -784,8 +799,8 @@ def test_sin2_12step_openmm_custom_external_force_parity():
         dr_tp = dr_tp - box_np[None, :] * np.round(dr_tp / box_np[None, :])
         if float(np.max(np.sum(dr_tp * dr_tp, axis=-1))) > half_skin_sq or n == 6:
             tp_state = build_tp(st_tp.positions, skin=skin)
-        f_ext_n = jnp.asarray(_sin2_force(amp_np, n, n_steps=n_steps), dtype=jnp.float32)
-        st_tp = apply_tp(st_tp, tp_state=tp_state, ext_force=f_ext_n)
+        f_ext_next = jnp.asarray(_sin2_force(amp_np, n + 1, n_steps=n_steps), dtype=jnp.float32)
+        st_tp = apply_tp(st_tp, tp_state=tp_state, ext_force=f_ext_next)
 
     pos_omm_12 = np.asarray(
         ctx.getState(getPositions=True).getPositions(asNumpy=True).value_in_unit(omm_unit.angstrom),
