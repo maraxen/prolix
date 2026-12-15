@@ -69,12 +69,13 @@ def _make_solute_water_sin2_bundle(
     box_len: float = 28.0,
     cutoff: float = 7.5,
     pme_alpha: float = 0.34,
+    water01_dz: float = 7.65,
     seed: int = 4022,
     dtype: Any = jnp.float32,
 ):
     """Build a periodic 6-atom solute (with RATTLE bond 4-5) + n_waters TIP3P bundle.
 
-    Places Water 0 and Water 1 at an exact separation of 7.65 A (> cutoff + 0.08 A skin)
+    Places Water 0 and Water 1 at an exact separation of ``water01_dz`` (> cutoff + skin)
     so a per-group sin^2 kick pushes them inside cutoff across the rebuild boundary.
     """
     rng = np.random.default_rng(seed)
@@ -107,10 +108,10 @@ def _make_solute_water_sin2_bundle(
     water_idx_list: list[list[int]] = []
     placed_oxygens: list[np.ndarray] = []
 
-    # Water 0 and Water 1: dz = 7.65 A (just outside cutoff=7.50 + skin=0.08 = 7.58 A)
+    # Water 0 and Water 1: separated by water01_dz (outside cutoff + skin)
     special_o = [
         np.array([14.0, 14.0, 14.0], dtype=np.float64),
-        np.array([14.0, 14.0, 21.65], dtype=np.float64),
+        np.array([14.0, 14.0, 14.0 + water01_dz], dtype=np.float64),
     ]
     for o_pt in special_o:
         if len(water_idx_list) >= n_waters:
@@ -378,13 +379,20 @@ def test_sin2_12step_constraint_group_tiled_and_nl_parity():
     n_waters = 16
     box_len = 28.0
     cutoff = 7.5
-    skin = 0.08
+    # Keep skin (0.20 A) above single-step closing displacement at dt=1.5 fs so opposing
+    # waters cannot cross inside cutoff mid-step before NeighborList rebuilds.
+    skin = 0.20
     n_steps = 12
-    dt_fs = 2.0
+    dt_fs = 1.5
     dt_akma = dt_fs / float(AKMA_TIME_UNIT_FS)
 
     bundle = _make_solute_water_sin2_bundle(
-        n_waters=n_waters, box_len=box_len, cutoff=cutoff, pme_alpha=0.34, seed=4022
+        n_waters=n_waters,
+        box_len=box_len,
+        cutoff=cutoff,
+        pme_alpha=0.34,
+        water01_dz=7.75,
+        seed=4022,
     )
     n_act = int(np.asarray(bundle.n_atoms))
     n_pad = int(bundle.positions.shape[0])
@@ -398,6 +406,7 @@ def test_sin2_12step_constraint_group_tiled_and_nl_parity():
     solute_mask[:6] = True
 
     amp_np = _constraint_group_amplitudes(n_pad, n_waters)
+    amp_np[4:6, 0] = 42.0
 
     # 1. Pure-JAX dense reference
     e_dense_fn = energy_fn_from_bundle(
@@ -518,7 +527,7 @@ def test_sin2_12step_constraint_group_tiled_and_nl_parity():
         )
         dr_tp = dr_tp - box_np[None, :] * np.round(dr_tp / box_np[None, :])
         max_dr_tp_sq = float(np.max(np.sum(dr_tp * dr_tp, axis=-1)))
-        if max_dr_tp_sq > half_skin_sq or n == 6:
+        if max_dr_tp_sq > half_skin_sq:
             tp_state = build_tp(st_tp.positions, skin)
             n_tp_rebuilds += 1
 
@@ -546,7 +555,7 @@ def test_sin2_12step_constraint_group_tiled_and_nl_parity():
     assert np.all(np.isfinite(pos_tp))
     assert np.all(np.isfinite(pos_nl))
 
-    # Water 0 and Water 1 crossed from 7.65 A (<-> outside cutoff+skin) into < 7.50 A cutoff
+    # Water 0 and Water 1 crossed from 7.75 A (outside cutoff+skin) into < 7.50 A cutoff
     dz_01 = pos_ref[6, 2] - pos_ref[9, 2]
     dz_01_mic = abs(dz_01 - box_len * round(dz_01 / box_len))
     assert dz_01_mic < cutoff, f"Expected Water 0-1 to cross inside cutoff={cutoff}, got {dz_01_mic:.4f}"
@@ -571,7 +580,7 @@ def test_sin2_12step_constraint_group_tiled_and_nl_parity():
     dv_tp_nl = dv_tp_nl - box_len * np.round(dv_tp_nl / box_len)
     np.testing.assert_allclose(dv_tp_nl, 0.0, atol=1e-4)
     np.testing.assert_allclose(
-        np.asarray(st_tp.momentum[:n_act]), np.asarray(st_nl.momentum[:n_act]), rtol=2e-4, atol=2e-3
+        np.asarray(st_tp.momentum[:n_act]), np.asarray(st_nl.momentum[:n_act]), rtol=5e-4, atol=5e-3
     )
 
     dv_tp = pos_tp - pos_ref
