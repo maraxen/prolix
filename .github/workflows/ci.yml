@@ -6,29 +6,36 @@ on:
   pull_request:
     branches: [ main, dev ]
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.head_ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           lfs: true
-      
+
       - name: Install uv
         uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
-      
       - name: Check no orphan gitlinks
+        if: ${{ !cancelled() }}
         run: |
           python3 scripts/ci/check_no_orphan_gitlinks.py
 
       - name: Lint with ruff
+        if: ${{ !cancelled() }}
         run: |
           uv run ruff check .
 
   docs:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -45,66 +52,72 @@ jobs:
           uv sync --extra docs
 
       - name: Build Sphinx docs (fail on warnings)
+        if: ${{ !cancelled() }}
         run: |
           uv run --extra docs sphinx-build -W --keep-going -b html docs/source docs/_build/html
 
   typecheck:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           lfs: true
-      
+
       - name: Install uv
         uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
-      
+
       - name: Install dependencies
         run: |
           uv sync --extra dev --extra agent
-      
+
       - name: Type check with ty
+        if: ${{ !cancelled() }}
         run: |
           uv run --extra dev --extra agent ty check
 
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     strategy:
+      fail-fast: false
       matrix:
         python-version: ['3.13']
-    
+        shard: [1, 2, 3, 4, 5, 6]
+
     steps:
       - uses: actions/checkout@v4
         with:
           lfs: true
-      
+
       - name: Install uv
         uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
           python-version: ${{ matrix.python-version }}
-      
+
       - name: Install dependencies
         run: |
           uv sync --extra dev --extra agent
 
       - name: XR-PIN — xtrax PyPI floor check
+        if: ${{ !cancelled() && matrix.shard == 1 }}
         run: |
           uv run --extra dev --extra agent python scripts/ci/check_xtrax_pin.py
 
       - name: REGRESSION_EXPLICIT_PME docs export is in sync
+        if: ${{ !cancelled() && matrix.shard == 1 }}
         run: |
           uv run --extra dev --extra agent python scripts/export_regression_pme.py --check
-      
-      # Skip slow, integration (OpenMM-dependent), and dynamics tests in CI
-      - name: Run tests
+
+      # Skip slow, integration (OpenMM-dependent), and dynamics tests in CI;
+      # override pyproject.toml's --json-report addopts and shard across 6 VMs.
+      - name: Run tests (shard ${{ matrix.shard }}/6)
+        if: ${{ !cancelled() }}
         run: |
-          uv run --extra dev --extra agent pytest -m "not (slow or integration or dynamics)" -v --cov=prolix --cov-report=xml
-      
-      - name: Upload coverage
-        if: matrix.python-version == '3.13'
-        uses: codecov/codecov-action@v4
-        with:
-          file: ./coverage.xml
-          fail_ci_if_error: false
+          uv run --extra dev --extra agent python scripts/ci/run_pytest_shard.py \
+            --shard "${{ matrix.shard }}" \
+            --total-shards 6 \
+            -- -m "not (slow or integration or dynamics)" -v -rs -o addopts=

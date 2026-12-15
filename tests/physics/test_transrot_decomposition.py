@@ -39,7 +39,15 @@ from prolix.physics.rigid_water_ke import rigid_tip3p_box_ke_kcal
 from prolix.physics.temperature_scan import rigid_tip3p_dof, rigid_tip3p_temperatures
 from prolix.simulate import BOLTZMANN_KCAL
 
-jax.config.update("jax_enable_x64", True)
+@pytest.fixture(scope="module", autouse=True)
+def _enable_x64():
+    """Enable float64 for this test module without leaking global JAX state."""
+    prev = bool(jax.config.read("jax_enable_x64"))
+    jax.config.update("jax_enable_x64", True)
+    try:
+        yield
+    finally:
+        jax.config.update("jax_enable_x64", prev)
 
 R_OH = settle.TIP3P_ROH
 R_HH = settle.TIP3P_RHH

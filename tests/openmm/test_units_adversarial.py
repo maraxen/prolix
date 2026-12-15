@@ -27,7 +27,15 @@ from prolix.openmm.units import (
     to_akma,
 )
 
-jax.config.update("jax_enable_x64", True)
+@pytest.fixture(scope="module", autouse=True)
+def _enable_x64():
+    """Enable float64 for this test module without leaking global JAX state."""
+    prev = bool(jax.config.read("jax_enable_x64"))
+    jax.config.update("jax_enable_x64", True)
+    try:
+        yield
+    finally:
+        jax.config.update("jax_enable_x64", prev)
 
 ALL_UNIT_TYPES = list(units._UNIT_SPECS.keys())
 
