@@ -47,10 +47,40 @@ class FltFlt(NamedTuple):
 FltFltLike = FltFlt | tuple[jax.Array, jax.Array]
 
 
+def _ensure_multi_result_inline_asm_lowering() -> None:
+    """Unwrap JAX 0.10.2's extra list around multi-result Triton inline asm OpResultList."""
+    try:
+        from jax._src.pallas.triton import lowering as _triton_lowering
+        from jax._src.pallas.triton import primitives as _triton_primitives
+    except ImportError:
+        return
+    prim = _triton_primitives.elementwise_inline_asm_p
+    orig = _triton_lowering.triton_lowering_rules.get(prim)
+    if orig is None or getattr(orig, "__module__", None) == __name__:
+        return
+
+    def _patched_inline_asm_lowering(ctx, *args, **kwargs):
+        out = orig(ctx, *args, **kwargs)
+        if (
+            len(ctx.avals_out) > 1
+            and isinstance(out, list)
+            and len(out) == 1
+            and hasattr(out[0], "__len__")
+            and len(out[0]) == len(ctx.avals_out)
+        ):
+            return list(out[0])
+        return out
+
+    _patched_inline_asm_lowering.__module__ = __name__
+    _triton_lowering.triton_lowering_rules[prim] = _patched_inline_asm_lowering
+
+
 @contextlib.contextmanager
 def fltflt_triton_asm_context(enabled: bool = True):
     """Enable PTX ``rn.f32`` ``elementwise_inline_asm`` lowering inside a GPU Pallas kernel."""
     use_asm = bool(enabled) and (not in_export_context()) and (jax.default_backend() == "gpu")
+    if use_asm:
+        _ensure_multi_result_inline_asm_lowering()
     token = _IN_TRITON_ASM_CONTEXT.set(use_asm)
     try:
         yield
@@ -96,6 +126,20 @@ def _ptx_f32_op(asm: str, constraints: str, *xs: jax.Array | float) -> jax.Array
         result_shape_dtypes=[jax.ShapeDtypeStruct(bcast[0].shape, jnp.float32)],
     )
     return _restore_shape(out, orig_shape)
+
+
+def _ptx_f32_pair_op(asm: str, constraints: str, *xs: jax.Array | float) -> FltFlt:
+    _ensure_multi_result_inline_asm_lowering()
+    bcast, orig_shape = _as_f32_same_shape(*xs)
+    spec = jax.ShapeDtypeStruct(bcast[0].shape, jnp.float32)
+    hi, lo = plt.elementwise_inline_asm(
+        asm,
+        args=bcast,
+        constraints=constraints,
+        pack=1,
+        result_shape_dtypes=[spec, spec],
+    )
+    return FltFlt(_restore_shape(hi, orig_shape), _restore_shape(lo, orig_shape))
 
 
 def fadd_rn(
@@ -144,6 +188,8 @@ def fneg_f32(
     interpret: bool = False,
 ) -> jax.Array:
     """Negate a ``float32`` array without ``lax.neg_p`` on ``TypedNdArray`` constants."""
+    if should_use_triton_asm(use_triton_asm, interpret=interpret):
+        return _ptx_f32_op("neg.f32 $0, $1;", "=f,f", a)
     af = jnp.asarray(a, dtype=jnp.float32)
     z = jnp.zeros_like(af)
     return fsub_rn(z, af, use_triton_asm=use_triton_asm, interpret=interpret)
@@ -232,6 +278,184 @@ def ff_where(cond: jax.Array, a: FltFltLike, b: FltFltLike) -> FltFlt:
     return FltFlt(jnp.where(cond, a[0], b[0]), jnp.where(cond, a[1], b[1]))
 
 
+_PTX_TWO_SUM = (
+    "{ .reg .f32 s, v, sv, da, db;"
+    " add.rn.f32 s, $2, $3;"
+    " sub.rn.f32 v, s, $2;"
+    " sub.rn.f32 sv, s, v;"
+    " sub.rn.f32 da, $2, sv;"
+    " sub.rn.f32 db, $3, v;"
+    " mov.f32 $0, s;"
+    " add.rn.f32 $1, da, db; }"
+)
+
+_PTX_FAST_TWO_SUM = (
+    "{ .reg .f32 s, sa, e;"
+    " add.rn.f32 s, $2, $3;"
+    " sub.rn.f32 sa, s, $2;"
+    " sub.rn.f32 e, $3, sa;"
+    " mov.f32 $0, s;"
+    " mov.f32 $1, e; }"
+)
+
+_PTX_TWO_PROD_FMA = (
+    "{ .reg .f32 p, np, e;"
+    " mul.rn.f32 p, $2, $3;"
+    " neg.f32 np, p;"
+    " fma.rn.f32 e, $2, $3, np;"
+    " mov.f32 $0, p;"
+    " mov.f32 $1, e; }"
+)
+
+_PTX_FF_ADD_F32 = (
+    "{ .reg .f32 s, v, sv, da, db, e, sl, q, qs;"
+    " add.rn.f32 s, $2, $4;"
+    " sub.rn.f32 v, s, $2;"
+    " sub.rn.f32 sv, s, v;"
+    " sub.rn.f32 da, $2, sv;"
+    " sub.rn.f32 db, $4, v;"
+    " add.rn.f32 e, da, db;"
+    " add.rn.f32 sl, e, $3;"
+    " add.rn.f32 q, s, sl;"
+    " sub.rn.f32 qs, q, s;"
+    " mov.f32 $0, q;"
+    " sub.rn.f32 $1, sl, qs; }"
+)
+
+_PTX_FF_SUB_F32 = (
+    "{ .reg .f32 nb, s, v, sv, da, db, e, sl, q, qs;"
+    " neg.f32 nb, $4;"
+    " add.rn.f32 s, $2, nb;"
+    " sub.rn.f32 v, s, $2;"
+    " sub.rn.f32 sv, s, v;"
+    " sub.rn.f32 da, $2, sv;"
+    " sub.rn.f32 db, nb, v;"
+    " add.rn.f32 e, da, db;"
+    " add.rn.f32 sl, e, $3;"
+    " add.rn.f32 q, s, sl;"
+    " sub.rn.f32 qs, q, s;"
+    " mov.f32 $0, q;"
+    " sub.rn.f32 $1, sl, qs; }"
+)
+
+_PTX_FF_ADD = (
+    "{ .reg .f32 sh, sv, ssv, sda, sdb, sl, th, tv, tsv, tda, tdb, tl;"
+    " .reg .f32 qh, qsa, ql, stl, stql, rh, rsa;"
+    " add.rn.f32 sh, $2, $4;"
+    " sub.rn.f32 sv, sh, $2;"
+    " sub.rn.f32 ssv, sh, sv;"
+    " sub.rn.f32 sda, $2, ssv;"
+    " sub.rn.f32 sdb, $4, sv;"
+    " add.rn.f32 sl, sda, sdb;"
+    " add.rn.f32 th, $3, $5;"
+    " sub.rn.f32 tv, th, $3;"
+    " sub.rn.f32 tsv, th, tv;"
+    " sub.rn.f32 tda, $3, tsv;"
+    " sub.rn.f32 tdb, $5, tv;"
+    " add.rn.f32 tl, tda, tdb;"
+    " add.rn.f32 qh, sh, th;"
+    " sub.rn.f32 qsa, qh, sh;"
+    " sub.rn.f32 ql, th, qsa;"
+    " add.rn.f32 stl, sl, tl;"
+    " add.rn.f32 stql, stl, ql;"
+    " add.rn.f32 rh, qh, stql;"
+    " sub.rn.f32 rsa, rh, qh;"
+    " mov.f32 $0, rh;"
+    " sub.rn.f32 $1, stql, rsa; }"
+)
+
+_PTX_FF_SUB = (
+    "{ .reg .f32 nbh, nbl, sh, sv, ssv, sda, sdb, sl, th, tv, tsv, tda, tdb, tl;"
+    " .reg .f32 qh, qsa, ql, stl, stql, rh, rsa;"
+    " neg.f32 nbh, $4;"
+    " neg.f32 nbl, $5;"
+    " add.rn.f32 sh, $2, nbh;"
+    " sub.rn.f32 sv, sh, $2;"
+    " sub.rn.f32 ssv, sh, sv;"
+    " sub.rn.f32 sda, $2, ssv;"
+    " sub.rn.f32 sdb, nbh, sv;"
+    " add.rn.f32 sl, sda, sdb;"
+    " add.rn.f32 th, $3, nbl;"
+    " sub.rn.f32 tv, th, $3;"
+    " sub.rn.f32 tsv, th, tv;"
+    " sub.rn.f32 tda, $3, tsv;"
+    " sub.rn.f32 tdb, nbl, tv;"
+    " add.rn.f32 tl, tda, tdb;"
+    " add.rn.f32 qh, sh, th;"
+    " sub.rn.f32 qsa, qh, sh;"
+    " sub.rn.f32 ql, th, qsa;"
+    " add.rn.f32 stl, sl, tl;"
+    " add.rn.f32 stql, stl, ql;"
+    " add.rn.f32 rh, qh, stql;"
+    " sub.rn.f32 rsa, rh, qh;"
+    " mov.f32 $0, rh;"
+    " sub.rn.f32 $1, stql, rsa; }"
+)
+
+_PTX_FF_MUL_F32 = (
+    "{ .reg .f32 ph, nph, pl, plo, rh, rsa;"
+    " mul.rn.f32 ph, $2, $4;"
+    " neg.f32 nph, ph;"
+    " fma.rn.f32 pl, $2, $4, nph;"
+    " fma.rn.f32 plo, $3, $4, pl;"
+    " add.rn.f32 rh, ph, plo;"
+    " sub.rn.f32 rsa, rh, ph;"
+    " mov.f32 $0, rh;"
+    " sub.rn.f32 $1, plo, rsa; }"
+)
+
+_PTX_FF_MUL = (
+    "{ .reg .f32 ph, nph, pl, plo, rh, rsa;"
+    " mul.rn.f32 ph, $2, $4;"
+    " neg.f32 nph, ph;"
+    " fma.rn.f32 pl, $2, $4, nph;"
+    " fma.rn.f32 plo, $2, $5, pl;"
+    " fma.rn.f32 plo, $3, $4, plo;"
+    " add.rn.f32 rh, ph, plo;"
+    " sub.rn.f32 rsa, rh, ph;"
+    " mov.f32 $0, rh;"
+    " sub.rn.f32 $1, plo, rsa; }"
+)
+
+_PTX_FF_SQ = (
+    "{ .reg .f32 ph, nph, pl, two_hi, plo, rh, rsa;"
+    " mul.rn.f32 ph, $2, $2;"
+    " neg.f32 nph, ph;"
+    " fma.rn.f32 pl, $2, $2, nph;"
+    " add.rn.f32 two_hi, $2, $2;"
+    " fma.rn.f32 plo, two_hi, $3, pl;"
+    " add.rn.f32 rh, ph, plo;"
+    " sub.rn.f32 rsa, rh, ph;"
+    " mov.f32 $0, rh;"
+    " sub.rn.f32 $1, plo, rsa; }"
+)
+
+_PTX_FF_FMA = (
+    "{ .reg .f32 ph, nph, pl, plo, sh, sv, ssv, sda, sdb, sl, slo, qh, qsa, ql, slo2, rh, rsa;"
+    " mul.rn.f32 ph, $2, $4;"
+    " neg.f32 nph, ph;"
+    " fma.rn.f32 pl, $2, $4, nph;"
+    " fma.rn.f32 plo, $2, $5, pl;"
+    " fma.rn.f32 plo, $3, $4, plo;"
+    " add.rn.f32 sh, ph, $6;"
+    " sub.rn.f32 sv, sh, ph;"
+    " sub.rn.f32 ssv, sh, sv;"
+    " sub.rn.f32 sda, ph, ssv;"
+    " sub.rn.f32 sdb, $6, sv;"
+    " add.rn.f32 sl, sda, sdb;"
+    " add.rn.f32 slo, sl, plo;"
+    " add.rn.f32 qh, sh, slo;"
+    " sub.rn.f32 qsa, qh, sh;"
+    " sub.rn.f32 ql, slo, qsa;"
+    " add.rn.f32 slo2, ql, $7;"
+    " fma.rn.f32 slo2, $3, $5, slo2;"
+    " add.rn.f32 rh, qh, slo2;"
+    " sub.rn.f32 rsa, rh, qh;"
+    " mov.f32 $0, rh;"
+    " sub.rn.f32 $1, slo2, rsa; }"
+)
+
+
 def two_sum(
     a: jax.Array | float,
     b: jax.Array | float,
@@ -240,6 +464,8 @@ def two_sum(
     interpret: bool = False,
 ) -> FltFlt:
     """Knuth 6-op error-free ``a + b = s + e`` without magnitude ordering assumption."""
+    if should_use_triton_asm(use_triton_asm, interpret=interpret):
+        return _ptx_f32_pair_op(_PTX_TWO_SUM, "=f,=f,f,f", a, b)
     s = fadd_rn(a, b, use_triton_asm=use_triton_asm, interpret=interpret)
     v = fsub_rn(s, a, use_triton_asm=use_triton_asm, interpret=interpret)
     sv = fsub_rn(s, v, use_triton_asm=use_triton_asm, interpret=interpret)
@@ -257,6 +483,8 @@ def fast_two_sum(
     interpret: bool = False,
 ) -> FltFlt:
     """Dekker 3-op QuickTwoSum ``a + b = s + e`` assuming ``|a| >= |b|`` (or ``a == 0``)."""
+    if should_use_triton_asm(use_triton_asm, interpret=interpret):
+        return _ptx_f32_pair_op(_PTX_FAST_TWO_SUM, "=f,=f,f,f", a, b)
     s = fadd_rn(a, b, use_triton_asm=use_triton_asm, interpret=interpret)
     sa = fsub_rn(s, a, use_triton_asm=use_triton_asm, interpret=interpret)
     e = fsub_rn(b, sa, use_triton_asm=use_triton_asm, interpret=interpret)
@@ -270,12 +498,9 @@ def two_prod_fma(
     use_triton_asm: bool | None = None,
     interpret: bool = False,
 ) -> FltFlt:
-    """Hida/Dekker error-free ``a * b = x + y`` (2 PTX ops on Triton GPU, Veltkamp split on XLA)."""
+    """Hida/Dekker error-free ``a * b = x + y`` (1 compound PTX op on Triton GPU, Veltkamp split on XLA)."""
     if should_use_triton_asm(use_triton_asm, interpret=interpret):
-        x = _ptx_f32_op("mul.rn.f32 $0, $1, $2;", "=f,f,f", a, b)
-        neg_x = fneg_f32(x, use_triton_asm=True, interpret=False)
-        y = _ptx_f32_op("fma.rn.f32 $0, $1, $2, $3;", "=f,f,f,f", a, b, neg_x)
-        return FltFlt(x, y)
+        return _ptx_f32_pair_op(_PTX_TWO_PROD_FMA, "=f,=f,f,f", a, b)
     af = jnp.asarray(a, dtype=jnp.float32)
     bf = jnp.asarray(b, dtype=jnp.float32)
     x = jax.lax.optimization_barrier(af * bf)
@@ -295,7 +520,9 @@ def ff_add_f32(
     use_triton_asm: bool | None = None,
     interpret: bool = False,
 ) -> FltFlt:
-    """Add ``FltFlt`` and ``float32`` (``fltflt.hpp:312-317``, 10 FP32 ops)."""
+    """Add ``FltFlt`` and ``float32`` (``fltflt.hpp:312-317``, 1 compound PTX op / 10 FP32 ops)."""
+    if should_use_triton_asm(use_triton_asm, interpret=interpret):
+        return _ptx_f32_pair_op(_PTX_FF_ADD_F32, "=f,=f,f,f,f", a[0], a[1], b)
     s = two_sum(a[0], b, use_triton_asm=use_triton_asm, interpret=interpret)
     s_lo = fadd_rn(s.lo, a[1], use_triton_asm=use_triton_asm, interpret=interpret)
     return fast_two_sum(s.hi, s_lo, use_triton_asm=use_triton_asm, interpret=interpret)
@@ -311,6 +538,8 @@ def ff_add(
     """Zhang & Aiken (SC'25) FPAN branch-free ``fltflt`` addition (``fltflt.hpp:298-305``)."""
     if not isinstance(b, tuple):
         return ff_add_f32(a, b, use_triton_asm=use_triton_asm, interpret=interpret)
+    if should_use_triton_asm(use_triton_asm, interpret=interpret):
+        return _ptx_f32_pair_op(_PTX_FF_ADD, "=f,=f,f,f,f,f", a[0], a[1], b[0], b[1])
     s = two_sum(a[0], b[0], use_triton_asm=use_triton_asm, interpret=interpret)
     t = two_sum(a[1], b[1], use_triton_asm=use_triton_asm, interpret=interpret)
     q = fast_two_sum(s.hi, t.hi, use_triton_asm=use_triton_asm, interpret=interpret)
@@ -327,6 +556,8 @@ def ff_sub_f32(
     interpret: bool = False,
 ) -> FltFlt:
     """Subtract ``float32`` ``b`` from ``FltFlt`` ``a``."""
+    if should_use_triton_asm(use_triton_asm, interpret=interpret):
+        return _ptx_f32_pair_op(_PTX_FF_SUB_F32, "=f,=f,f,f,f", a[0], a[1], b)
     nb = fneg_f32(b, use_triton_asm=use_triton_asm, interpret=interpret)
     return ff_add_f32(a, nb, use_triton_asm=use_triton_asm, interpret=interpret)
 
@@ -341,6 +572,8 @@ def ff_sub(
     """Subtract ``b`` from ``a`` (``fltflt.hpp:352-361``)."""
     if not isinstance(b, tuple):
         return ff_sub_f32(a, b, use_triton_asm=use_triton_asm, interpret=interpret)
+    if should_use_triton_asm(use_triton_asm, interpret=interpret):
+        return _ptx_f32_pair_op(_PTX_FF_SUB, "=f,=f,f,f,f,f", a[0], a[1], b[0], b[1])
     b_ff: tuple[jax.Array, jax.Array] = (b[0], b[1])
     return ff_add(
         a,
@@ -357,7 +590,9 @@ def ff_mul_f32(
     use_triton_asm: bool | None = None,
     interpret: bool = False,
 ) -> FltFlt:
-    """Multiply ``FltFlt`` ``a`` by ``float32`` ``b`` (``fltflt.hpp:382-387``, 6 FP32 ops)."""
+    """Multiply ``FltFlt`` ``a`` by ``float32`` ``b`` (``fltflt.hpp:382-387``, 1 compound PTX op / 6 FP32 ops)."""
+    if should_use_triton_asm(use_triton_asm, interpret=interpret):
+        return _ptx_f32_pair_op(_PTX_FF_MUL_F32, "=f,=f,f,f,f", a[0], a[1], b)
     p = two_prod_fma(a[0], b, use_triton_asm=use_triton_asm, interpret=interpret)
     p_lo = fmaf_rn(a[1], b, p.lo, use_triton_asm=use_triton_asm, interpret=interpret)
     return fast_two_sum(p.hi, p_lo, use_triton_asm=use_triton_asm, interpret=interpret)
@@ -370,12 +605,29 @@ def ff_mul(
     use_triton_asm: bool | None = None,
     interpret: bool = False,
 ) -> FltFlt:
-    """Thall ``df64_mult`` ``fltflt`` multiplication (``fltflt.hpp:372-378``, 7 FP32 ops)."""
+    """Thall ``df64_mult`` ``fltflt`` multiplication (``fltflt.hpp:372-378``, 1 compound PTX op / 7 FP32 ops)."""
     if not isinstance(b, tuple):
         return ff_mul_f32(a, b, use_triton_asm=use_triton_asm, interpret=interpret)
+    if should_use_triton_asm(use_triton_asm, interpret=interpret):
+        return _ptx_f32_pair_op(_PTX_FF_MUL, "=f,=f,f,f,f,f", a[0], a[1], b[0], b[1])
     p = two_prod_fma(a[0], b[0], use_triton_asm=use_triton_asm, interpret=interpret)
     p_lo = fmaf_rn(a[0], b[1], p.lo, use_triton_asm=use_triton_asm, interpret=interpret)
     p_lo = fmaf_rn(a[1], b[0], p_lo, use_triton_asm=use_triton_asm, interpret=interpret)
+    return fast_two_sum(p.hi, p_lo, use_triton_asm=use_triton_asm, interpret=interpret)
+
+
+def ff_sq(
+    a: FltFltLike,
+    *,
+    use_triton_asm: bool | None = None,
+    interpret: bool = False,
+) -> FltFlt:
+    """Normalized square ``a * a`` in ``FltFlt`` (1 compound PTX op on Triton GPU)."""
+    if should_use_triton_asm(use_triton_asm, interpret=interpret):
+        return _ptx_f32_pair_op(_PTX_FF_SQ, "=f,=f,f,f", a[0], a[1])
+    p = two_prod_fma(a[0], a[0], use_triton_asm=use_triton_asm, interpret=interpret)
+    two_hi = fadd_rn(a[0], a[0], use_triton_asm=use_triton_asm, interpret=interpret)
+    p_lo = fmaf_rn(two_hi, a[1], p.lo, use_triton_asm=use_triton_asm, interpret=interpret)
     return fast_two_sum(p.hi, p_lo, use_triton_asm=use_triton_asm, interpret=interpret)
 
 
@@ -388,6 +640,10 @@ def ff_fma(
     interpret: bool = False,
 ) -> FltFlt:
     """Two-normalization ``a * b + c`` including ``a.lo * b.lo`` (``fltflt.hpp:397-418``)."""
+    if should_use_triton_asm(use_triton_asm, interpret=interpret):
+        return _ptx_f32_pair_op(
+            _PTX_FF_FMA, "=f,=f,f,f,f,f,f,f", a[0], a[1], b[0], b[1], c[0], c[1]
+        )
     p = two_prod_fma(a[0], b[0], use_triton_asm=use_triton_asm, interpret=interpret)
     p_lo = fmaf_rn(a[0], b[1], p.lo, use_triton_asm=use_triton_asm, interpret=interpret)
     p_lo = fmaf_rn(a[1], b[0], p_lo, use_triton_asm=use_triton_asm, interpret=interpret)
@@ -608,6 +864,7 @@ __all__ = [
     "ff_mul_f32",
     "ff_neg",
     "ff_norm3d",
+    "ff_sq",
     "ff_sqrt",
     "ff_sqrt_fast",
     "ff_sub",

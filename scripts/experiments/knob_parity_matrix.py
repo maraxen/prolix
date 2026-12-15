@@ -1,7 +1,7 @@
 r"""Tier 3 (#6194 / FR-3): Bathos Knob-Parity Coverage Matrix & Synthetic Negative Control.
 
 Evaluates:
-1. Consumer-only static AST reachability (U1) across all 91 canonical ``KnobSurface``
+1. Consumer-only static AST reachability (U1) across all 92 canonical ``KnobSurface``
    leaf fields, ``NonbondedConfig``, and ``NeighborListConfig``, asserting
    ``set(unread_fields) - DOCUMENTED_INERT_KNOBS == set()`` and
    ``PENDING_EPIC_KNOBS == frozenset()``.

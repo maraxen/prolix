@@ -20,6 +20,14 @@ PROLATE_P1_BETAS: tuple[float, ...] = (
     0.24981000628276703,
 )
 
+# Optimal degree-10 C^2 P=3 spline (C2OSpline<3>) symmetric s = t(1-t) coefficients:
+# f(t) = 0.5*t + s * (-0.5 - 0.5*s + c3*s^2 + c4*s^3 + c5*s^4)
+C2OSPLINE3_S_COEFFS: tuple[float, float, float] = (
+    8.12993714,
+    -42.75175137,
+    73.29978769,
+)
+
 # Element masses in Daltons (atomic mass units).
 # Used as fallback when force-field masses are unavailable.
 ELEMENT_MASS: dict[str, float] = {

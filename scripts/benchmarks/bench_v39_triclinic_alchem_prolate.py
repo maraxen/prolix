@@ -60,9 +60,12 @@ from prolix.physics import prolate_splitting as ps_mod
 from prolix.physics.pbc import minimum_image_distance, triclinic_box_from_lengths_angles
 from prolix.physics.settle import TIP3P_RHH, TIP3P_ROH
 from scripts.benchmarks.openmm_cuda_guard import (
+  all_floats_finite,
   extract_openmm_context_provenance,
   get_openmm_platform_inventory,
   require_openmm_cuda_context,
+  resolve_git_provenance,
+  resolve_openmm_platform_name,
 )
 
 if TYPE_CHECKING:
@@ -993,6 +996,13 @@ def run_v39_complete_benchmark(
       cpu_smoke=cpu_smoke, quick=quick
     )
 
+  suite_results = {k: v for k, v in results.items() if k.startswith("s")}
+  git_sha, git_dirty = resolve_git_provenance(ROOT)
+  results["xla_flags"] = os.environ.get("XLA_FLAGS", "")
+  results["git_sha"] = git_sha
+  results["git_dirty"] = git_dirty
+  results["openmm_platform"] = resolve_openmm_platform_name(results, cpu_smoke=cpu_smoke)
+  results["all_finite"] = all_floats_finite(suite_results)
   results["total_wall_s"] = float(time.perf_counter() - t_wall0)
   return results
 

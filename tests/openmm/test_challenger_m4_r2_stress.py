@@ -22,7 +22,11 @@ import pytest
 from openmm import app, unit
 
 from prolix.openmm import ProlixContext, ProlixSimulation
-from prolix.physics.pbc import reduce_triclinic_box_vectors
+from prolix.physics.pbc import (
+    fractional_minimum_image_displacement,
+    invert_box_lower_triangular,
+    reduce_triclinic_box_vectors,
+)
 
 # =============================================================================
 # Helper Fixtures & Builders
@@ -568,8 +572,28 @@ def test_triclinic_reduced_octahedron_wrapping_parity():
     ctx_pro.setPositions(pos)
     pos_pro = ctx_pro.getState(getPositions=True, enforcePeriodicBox=True).getPositions(asNumpy=True).value_in_unit(unit.nanometer)
 
-    diff = np.abs(pos_ref - pos_pro)
-    assert np.max(diff) < 1e-6, f"Reduced octahedron wrapping difference {np.max(diff)} exceeds 1e-6 nm"
+    # Atom 5 sits within 1 float32 ULP of the periodic boundary x = 0 == 3.5 nm, so
+    # float64 OpenMM Reference and float32 _wrap_molecules_jax can pick opposite
+    # periodic images (0 vs 3.5 nm). Verify periodic equivalence via minimum image
+    # displacement AND that Prolix's wrapped coordinates stay inside fractional [0, 1).
+    mic_diff = np.asarray(
+        fractional_minimum_image_displacement(
+            jnp.asarray(pos_ref, dtype=jnp.float64),
+            jnp.asarray(pos_pro, dtype=jnp.float64),
+            jnp.asarray(canon_box, dtype=jnp.float64),
+        )
+    )
+    assert np.max(np.abs(mic_diff)) < 1e-6, (
+        f"Reduced octahedron minimum-image wrapping difference {np.max(np.abs(mic_diff))} exceeds 1e-6 nm"
+    )
+    box_inv = np.asarray(invert_box_lower_triangular(jnp.asarray(canon_box, dtype=jnp.float64)))
+    frac_pro = pos_pro @ box_inv
+    assert np.all(frac_pro >= -1e-5), (
+        f"Prolix wrapped fractional coordinates below 0: {frac_pro}"
+    )
+    assert np.all(frac_pro < 1.0 + 1e-5), (
+        f"Prolix wrapped fractional coordinates >= 1: {frac_pro}"
+    )
 
 
 # =============================================================================

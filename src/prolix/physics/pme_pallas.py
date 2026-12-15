@@ -18,6 +18,7 @@ from jax._src.pallas.primitives import store as _pl_store
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import triton as plt
 
+from prolix.constants import C2OSPLINE3_S_COEFFS
 from prolix.export import in_export_context, resolve_pallas_compiler_params
 from prolix.physics.pallas_bonded import _triton_gpu_available
 from prolix.physics.pbc import invert_box_lower_triangular
@@ -94,6 +95,62 @@ def _select_stencil(
                 w2[:, None],
                 jnp.where(offset == 3, w3[:, None], zero),
             ),
+        ),
+    )
+
+
+def _c2ospline3_vec(u: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Degree-10 C2OSpline<3> weights for vector ``u`` of shape ``(B,)``."""
+    dtype = u.dtype
+    c1 = jnp.asarray(1.0, dtype=dtype)
+    c05 = jnp.asarray(0.5, dtype=dtype)
+    cm05 = jnp.asarray(-0.5, dtype=dtype)
+    c3 = jnp.asarray(C2OSPLINE3_S_COEFFS[0], dtype=dtype)
+    c4 = jnp.asarray(C2OSPLINE3_S_COEFFS[1], dtype=dtype)
+    c5 = jnp.asarray(C2OSPLINE3_S_COEFFS[2], dtype=dtype)
+    s = u * (c1 - u)
+    g = s * (cm05 + s * (cm05 + s * (c3 + s * (c4 + c5 * s))))
+    w0 = c05 * (c1 - u) + g
+    w2 = c05 * u + g
+    w1 = c1 - w0 - w2
+    return (w0, w1, w2)
+
+
+def _c2ospline3_deriv_vec(u: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Degree-10 C2OSpline<3> derivatives wrt ``u`` for vector ``u`` of shape ``(B,)``."""
+    dtype = u.dtype
+    c1 = jnp.asarray(1.0, dtype=dtype)
+    c2 = jnp.asarray(2.0, dtype=dtype)
+    c05 = jnp.asarray(0.5, dtype=dtype)
+    cm05 = jnp.asarray(-0.5, dtype=dtype)
+    cm1 = jnp.asarray(-1.0, dtype=dtype)
+    cm2 = jnp.asarray(-2.0, dtype=dtype)
+    d3 = jnp.asarray(3.0 * C2OSPLINE3_S_COEFFS[0], dtype=dtype)
+    d4 = jnp.asarray(4.0 * C2OSPLINE3_S_COEFFS[1], dtype=dtype)
+    d5 = jnp.asarray(5.0 * C2OSPLINE3_S_COEFFS[2], dtype=dtype)
+    s = u * (c1 - u)
+    q_poly = cm05 + s * (cm1 + s * (d3 + s * (d4 + d5 * s)))
+    dg = (c1 - c2 * u) * q_poly
+    dw0 = cm05 + dg
+    dw1 = cm2 * dg
+    dw2 = c05 + dg
+    return (dw0, dw1, dw2)
+
+
+def _select_stencil3(
+    w_tuple: tuple[jax.Array, jax.Array, jax.Array],
+    offset: jax.Array,
+) -> jax.Array:
+    """Select C2OSpline<3> weight per stencil offset without ``jnp.stack``."""
+    w0, w1, w2 = w_tuple
+    zero = jnp.asarray(0.0, dtype=w0.dtype)
+    return jnp.where(
+        offset == 0,
+        w0[:, None],
+        jnp.where(
+            offset == 1,
+            w1[:, None],
+            jnp.where(offset == 2, w2[:, None], zero),
         ),
     )
 
@@ -283,8 +340,27 @@ def _spread_charges_pallas_soa(
     interpret: bool = False,
     *,
     is_triclinic: bool = False,
+    order: int = 4,
 ) -> jax.Array:
     """Zero-glue SoA Pallas SPME charge spread with MK-70 8x8x8 register-brick coalescing."""
+    if order == 3:
+        return _spread_charges_3pt_pallas_soa(
+            B,
+            in_batched,
+            pos_x,
+            pos_y,
+            pos_z,
+            q_flat,
+            mask_flat,
+            box_flat,
+            grid_dims,
+            n_stride,
+            n_act,
+            interpret,
+            is_triclinic=is_triclinic,
+        )
+    if order != 4:
+        raise NotImplementedError(f"Pallas SPME stencil supports order in (3, 4), got {order}")
     interpret = bool(interpret) or in_export_context()
     b_pos, b_q, b_m, b_box = in_batched
     box_stride = 9 if is_triclinic else 3
@@ -526,6 +602,298 @@ def _spread_charges_pallas_soa(
     return mesh_flat.reshape((B, Kx, Ky, Kz))
 
 
+def _spread_charges_3pt_pallas_soa(
+    B: int,
+    in_batched: tuple[bool, bool, bool, bool],
+    pos_x: jax.Array,
+    pos_y: jax.Array,
+    pos_z: jax.Array,
+    q_flat: jax.Array,
+    mask_flat: jax.Array,
+    box_flat: jax.Array,
+    grid_dims: tuple[int, int, int],
+    n_stride: int,
+    n_act: int,
+    interpret: bool = False,
+    *,
+    is_triclinic: bool = False,
+) -> jax.Array:
+    """Zero-glue SoA Pallas C2OSpline<3> charge spread with MK-70 8x8x8 register-brick coalescing."""
+    in_export = in_export_context()
+    interpret = bool(interpret) or in_export
+    b_pos, b_q, b_m, b_box = in_batched
+    box_stride = 9 if is_triclinic else 3
+    eff_b_box = bool(b_box) and int(box_flat.size) >= B * box_stride
+    Kx, Ky, Kz = (int(grid_dims[0]), int(grid_dims[1]), int(grid_dims[2]))
+    mesh_stride = Kx * Ky * Kz
+    n_blocks = max(1, (n_act + _SPME_BLOCK_N - 1) // _SPME_BLOCK_N)
+    dtype = pos_x.dtype
+    mesh0_flat = jnp.zeros((B * mesh_stride,), dtype=dtype)
+    force_brick = (not in_export) and (
+        os.environ.get("PROLIX_PME_FORCE_BRICK", "").strip() == "1"
+    )
+    disable_brick = os.environ.get("PROLIX_PME_DISABLE_BRICK", "").strip() == "1"
+    use_brick = (
+        ((not interpret) or force_brick)
+        and (Kx >= 8)
+        and (Ky >= 8)
+        and (Kz >= 8)
+        and (not disable_brick)
+    )
+
+    def _spread3_kernel(
+        px_ref, py_ref, pz_ref, charges_ref, mask_ref, box_ref, mesh_in_ref, mesh_out_ref
+    ):
+        del mesh_in_ref
+        b_id = pl.program_id(0)
+        pid = pl.program_id(1)
+        local_idx = jnp.arange(_SPME_BLOCK_N, dtype=jnp.int32)
+        offs = pid * _SPME_BLOCK_N + local_idx
+
+        pos_base = (b_id if b_pos else 0) * n_stride
+        q_base = (b_id if b_q else 0) * n_stride
+        m_base = (b_id if b_m else 0) * n_stride
+        box_base = (b_id if eff_b_box else 0) * box_stride
+        mesh_base = b_id * mesh_stride
+
+        zero = jnp.asarray(0.0, dtype=dtype)
+        c05 = jnp.asarray(0.5, dtype=dtype)
+        one = jnp.asarray(1.0, dtype=dtype)
+        in_bounds = offs < n_act
+        is_real = (_pl_load(mask_ref, (m_base + offs,), mask=in_bounds, other=0) > 0) & in_bounds
+        qi = _pl_load(charges_ref, (q_base + offs,), mask=is_real, other=zero)
+        active_q = is_real & (jnp.abs(qi) > zero)
+
+        def _do_spread(_):
+            px = _pl_load(px_ref, (pos_base + offs,), mask=active_q, other=zero)
+            py = _pl_load(py_ref, (pos_base + offs,), mask=active_q, other=zero)
+            pz = _pl_load(pz_ref, (pos_base + offs,), mask=active_q, other=zero)
+
+            kx = jnp.asarray(Kx, dtype=dtype)
+            ky = jnp.asarray(Ky, dtype=dtype)
+            kz = jnp.asarray(Kz, dtype=dtype)
+
+            if is_triclinic:
+                eps_b = jnp.asarray(1e-6, dtype=dtype)
+                ax = _pl_load(box_ref, (box_base + jnp.zeros((1,), dtype=jnp.int32),))[0]
+                bx_t = _pl_load(box_ref, (box_base + jnp.full((1,), 3, dtype=jnp.int32),))[0]
+                by = _pl_load(box_ref, (box_base + jnp.full((1,), 4, dtype=jnp.int32),))[0]
+                cx_t = _pl_load(box_ref, (box_base + jnp.full((1,), 6, dtype=jnp.int32),))[0]
+                cy_t = _pl_load(box_ref, (box_base + jnp.full((1,), 7, dtype=jnp.int32),))[0]
+                cz = _pl_load(box_ref, (box_base + jnp.full((1,), 8, dtype=jnp.int32),))[0]
+                b00 = one / jnp.maximum(ax, eps_b)
+                b11 = one / jnp.maximum(by, eps_b)
+                b22 = one / jnp.maximum(cz, eps_b)
+                b10 = (zero - bx_t) * b00 * b11
+                b21 = (zero - cy_t) * b11 * b22
+                b20 = (bx_t * cy_t - by * cx_t) * (b00 * b11 * b22)
+                sx_raw = px * b00 + py * b10 + pz * b20
+                sy_raw = py * b11 + pz * b21
+                sz_raw = pz * b22
+                frac_x = (sx_raw - jnp.floor(sx_raw)) * kx
+                frac_y = (sy_raw - jnp.floor(sy_raw)) * ky
+                frac_z = (sz_raw - jnp.floor(sz_raw)) * kz
+            else:
+                bx = _pl_load(box_ref, (box_base + jnp.zeros((1,), dtype=jnp.int32),))[0]
+                by = _pl_load(box_ref, (box_base + jnp.ones((1,), dtype=jnp.int32),))[0]
+                bz = _pl_load(box_ref, (box_base + jnp.full((1,), 2, dtype=jnp.int32),))[0]
+                frac_x = px * (kx / bx)
+                frac_y = py * (ky / by)
+                frac_z = pz * (kz / bz)
+
+            gx = jnp.floor(frac_x + c05)
+            gy = jnp.floor(frac_y + c05)
+            gz = jnp.floor(frac_z + c05)
+            ux = frac_x - gx + c05
+            uy = frac_y - gy + c05
+            uz = frac_z - gz + c05
+
+            wx = _c2ospline3_vec(ux)
+            wy = _c2ospline3_vec(uy)
+            wz = _c2ospline3_vec(uz)
+
+            gxi = gx.astype(jnp.int32)
+            gyi = gy.astype(jnp.int32)
+            gzi = gz.astype(jnp.int32)
+            ky_kz = Ky * Kz
+
+            def _scatter_fallback(_):
+                # Separable (_SPME_BLOCK_N=16, 16) YZ-plane stencil (9 active 3x3 points)
+                # streamed across 3 X-planes via fori_loop to keep peak live regs minimal.
+                s_yz = jnp.arange(16, dtype=jnp.int32)
+                in_yz = s_yz < 9
+                oy_1d = jnp.where(
+                    s_yz < 3,
+                    jnp.int32(0),
+                    jnp.where(s_yz < 6, jnp.int32(1), jnp.int32(2)),
+                )
+                oz_1d = s_yz - jnp.int32(3) * oy_1d
+                oy = oy_1d[None, :]
+                oz = oz_1d[None, :]
+
+                iy_16 = _wrap_grid_idx(gyi[:, None] + oy - 1, Ky)
+                iz_16 = _wrap_grid_idx(gzi[:, None] + oz - 1, Kz)
+                iyz_16 = mesh_base + iy_16 * jnp.int32(Kz) + iz_16
+
+                wy_16 = _select_stencil3(wy, oy)
+                wz_16 = _select_stencil3(wz, oz)
+                active_yz = active_q[:, None] & in_yz[None, :]
+                q_wyz_16 = jnp.where(active_yz, qi[:, None] * (wy_16 * wz_16), zero)
+                mask_16 = active_yz.reshape(_SPME_BLOCK_N * 16)
+
+                def _ox_step(ox_i, _):
+                    ix_plane = _wrap_grid_idx(gxi + (ox_i - jnp.int32(1)), Kx)[:, None] * jnp.int32(
+                        ky_kz
+                    )
+                    flat_idx_16 = (ix_plane + iyz_16).reshape(_SPME_BLOCK_N * 16)
+                    wx_i = jnp.where(
+                        ox_i == 0,
+                        wx[0],
+                        jnp.where(ox_i == 1, wx[1], wx[2]),
+                    )
+                    w_16 = (wx_i[:, None] * q_wyz_16).astype(dtype).reshape(_SPME_BLOCK_N * 16)
+                    if interpret:
+                        def _serial_atomic(k, _, idx_vec=flat_idx_16, w_vec=w_16, m_vec=mask_16):
+                            def _add(_a):
+                                plt.atomic_add(mesh_out_ref, (idx_vec[k],), w_vec[k])
+
+                            jax.lax.cond(m_vec[k], _add, lambda _a: None, None)
+
+                        jax.lax.fori_loop(0, _SPME_BLOCK_N * 16, _serial_atomic, None)
+                    else:
+                        plt.atomic_add(mesh_out_ref, (flat_idx_16,), w_16, mask=mask_16)
+
+                jax.lax.fori_loop(jnp.int32(0), jnp.int32(3), _ox_step, None)
+
+            if use_brick:
+                # Track C3 / MK-70: Coalesced 8x8x8 local register brick when all 16
+                # spatially sorted atoms' 3x3x3 C2OSpline<3> stencils lie within an
+                # 8x8x8 sub-brick (center span <= 5 cells per axis, active X-planes <= 8).
+                first_lane = jnp.min(
+                    jnp.where(active_q, local_idx, jnp.int32(_SPME_BLOCK_N))
+                ).astype(jnp.int32)
+                is_first = local_idx == first_lane
+                g0_x = jnp.sum(jnp.where(is_first, gxi, jnp.int32(0)), dtype=jnp.int32).astype(
+                    jnp.int32
+                )
+                g0_y = jnp.sum(jnp.where(is_first, gyi, jnp.int32(0)), dtype=jnp.int32).astype(
+                    jnp.int32
+                )
+                g0_z = jnp.sum(jnp.where(is_first, gzi, jnp.int32(0)), dtype=jnp.int32).astype(
+                    jnp.int32
+                )
+
+                rel_x = jnp.where(
+                    active_q,
+                    _wrap_grid_idx(gxi - g0_x + jnp.int32(Kx // 2), Kx) - jnp.int32(Kx // 2),
+                    jnp.int32(0),
+                ).astype(jnp.int32)
+                rel_y = jnp.where(
+                    active_q,
+                    _wrap_grid_idx(gyi - g0_y + jnp.int32(Ky // 2), Ky) - jnp.int32(Ky // 2),
+                    jnp.int32(0),
+                ).astype(jnp.int32)
+                rel_z = jnp.where(
+                    active_q,
+                    _wrap_grid_idx(gzi - g0_z + jnp.int32(Kz // 2), Kz) - jnp.int32(Kz // 2),
+                    jnp.int32(0),
+                ).astype(jnp.int32)
+
+                min_rx = jnp.min(rel_x).astype(jnp.int32)
+                max_rx = jnp.max(rel_x).astype(jnp.int32)
+                min_ry = jnp.min(rel_y).astype(jnp.int32)
+                max_ry = jnp.max(rel_y).astype(jnp.int32)
+                min_rz = jnp.min(rel_z).astype(jnp.int32)
+                max_rz = jnp.max(rel_z).astype(jnp.int32)
+
+                fits_brick = (
+                    ((max_rx - min_rx) <= 5)
+                    & ((max_ry - min_ry) <= 5)
+                    & ((max_rz - min_rz) <= 5)
+                )
+
+                def _brick_spread(_):
+                    dx = (rel_x - min_rx).astype(jnp.int32)
+                    dy = (rel_y - min_ry).astype(jnp.int32)
+                    dz = (rel_z - min_rz).astype(jnp.int32)
+                    u8 = jnp.arange(8, dtype=jnp.int32)[None, :]
+
+                    wy_8 = jnp.where(
+                        active_q[:, None], _select_stencil3(wy, u8 - dy[:, None]), zero
+                    )
+                    wz_8 = jnp.where(
+                        active_q[:, None], _select_stencil3(wz, u8 - dz[:, None]), zero
+                    )
+
+                    u8_1d = jnp.arange(8, dtype=jnp.int32)
+                    iy_8 = _wrap_grid_idx(g0_y + min_ry - jnp.int32(1) + u8_1d, Ky)
+                    iz_8 = _wrap_grid_idx(g0_z + min_rz - jnp.int32(1) + u8_1d, Kz)
+                    iyz_64 = (
+                        mesh_base + (iy_8[:, None] * jnp.int32(Kz) + iz_8[None, :]).reshape(64)
+                    ).astype(jnp.int32)
+
+                    ix_base = (g0_x + min_rx - jnp.int32(1)).astype(jnp.int32)
+                    n_x_planes = (max_rx - min_rx + jnp.int32(3)).astype(jnp.int32)
+
+                    def _ux_step(ux_i, _):
+                        off_x = (ux_i - dx).astype(jnp.int32)
+                        wx_u = jnp.where(
+                            off_x == 0,
+                            wx[0],
+                            jnp.where(
+                                off_x == 1,
+                                wx[1],
+                                jnp.where(off_x == 2, wx[2], zero),
+                            ),
+                        )
+                        q_wx_u = jnp.where(active_q, qi * wx_u, zero)
+                        q_wxy_8 = q_wx_u[:, None] * wy_8
+                        brick_plane = jnp.sum(
+                            (q_wxy_8[:, :, None] * wz_8[:, None, :]).reshape(_SPME_BLOCK_N, 64),
+                            axis=0,
+                        ).astype(dtype)
+                        ix_u = _wrap_grid_idx(ix_base + ux_i, Kx)
+                        flat_idx_64 = (ix_u * jnp.int32(ky_kz) + iyz_64).astype(jnp.int32)
+                        nz_mask = jnp.abs(brick_plane) > zero
+                        if interpret:
+                            def _serial_b(k, _, idx_v=flat_idx_64, p_v=brick_plane, m_v=nz_mask):
+                                def _add(_a):
+                                    plt.atomic_add(mesh_out_ref, (idx_v[k],), p_v[k])
+
+                                jax.lax.cond(m_v[k], _add, lambda _a: None, None)
+
+                            jax.lax.fori_loop(0, 64, _serial_b, None)
+                        else:
+                            plt.atomic_add(mesh_out_ref, (flat_idx_64,), brick_plane, mask=nz_mask)
+
+                    jax.lax.fori_loop(jnp.int32(0), n_x_planes, _ux_step, None)
+
+                jax.lax.cond(fits_brick, _brick_spread, _scatter_fallback, None)
+            else:
+                _scatter_fallback(None)
+
+        jax.lax.cond(
+            jnp.max(active_q.astype(jnp.int32)) > 0,
+            _do_spread,
+            lambda _: None,
+            None,
+        )
+
+    any_spec = pl.BlockSpec(memory_space=pl.ANY)
+    mesh_flat = pl.pallas_call(
+        _spread3_kernel,
+        out_shape=jax.ShapeDtypeStruct((B * mesh_stride,), dtype),
+        in_specs=[any_spec] * 7,
+        out_specs=any_spec,
+        grid=(B, n_blocks),
+        interpret=interpret,
+        compiler_params=_pme_compiler_params(B * n_blocks) if not interpret else None,
+        input_output_aliases={6: 0},
+        name="pme_charge_spread_3pt",
+    )(pos_x, pos_y, pos_z, q_flat, mask_flat, box_flat, mesh0_flat)
+    return mesh_flat.reshape((B, Kx, Ky, Kz))
+
+
 def _spread_pure_jax_one(
     pos_1: jax.Array,
     q_1: jax.Array,
@@ -636,6 +1004,120 @@ def _gather_pure_jax_one(
     return jnp.stack([fx, fy, fz], axis=-1).astype(dtype), pot
 
 
+def _spread_3pt_pure_jax_one(
+    pos_1: jax.Array,
+    q_1: jax.Array,
+    mask_1: jax.Array,
+    box_1: jax.Array,
+    dims: tuple[int, int, int],
+    is_triclinic: bool,
+) -> jax.Array:
+    """Pure-JAX fallback for 27-point C2OSpline<3> charge spread."""
+    dtype = pos_1.dtype
+    K_arr = jnp.array(dims, dtype=dtype)
+    box_arr = jnp.asarray(box_1, dtype=dtype)
+    if is_triclinic or (box_arr.ndim == 2 and box_arr.shape == (3, 3)) or box_arr.shape[-1] == 9:
+        h_mat = _extract_single_triclinic_box_mat(box_arr, dtype)
+        b_inv = invert_box_lower_triangular(h_mat)
+        s = jnp.matmul(pos_1, b_inv, precision=jax.lax.Precision.HIGHEST)
+        frac = (s - jnp.floor(s)) * K_arr
+    else:
+        b_vec = box_arr[:3]
+        s = pos_1 / b_vec
+        frac = (s - jnp.floor(s)) * K_arr
+    half = jnp.asarray(0.5, dtype=dtype)
+    grid_idx = jnp.floor(frac + half).astype(jnp.int32)
+    u = frac - grid_idx.astype(dtype) + half
+    wx = _c2ospline3_vec(u[:, 0])
+    wy = _c2ospline3_vec(u[:, 1])
+    wz = _c2ospline3_vec(u[:, 2])
+    s_idx = jnp.arange(27, dtype=jnp.int32)
+    ox = (s_idx // 9)[None, :]
+    oy = ((s_idx // 3) % 3)[None, :]
+    oz = (s_idx % 3)[None, :]
+    ix = (grid_idx[:, None, 0] + ox - 1) % dims[0]
+    iy = (grid_idx[:, None, 1] + oy - 1) % dims[1]
+    iz = (grid_idx[:, None, 2] + oz - 1) % dims[2]
+    w = (_select_stencil3(wx, ox) * _select_stencil3(wy, oy) * _select_stencil3(wz, oz)) * (
+        q_1 * (mask_1 > 0).astype(q_1.dtype)
+    ).astype(dtype)[:, None]
+    return jnp.zeros(dims, dtype=dtype).at[ix, iy, iz].add(w)
+
+
+def _gather_3pt_pure_jax_one(
+    pos_1: jax.Array,
+    q_1: jax.Array,
+    mask_1: jax.Array,
+    box_1: jax.Array,
+    theta_1: jax.Array,
+    dims: tuple[int, int, int],
+    is_triclinic: bool,
+    compute_dq: bool,
+    force_scale: float,
+    pot_scale: float,
+) -> tuple[jax.Array, jax.Array]:
+    """Pure-JAX fallback for 27-point C2OSpline<3> force/potential gather."""
+    dtype = pos_1.dtype
+    K_arr = jnp.array(dims, dtype=dtype)
+    box_arr = jnp.asarray(box_1, dtype=dtype)
+    use_tri = is_triclinic or (box_arr.ndim == 2 and box_arr.shape == (3, 3)) or box_arr.shape[-1] == 9
+    if use_tri:
+        h_mat = _extract_single_triclinic_box_mat(box_arr, dtype)
+        b_inv = invert_box_lower_triangular(h_mat)
+        s = jnp.matmul(pos_1, b_inv, precision=jax.lax.Precision.HIGHEST)
+        frac = (s - jnp.floor(s)) * K_arr
+    else:
+        b_inv = None
+        b_vec = box_arr[:3]
+        s = pos_1 / b_vec
+        frac = (s - jnp.floor(s)) * K_arr
+    half = jnp.asarray(0.5, dtype=dtype)
+    grid_idx = jnp.floor(frac + half).astype(jnp.int32)
+    u = frac - grid_idx.astype(dtype) + half
+    wx = _c2ospline3_vec(u[:, 0])
+    wy = _c2ospline3_vec(u[:, 1])
+    wz = _c2ospline3_vec(u[:, 2])
+    dwx = _c2ospline3_deriv_vec(u[:, 0])
+    dwy = _c2ospline3_deriv_vec(u[:, 1])
+    dwz = _c2ospline3_deriv_vec(u[:, 2])
+    s_idx = jnp.arange(27, dtype=jnp.int32)
+    ox = (s_idx // 9)[None, :]
+    oy = ((s_idx // 3) % 3)[None, :]
+    oz = (s_idx % 3)[None, :]
+    ix = (grid_idx[:, None, 0] + ox - 1) % dims[0]
+    iy = (grid_idx[:, None, 1] + oy - 1) % dims[1]
+    iz = (grid_idx[:, None, 2] + oz - 1) % dims[2]
+    t_val = theta_1[ix, iy, iz]
+    wx_s = _select_stencil3(wx, ox)
+    wy_s = _select_stencil3(wy, oy)
+    wz_s = _select_stencil3(wz, oz)
+    dwx_s = _select_stencil3(dwx, ox)
+    dwy_s = _select_stencil3(dwy, oy)
+    dwz_s = _select_stencil3(dwz, oz)
+    pot = (
+        jnp.where(
+            mask_1 > 0,
+            jnp.sum(wx_s * wy_s * wz_s * t_val, axis=1) * jnp.asarray(pot_scale, dtype=dtype),
+            0.0,
+        ).astype(dtype)
+        if compute_dq
+        else jnp.zeros_like(q_1, dtype=dtype)
+    )
+    q_masked = (q_1 * (mask_1 > 0).astype(q_1.dtype)).astype(dtype) * jnp.asarray(force_scale, dtype=dtype)
+    du_x = jnp.sum(dwx_s * wy_s * wz_s * t_val, axis=1)
+    du_y = jnp.sum(wx_s * dwy_s * wz_s * t_val, axis=1)
+    du_z = jnp.sum(wx_s * wy_s * dwz_s * t_val, axis=1)
+    if use_tri and b_inv is not None:
+        gs = jnp.stack([du_x * K_arr[0], du_y * K_arr[1], du_z * K_arr[2]], axis=-1)
+        f_vec = q_masked[:, None] * jnp.matmul(gs, b_inv.T, precision=jax.lax.Precision.HIGHEST)
+        return f_vec.astype(dtype), pot
+    scale = K_arr / box_arr[:3]
+    fx = q_masked * scale[0] * du_x
+    fy = q_masked * scale[1] * du_y
+    fz = q_masked * scale[2] * du_z
+    return jnp.stack([fx, fy, fz], axis=-1).astype(dtype), pot
+
+
 def _spread_charges_pallas_batch(
     B: int,
     in_batched: tuple[bool, bool, bool, bool],
@@ -648,6 +1130,7 @@ def _spread_charges_pallas_batch(
     n_active_atoms: int | None = None,
     *,
     is_triclinic: bool = False,
+    order: int = 4,
 ) -> jax.Array:
     eff_tri = _infer_is_triclinic_pme(box_size, B, is_triclinic)
     interpret = bool(interpret) or in_export_context()
@@ -708,6 +1191,7 @@ def _spread_charges_pallas_batch(
         n_act,
         interpret,
         is_triclinic=eff_tri,
+        order=order,
     )
     return mesh_f32.astype(orig_dtype)
 
@@ -722,8 +1206,9 @@ def _spread_charges_pallas_single(
     n_active_atoms: int | None = None,
     *,
     is_triclinic: bool = False,
+    order: int = 4,
 ) -> jax.Array:
-    extra_kw: dict[str, int | bool] = {"is_triclinic": bool(is_triclinic)}
+    extra_kw: dict[str, int | bool] = {"is_triclinic": bool(is_triclinic), "order": int(order)}
     if n_active_atoms is not None:
         extra_kw["n_active_atoms"] = n_active_atoms
     out = _spread_charges_pallas_batch(
@@ -753,14 +1238,15 @@ def spread_charges_pallas(
     n_active_atoms: int | None = None,
     is_triclinic: bool = False,
 ) -> jax.Array:
-    """Spread charges onto the PME mesh with a vectorized ``(BLOCK_N=32, 64)`` stencil."""
-    if order != 4:
-        raise NotImplementedError("Pallas SPME stencil is order-4 only")
+    """Spread charges onto the PME mesh with order-4 ``B-spline4`` or order-3 ``C2OSpline<3>``."""
+    if order not in (3, 4):
+        raise NotImplementedError(f"Pallas SPME stencil supports order in (3, 4), got {order}")
     grid_tuple = (int(grid_dims[0]), int(grid_dims[1]), int(grid_dims[2]))
     B_top = int(positions.shape[0]) if positions.ndim == 3 else 1
     eff_tri = _infer_is_triclinic_pme(box_size, B_top, is_triclinic)
 
     if in_export_context():
+        spread_one = _spread_3pt_pure_jax_one if order == 3 else _spread_pure_jax_one
         if positions.ndim == 3:
             b_q_e = charges.ndim == 2
             b_m_e = atom_mask.ndim == 2
@@ -769,7 +1255,7 @@ def spread_charges_pallas(
             )
             b_bx_e = int(box_norm_e.shape[0]) == B_top
             return jax.vmap(
-                lambda b: _spread_pure_jax_one(
+                lambda b: spread_one(
                     positions[b],
                     charges[b] if b_q_e else charges,
                     atom_mask[b] if b_m_e else atom_mask,
@@ -778,9 +1264,9 @@ def spread_charges_pallas(
                     eff_tri,
                 )
             )(jnp.arange(B_top))
-        return _spread_pure_jax_one(positions, charges, atom_mask, box_size, grid_tuple, eff_tri)
+        return spread_one(positions, charges, atom_mask, box_size, grid_tuple, eff_tri)
 
-    extra_kw: dict[str, int | bool] = {"is_triclinic": eff_tri}
+    extra_kw: dict[str, int | bool] = {"is_triclinic": eff_tri, "order": int(order)}
     if n_active_atoms is not None:
         extra_kw["n_active_atoms"] = n_active_atoms
     if atom_perm is None and os.environ.get("PROLIX_PME_SPATIAL_SORT", "").strip() == "1":
@@ -817,12 +1303,13 @@ def spread_charges_pallas(
             interp,
             n_active_atoms=n_active_atoms,
             is_triclinic=eff_tri,
+            order=order,
         )
 
     @_vmappable.def_vmap
     def _vmap_rule(axis_size, in_batched, pos, q, mask, box):
         v_tri = _infer_is_triclinic_pme(box, int(axis_size), is_triclinic)
-        v_kw: dict[str, int | bool] = {"is_triclinic": v_tri}
+        v_kw: dict[str, int | bool] = {"is_triclinic": v_tri, "order": int(order)}
         if n_active_atoms is not None:
             v_kw["n_active_atoms"] = n_active_atoms
         out = _spread_charges_pallas_batch(
@@ -879,8 +1366,33 @@ def _gather_pallas_soa(  # noqa: PLR0913
     pot_scale: float = 1.0,
     force_accum: tuple[jax.Array, jax.Array, jax.Array] | None = None,
     is_triclinic: bool = False,
+    order: int = 4,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array | None]:
     """Zero-glue SoA Pallas SPME force/potential gather with optional in-place force accumulation."""
+    if order == 3:
+        return _gather_3pt_pallas_soa(
+            B,
+            in_batched,
+            pos_x,
+            pos_y,
+            pos_z,
+            q_flat,
+            mask_flat,
+            box_flat,
+            theta_flat,
+            grid_dims,
+            n_stride,
+            n_act,
+            n_blocks_out,
+            interpret,
+            compute_dq=compute_dq,
+            force_scale=force_scale,
+            pot_scale=pot_scale,
+            force_accum=force_accum,
+            is_triclinic=is_triclinic,
+        )
+    if order != 4:
+        raise NotImplementedError(f"Pallas SPME stencil supports order in (3, 4), got {order}")
     interpret = bool(interpret) or in_export_context()
     b_pos, b_q, b_m, b_box, b_mesh = in_batched
     box_stride = 9 if is_triclinic else 3
@@ -1140,6 +1652,288 @@ def _gather_pallas_soa(  # noqa: PLR0913
     return fx_pad, fy_pad, fz_pad, None
 
 
+def _gather_3pt_pallas_soa(  # noqa: PLR0913
+    B: int,
+    in_batched: tuple[bool, bool, bool, bool, bool],
+    pos_x: jax.Array,
+    pos_y: jax.Array,
+    pos_z: jax.Array,
+    q_flat: jax.Array,
+    mask_flat: jax.Array,
+    box_flat: jax.Array,
+    theta_flat: jax.Array,
+    grid_dims: tuple[int, int, int],
+    n_stride: int,
+    n_act: int,
+    n_blocks_out: int,
+    interpret: bool = False,
+    *,
+    compute_dq: bool = False,
+    force_scale: float = 1.0,
+    pot_scale: float = 1.0,
+    force_accum: tuple[jax.Array, jax.Array, jax.Array] | None = None,
+    is_triclinic: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array | None]:
+    """Zero-glue SoA Pallas C2OSpline<3> force/potential gather with streamed 3-plane (16, 16) stencil."""
+    interpret = bool(interpret) or in_export_context()
+    b_pos, b_q, b_m, b_box, b_mesh = in_batched
+    box_stride = 9 if is_triclinic else 3
+    eff_b_box = bool(b_box) and int(box_flat.size) >= B * box_stride
+    Kx, Ky, Kz = (int(grid_dims[0]), int(grid_dims[1]), int(grid_dims[2]))
+    mesh_stride = Kx * Ky * Kz
+    dtype = pos_x.dtype
+    has_accum = force_accum is not None
+    del n_blocks_out
+    eff_n_blocks_out = max(1, (n_stride + _SPME_BLOCK_N - 1) // _SPME_BLOCK_N)
+
+    def _gather3_kernel(*refs):
+        px_ref, py_ref, pz_ref, charges_ref, mask_ref, box_ref, theta_flat_ref = refs[:7]
+        if has_accum:
+            fx_in_ref, fy_in_ref, fz_in_ref = refs[7:10]
+            out_refs = refs[10:]
+        else:
+            fx_in_ref = fy_in_ref = fz_in_ref = None
+            out_refs = refs[7:]
+        fx_out_ref, fy_out_ref, fz_out_ref = out_refs[:3]
+        dq_out_refs = out_refs[3:]
+
+        b_id = pl.program_id(0)
+        pid = pl.program_id(1)
+        offs = pid * _SPME_BLOCK_N + jnp.arange(_SPME_BLOCK_N, dtype=jnp.int32)
+
+        pos_base = (b_id if b_pos else 0) * n_stride
+        q_base = (b_id if b_q else 0) * n_stride
+        m_base = (b_id if b_m else 0) * n_stride
+        box_base = (b_id if eff_b_box else 0) * box_stride
+        mesh_base = (b_id if b_mesh else 0) * mesh_stride
+        out_base = b_id * n_stride
+
+        zero = jnp.asarray(0.0, dtype=dtype)
+        c05 = jnp.asarray(0.5, dtype=dtype)
+        one = jnp.asarray(1.0, dtype=dtype)
+        in_bounds_act = offs < n_act
+        in_bounds_out = offs < n_stride
+        is_real = (_pl_load(mask_ref, (m_base + offs,), mask=in_bounds_act, other=0) > 0) & in_bounds_act
+        qi = _pl_load(charges_ref, (q_base + offs,), mask=is_real, other=zero)
+        active_lane = is_real if compute_dq else (is_real & (jnp.abs(qi) > zero))
+        zero_vec = (offs - offs).astype(dtype)
+
+        def _do_gather(_):
+            px = _pl_load(px_ref, (pos_base + offs,), mask=active_lane, other=zero)
+            py = _pl_load(py_ref, (pos_base + offs,), mask=active_lane, other=zero)
+            pz = _pl_load(pz_ref, (pos_base + offs,), mask=active_lane, other=zero)
+
+            kx = jnp.asarray(Kx, dtype=dtype)
+            ky = jnp.asarray(Ky, dtype=dtype)
+            kz = jnp.asarray(Kz, dtype=dtype)
+
+            if is_triclinic:
+                eps_b = jnp.asarray(1e-6, dtype=dtype)
+                ax = _pl_load(box_ref, (box_base + jnp.zeros((1,), dtype=jnp.int32),))[0]
+                bx_t = _pl_load(box_ref, (box_base + jnp.full((1,), 3, dtype=jnp.int32),))[0]
+                by = _pl_load(box_ref, (box_base + jnp.full((1,), 4, dtype=jnp.int32),))[0]
+                cx_t = _pl_load(box_ref, (box_base + jnp.full((1,), 6, dtype=jnp.int32),))[0]
+                cy_t = _pl_load(box_ref, (box_base + jnp.full((1,), 7, dtype=jnp.int32),))[0]
+                cz = _pl_load(box_ref, (box_base + jnp.full((1,), 8, dtype=jnp.int32),))[0]
+                b00 = one / jnp.maximum(ax, eps_b)
+                b11 = one / jnp.maximum(by, eps_b)
+                b22 = one / jnp.maximum(cz, eps_b)
+                b10 = (zero - bx_t) * b00 * b11
+                b21 = (zero - cy_t) * b11 * b22
+                b20 = (bx_t * cy_t - by * cx_t) * (b00 * b11 * b22)
+                sx_raw = px * b00 + py * b10 + pz * b20
+                sy_raw = py * b11 + pz * b21
+                sz_raw = pz * b22
+                frac_x = (sx_raw - jnp.floor(sx_raw)) * kx
+                frac_y = (sy_raw - jnp.floor(sy_raw)) * ky
+                frac_z = (sz_raw - jnp.floor(sz_raw)) * kz
+                sx = sy = sz = zero
+            else:
+                bx = _pl_load(box_ref, (box_base + jnp.zeros((1,), dtype=jnp.int32),))[0]
+                by = _pl_load(box_ref, (box_base + jnp.ones((1,), dtype=jnp.int32),))[0]
+                bz = _pl_load(box_ref, (box_base + jnp.full((1,), 2, dtype=jnp.int32),))[0]
+                b00 = b11 = b22 = b10 = b21 = b20 = zero
+                sx = kx / bx
+                sy = ky / by
+                sz = kz / bz
+                frac_x = px * sx
+                frac_y = py * sy
+                frac_z = pz * sz
+
+            gx = jnp.floor(frac_x + c05)
+            gy = jnp.floor(frac_y + c05)
+            gz = jnp.floor(frac_z + c05)
+            ux = frac_x - gx + c05
+            uy = frac_y - gy + c05
+            uz = frac_z - gz + c05
+
+            wx = _c2ospline3_vec(ux)
+            wy = _c2ospline3_vec(uy)
+            wz = _c2ospline3_vec(uz)
+            dwx = _c2ospline3_deriv_vec(ux)
+            dwy = _c2ospline3_deriv_vec(uy)
+            dwz = _c2ospline3_deriv_vec(uz)
+
+            gxi = gx.astype(jnp.int32)
+            gyi = gy.astype(jnp.int32)
+            gzi = gz.astype(jnp.int32)
+
+            # Track C3: Separable (_SPME_BLOCK_N=16, 16) YZ-plane stencil (9 active 3x3
+            # points) streamed across 3 X-planes via fori_loop to cut peak live stencil
+            # registers (~4.5x vs single-shot (16, 32)) and eliminate .local stack alloc.
+            s_yz = jnp.arange(16, dtype=jnp.int32)
+            in_yz = s_yz < 9
+            oy_1d = jnp.where(
+                s_yz < 3,
+                jnp.int32(0),
+                jnp.where(s_yz < 6, jnp.int32(1), jnp.int32(2)),
+            )
+            oz_1d = s_yz - jnp.int32(3) * oy_1d
+            oy = oy_1d[None, :]
+            oz = oz_1d[None, :]
+
+            iy_16 = _wrap_grid_idx(gyi[:, None] + oy - 1, Ky)
+            iz_16 = _wrap_grid_idx(gzi[:, None] + oz - 1, Kz)
+            iyz_16 = mesh_base + iy_16 * jnp.int32(Kz) + iz_16
+
+            # Precompute only wyz_16 outside the 3-plane X loop; compute dwyz_16 and
+            # wdyz_16 sequentially on the fly inside the loop to reduce live (16, 16)
+            # register arrays across the global theta load.
+            wyz_16 = _select_stencil3(wy, oy) * _select_stencil3(wz, oz)
+
+            mask_16 = (active_lane[:, None] & in_yz[None, :]).reshape(_SPME_BLOCK_N * 16)
+            ky_kz = Ky * Kz
+
+            def _x_plane_step(ox_i, carry):
+                acc_dx_c, acc_dy_c, acc_dz_c, acc_dq_c = carry
+                ix_plane = _wrap_grid_idx(gxi + (ox_i - jnp.int32(1)), Kx)[:, None] * jnp.int32(
+                    ky_kz
+                )
+                flat_idx_16 = (ix_plane + iyz_16).reshape(_SPME_BLOCK_N * 16)
+                t_16 = _pl_load(
+                    theta_flat_ref,
+                    (flat_idx_16,),
+                    mask=mask_16,
+                    other=zero,
+                ).reshape(_SPME_BLOCK_N, 16)
+                sum_wyz = jnp.sum(wyz_16 * t_16, axis=-1)
+                dwyz_16 = _select_stencil3(dwy, oy) * _select_stencil3(wz, oz)
+                sum_dwyz = jnp.sum(dwyz_16 * t_16, axis=-1)
+                wdyz_16 = _select_stencil3(wy, oy) * _select_stencil3(dwz, oz)
+                sum_wdyz = jnp.sum(wdyz_16 * t_16, axis=-1)
+                wx_i = jnp.where(ox_i == 0, wx[0], jnp.where(ox_i == 1, wx[1], wx[2]))
+                dwx_i = jnp.where(ox_i == 0, dwx[0], jnp.where(ox_i == 1, dwx[1], dwx[2]))
+                acc_dx_n = acc_dx_c + dwx_i * sum_wyz
+                acc_dy_n = acc_dy_c + wx_i * sum_dwyz
+                acc_dz_n = acc_dz_c + wx_i * sum_wdyz
+                acc_dq_n = acc_dq_c + wx_i * sum_wyz if compute_dq else acc_dq_c
+                return (acc_dx_n, acc_dy_n, acc_dz_n, acc_dq_n)
+
+            acc_dx, acc_dy, acc_dz, acc_dq = jax.lax.fori_loop(
+                jnp.int32(0),
+                jnp.int32(3),
+                _x_plane_step,
+                (zero_vec, zero_vec, zero_vec, zero_vec),
+            )
+
+            f_scale = jnp.asarray(force_scale, dtype=dtype)
+            q_scale = jnp.asarray(pot_scale, dtype=dtype)
+            if compute_dq:
+                dq_v = jnp.where(is_real, acc_dq * q_scale, zero).astype(dtype)
+            else:
+                dq_v = zero_vec
+            q_f = qi * f_scale
+            if is_triclinic:
+                gs_x = kx * acc_dx
+                gs_y = ky * acc_dy
+                gs_z = kz * acc_dz
+                dpx_v = jnp.where(active_lane, q_f * (b00 * gs_x), zero).astype(dtype)
+                dpy_v = jnp.where(active_lane, q_f * (b10 * gs_x + b11 * gs_y), zero).astype(dtype)
+                dpz_v = jnp.where(
+                    active_lane, q_f * (b20 * gs_x + b21 * gs_y + b22 * gs_z), zero
+                ).astype(dtype)
+            else:
+                dpx_v = jnp.where(active_lane, q_f * sx * acc_dx, zero).astype(dtype)
+                dpy_v = jnp.where(active_lane, q_f * sy * acc_dy, zero).astype(dtype)
+                dpz_v = jnp.where(active_lane, q_f * sz * acc_dz, zero).astype(dtype)
+            return (dpx_v, dpy_v, dpz_v, dq_v)
+
+        dpx, dpy, dpz, dq = jax.lax.cond(
+            jnp.max(active_lane.astype(jnp.int32)) > 0,
+            _do_gather,
+            lambda z0: z0,
+            (zero_vec, zero_vec, zero_vec, zero_vec),
+        )
+
+        if has_accum:
+            if interpret:
+                dpx = dpx + _pl_load(fx_in_ref, (out_base + offs,))
+                dpy = dpy + _pl_load(fy_in_ref, (out_base + offs,))
+                dpz = dpz + _pl_load(fz_in_ref, (out_base + offs,))
+            else:
+                dpx = dpx + _pl_load(fx_in_ref, (out_base + offs,), mask=in_bounds_out, other=zero)
+                dpy = dpy + _pl_load(fy_in_ref, (out_base + offs,), mask=in_bounds_out, other=zero)
+                dpz = dpz + _pl_load(fz_in_ref, (out_base + offs,), mask=in_bounds_out, other=zero)
+
+        if interpret:
+            _pl_store(fx_out_ref, (out_base + offs,), dpx)
+            _pl_store(fy_out_ref, (out_base + offs,), dpy)
+            _pl_store(fz_out_ref, (out_base + offs,), dpz)
+            if compute_dq:
+                _pl_store(dq_out_refs[0], (out_base + offs,), dq)
+        else:
+            _pl_store(fx_out_ref, (out_base + offs,), dpx, mask=in_bounds_out)
+            _pl_store(fy_out_ref, (out_base + offs,), dpy, mask=in_bounds_out)
+            _pl_store(fz_out_ref, (out_base + offs,), dpz, mask=in_bounds_out)
+            if compute_dq:
+                _pl_store(dq_out_refs[0], (out_base + offs,), dq, mask=in_bounds_out)
+
+    any_spec = pl.BlockSpec(memory_space=pl.ANY)
+    in_args: list[jax.Array] = [pos_x, pos_y, pos_z, q_flat, mask_flat, box_flat, theta_flat]
+    aliases: dict[int, int] = {}
+    if force_accum is not None:
+        in_args.extend([force_accum[0], force_accum[1], force_accum[2]])
+        aliases = {7: 0, 8: 1, 9: 2}
+
+    n_in = len(in_args)
+    cp = _pme_compiler_params(B * eff_n_blocks_out) if not interpret else None
+    if compute_dq:
+        fx_pad, fy_pad, fz_pad, dq_pad = pl.pallas_call(
+            _gather3_kernel,
+            out_shape=[
+                jax.ShapeDtypeStruct((B * n_stride,), dtype),
+                jax.ShapeDtypeStruct((B * n_stride,), dtype),
+                jax.ShapeDtypeStruct((B * n_stride,), dtype),
+                jax.ShapeDtypeStruct((B * n_stride,), dtype),
+            ],
+            in_specs=[any_spec] * n_in,
+            out_specs=[any_spec] * 4,
+            grid=(B, eff_n_blocks_out),
+            interpret=interpret,
+            compiler_params=cp,
+            input_output_aliases=aliases,
+            name="pme_bwd_gather_3pt",
+        )(*in_args)
+        return fx_pad, fy_pad, fz_pad, dq_pad
+
+    fx_pad, fy_pad, fz_pad = pl.pallas_call(
+        _gather3_kernel,
+        out_shape=[
+            jax.ShapeDtypeStruct((B * n_stride,), dtype),
+            jax.ShapeDtypeStruct((B * n_stride,), dtype),
+            jax.ShapeDtypeStruct((B * n_stride,), dtype),
+        ],
+        in_specs=[any_spec] * n_in,
+        out_specs=[any_spec] * 3,
+        grid=(B, eff_n_blocks_out),
+        interpret=interpret,
+        compiler_params=cp,
+        input_output_aliases=aliases,
+        name="pme_bwd_gather_3pt",
+    )(*in_args)
+    return fx_pad, fy_pad, fz_pad, None
+
+
 def _gather_pallas_batch(
     B: int,
     in_batched: tuple[bool, bool, bool, bool, bool],
@@ -1156,6 +1950,7 @@ def _gather_pallas_batch(
     pot_scale: float = 1.0,
     *,
     is_triclinic: bool = False,
+    order: int = 4,
 ) -> tuple[jax.Array, jax.Array]:
     eff_tri = _infer_is_triclinic_pme(box_size, B, is_triclinic)
     interpret = bool(interpret) or in_export_context()
@@ -1227,6 +2022,7 @@ def _gather_pallas_batch(
         force_scale=force_scale,
         pot_scale=pot_scale,
         is_triclinic=eff_tri,
+        order=order,
     )
     if dq_pad is not None:
         dq_b = (
@@ -1267,8 +2063,9 @@ def _gather_pallas_single(
     pot_scale: float = 1.0,
     *,
     is_triclinic: bool = False,
+    order: int = 4,
 ) -> tuple[jax.Array, jax.Array]:
-    extra_kw: dict[str, Any] = {"is_triclinic": bool(is_triclinic)}
+    extra_kw: dict[str, Any] = {"is_triclinic": bool(is_triclinic), "order": int(order)}
     if n_active_atoms is not None:
         extra_kw["n_active_atoms"] = n_active_atoms
     if force_scale != 1.0:
@@ -1316,8 +2113,8 @@ def gather_pallas(  # noqa: PLR0913
     *before* multiplying by ``COULOMB_CONSTANT`` / ``g`` (unless ``force_scale`` /
     ``pot_scale`` are explicitly passed, as in MK-62 fused force evaluation).
     """
-    if order != 4:
-        raise NotImplementedError("Pallas SPME stencil is order-4 only")
+    if order not in (3, 4):
+        raise NotImplementedError(f"Pallas SPME stencil supports order in (3, 4), got {order}")
     grid_tuple = (int(grid_dims[0]), int(grid_dims[1]), int(grid_dims[2]))
     cdq = bool(compute_dq)
     f_scale = float(force_scale)
@@ -1326,6 +2123,7 @@ def gather_pallas(  # noqa: PLR0913
     eff_tri = _infer_is_triclinic_pme(box_size, B_top, is_triclinic)
 
     if in_export_context():
+        gather_one = _gather_3pt_pure_jax_one if order == 3 else _gather_pure_jax_one
         if positions.ndim == 3:
             b_q_e = charges.ndim == 2
             b_m_e = atom_mask.ndim == 2
@@ -1335,7 +2133,7 @@ def gather_pallas(  # noqa: PLR0913
             )
             b_bx_e = int(box_norm_e.shape[0]) == B_top
             dpos_e, dq_e = jax.vmap(
-                lambda b: _gather_pure_jax_one(
+                lambda b: gather_one(
                     positions[b],
                     charges[b] if b_q_e else charges,
                     atom_mask[b] if b_m_e else atom_mask,
@@ -1349,14 +2147,14 @@ def gather_pallas(  # noqa: PLR0913
                 )
             )(jnp.arange(B_top))
         else:
-            dpos_e, dq_e = _gather_pure_jax_one(
+            dpos_e, dq_e = gather_one(
                 positions, charges, atom_mask, box_size, theta_norm, grid_tuple, eff_tri, cdq, f_scale, q_scale
             )
         if force_accum is not None:
             dpos_e = dpos_e + jnp.asarray(force_accum, dtype=dpos_e.dtype)
         return dpos_e, dq_e
 
-    extra_kw: dict[str, Any] = {"is_triclinic": eff_tri}
+    extra_kw: dict[str, Any] = {"is_triclinic": eff_tri, "order": int(order)}
     if n_active_atoms is not None:
         extra_kw["n_active_atoms"] = n_active_atoms
     if f_scale != 1.0:
@@ -1400,12 +2198,13 @@ def gather_pallas(  # noqa: PLR0913
             force_scale=f_scale,
             pot_scale=q_scale,
             is_triclinic=eff_tri,
+            order=order,
         )
 
     @_vmappable.def_vmap
     def _vmap_rule(axis_size, in_batched, pos, q, mask, box, dE_dmesh):
         v_tri = _infer_is_triclinic_pme(box, int(axis_size), is_triclinic)
-        v_kw: dict[str, Any] = {"is_triclinic": v_tri}
+        v_kw: dict[str, Any] = {"is_triclinic": v_tri, "order": int(order)}
         if n_active_atoms is not None:
             v_kw["n_active_atoms"] = n_active_atoms
         if f_scale != 1.0:
@@ -1474,7 +2273,10 @@ def make_spread_op(
     context: object | None = None,
 ):
     """Build the SPME charge spread op for one mesh shape."""
+    if order not in (3, 4):
+        raise NotImplementedError(f"Pallas SPME stencil supports order in (3, 4), got {order}")
     dims = (int(grid_dims[0]), int(grid_dims[1]), int(grid_dims[2]))
+    spread_one = _spread_3pt_pure_jax_one if order == 3 else _spread_pure_jax_one
 
     def _spread_ref(pos, q, mask, box):
         B_r = int(pos.shape[0]) if pos.ndim == 3 else 1
@@ -1487,7 +2289,7 @@ def make_spread_op(
             )
             b_box = int(box_n.shape[0]) == B_r
             return jax.vmap(
-                lambda b: _spread_pure_jax_one(
+                lambda b: spread_one(
                     pos[b],
                     q[b] if b_q else q,
                     mask[b] if b_m else mask,
@@ -1496,7 +2298,7 @@ def make_spread_op(
                     eff_tri,
                 )
             )(jnp.arange(B_r))
-        return _spread_pure_jax_one(pos, q, mask, box, dims, eff_tri)
+        return spread_one(pos, q, mask, box, dims, eff_tri)
 
     _spread_gpu_pallas = functools.partial(
         spread_charges_pallas,
@@ -1539,10 +2341,13 @@ def make_gather_op(
     context: object | None = None,
 ):
     """Build the SPME backward gather op for one mesh shape."""
+    if order not in (3, 4):
+        raise NotImplementedError(f"Pallas SPME stencil supports order in (3, 4), got {order}")
     dims = (int(grid_dims[0]), int(grid_dims[1]), int(grid_dims[2]))
     cdq = bool(compute_dq)
     f_scale = float(force_scale)
     q_scale = float(pot_scale)
+    gather_one = _gather_3pt_pure_jax_one if order == 3 else _gather_pure_jax_one
 
     def _gather_ref(pos, q, mask, box, theta):
         B_r = int(pos.shape[0]) if pos.ndim == 3 else 1
@@ -1556,7 +2361,7 @@ def make_gather_op(
             )
             b_box = int(box_n.shape[0]) == B_r
             return jax.vmap(
-                lambda b: _gather_pure_jax_one(
+                lambda b: gather_one(
                     pos[b],
                     q[b] if b_q else q,
                     mask[b] if b_m else mask,
@@ -1569,7 +2374,7 @@ def make_gather_op(
                     q_scale,
                 )
             )(jnp.arange(B_r))
-        return _gather_pure_jax_one(pos, q, mask, box, theta, dims, eff_tri, cdq, f_scale, q_scale)
+        return gather_one(pos, q, mask, box, theta, dims, eff_tri, cdq, f_scale, q_scale)
 
     _gather_gpu_pallas = functools.partial(
         gather_pallas,

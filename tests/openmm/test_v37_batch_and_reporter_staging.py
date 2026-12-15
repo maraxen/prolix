@@ -264,6 +264,7 @@ def test_batch_8_window_alchemical_offsets_and_vmapped_derivatives():
     nb.setUseSwitchingFunction(True)
     nb.setSwitchingDistance(0.75 * unit.nanometer)
     nb.setUseDispersionCorrection(True)
+    nb.setExceptionsUsePeriodicBoundaryConditions(True)
     nb.addGlobalParameter("lambda_elec", 0.0)
     nb.addGlobalParameter("lambda_sterics", 1.0)
 
@@ -435,6 +436,7 @@ def test_batch_8_window_alchemical_derivatives_vs_openmm_reference_exact():
     nb.setCutoffDistance(0.9 * unit.nanometer)
     nb.setPMEParameters(3.4, 48, 48, 48)
     nb.setUseDispersionCorrection(False)
+    nb.setExceptionsUsePeriodicBoundaryConditions(True)
     nb.addGlobalParameter("lambda_alch", 0.0)
     for i, q in enumerate([0.5, -0.5, 0.3, -0.3, 0.2, -0.2]):
         nb.addParticle(q, 0.30 + 0.01 * i, 0.40 + 0.05 * i)

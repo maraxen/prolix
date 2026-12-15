@@ -195,7 +195,7 @@ _patch_sphinx_mock_object()
 
 # -- Extension configuration -------------------------------------------------
 
-# Napoleon settings
+# Napoleon settings (Google-style is the canonical Prolix convention; numpy kept for legacy modules)
 napoleon_google_docstring = True
 napoleon_numpy_docstring = True
 napoleon_include_init_with_doc = False

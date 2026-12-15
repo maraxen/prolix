@@ -10,11 +10,11 @@ build:
   jobs:
     pre_install:
       - "${READTHEDOCS_VIRTUALENV_PATH}/bin/pip install --upgrade pip"
-      - "${READTHEDOCS_VIRTUALENV_PATH}/bin/pip install 'openmmtools @ git+https://github.com/choderalab/openmmtools.git'"
+      - "${READTHEDOCS_VIRTUALENV_PATH}/bin/pip install 'openmmtools'"
 
 sphinx:
   configuration: docs/source/conf.py
-  fail_on_warning: false
+  fail_on_warning: true
 
 python:
   install:

@@ -2,6 +2,7 @@
 
 import dataclasses
 import json
+import math
 import os
 import re
 import subprocess
@@ -38,6 +39,7 @@ from xtrax.telemetry.profiling_events import (
 from xtrax.testing.kernel_parity import ProbeParityPayload
 
 from prolix.profiling.parity import (
+  BaselineParityDeclaration,
   KernelParityEvaluation,
   evaluate_spec_parity,
   split_factory_output,
@@ -124,6 +126,7 @@ def _run_parity_subprocess(
     ),
     work_metrics={str(k): float(v) for k, v in raw["work_metrics"].items()},
     export_metrics={str(k): float(v) for k, v in raw["export_metrics"].items()},
+    margin_metrics={str(k): float(v) for k, v in raw.get("margin_metrics", {}).items()},
     export_status=str(raw["export_status"]),
   )
   return (
@@ -142,7 +145,7 @@ def sanitize_probe_id(probe_id: str) -> str:
 _sanitize_probe_id = sanitize_probe_id
 
 
-def run_kernel_probe_cycle(
+def run_kernel_probe_cycle(  # noqa: PLR0913
   spec: KernelProbeSpec,
   *,
   scale: int,
@@ -156,6 +159,7 @@ def run_kernel_probe_cycle(
   check_vjp: bool = False,
   check_export: bool = True,
   isolate_passes: bool = True,
+  baseline_parity: BaselineParityDeclaration | None = None,
   extra_config: dict[str, str] | None = None,
   repo_root: Path | None = None,
   telemetry_log_dir: str | Path | None = None,
@@ -195,6 +199,7 @@ def run_kernel_probe_cycle(
     "precision": cfg.precision,
     "step_time_basis": "batch",
     "scale": str(scale),
+    **(baseline_parity.to_config_dict() if baseline_parity is not None else {}),
     **(extra_config or {}),
   }
   probe_id = f"prolix.{spec.name}.{system_name}.B{cfg.num_replicas}.{cfg.precision}"
@@ -286,23 +291,127 @@ def _resolve_triage_target(
   return subject_key, norm_category
 
 
+def _extract_rel_err_margin_burn(
+  record: ProbeRecord,
+  max_rel_err: float | None = None,
+) -> float | None:
+  """Return ``parity_rel_err / threshold`` burn ratio from ``record`` if derivable."""
+  if "parity_rel_err_margin_burn" in record.metrics:
+    burn = float(record.metrics["parity_rel_err_margin_burn"])
+    return burn if math.isfinite(burn) else None
+  eff_tol = max_rel_err
+  if eff_tol is None and "parity_rel_err_threshold" in record.metrics:
+    eff_tol = float(record.metrics["parity_rel_err_threshold"])
+  if eff_tol is None or not math.isfinite(eff_tol) or eff_tol <= 0.0:
+    return None
+  if "parity_rel_err" not in record.metrics:
+    return None
+  obs = float(record.metrics["parity_rel_err"])
+  if not math.isfinite(obs):
+    return None
+  return max(0.0, obs) / float(eff_tol)
+
+
+def assess_margin_burn_delta(
+  baseline: ProbeRecord,
+  candidate: ProbeRecord,
+  *,
+  max_rel_err: float | None = None,
+  warn_burn_increase: float = 0.15,
+  warn_burn_level: float = 0.80,
+) -> dict[str, Any]:
+  """Measure how much parity error margin ``candidate`` burned vs. ``baseline``."""
+  baseline_burn = _extract_rel_err_margin_burn(baseline, max_rel_err=max_rel_err)
+  candidate_burn = _extract_rel_err_margin_burn(candidate, max_rel_err=max_rel_err)
+  burn_delta: float | None = None
+  if baseline_burn is not None and candidate_burn is not None:
+    burn_delta = candidate_burn - baseline_burn
+
+  reasons: list[str] = []
+  if burn_delta is not None and burn_delta > warn_burn_increase:
+    reasons.append(
+      f"parity margin burn increased by {burn_delta:.3f} (> {warn_burn_increase:.3f}: "
+      f"{baseline_burn:.3f} -> {candidate_burn:.3f})"
+    )
+  if candidate_burn is not None and candidate_burn >= warn_burn_level:
+    reasons.append(
+      f"candidate parity margin burn {candidate_burn:.3f} >= warn threshold {warn_burn_level:.3f}"
+    )
+
+  return {
+    "baseline_burn": baseline_burn,
+    "candidate_burn": candidate_burn,
+    "burn_delta": burn_delta,
+    "warning_triggered": bool(reasons),
+    "reasons": tuple(reasons),
+  }
+
+
 def resolve_parity_contract(
   baseline: ProbeRecord,
   parity: ParityContract | None = None,
+  *,
+  candidate: ProbeRecord | None = None,
+  max_margin_burn_increase: float | None = None,
+  max_margin_burn_ratio: float | None = None,
 ) -> ParityContract | None:
-  """Resolve precision-aware :class:`ParityContract` from the matching probe spec."""
-  if parity is not None:
-    return parity
-  kernel_name = baseline.config.get("kernel")
-  raw_scale = baseline.config.get("scale")
-  if not kernel_name or raw_scale is None or kernel_name not in KERNEL_PROBE_SPECS:
-    return None
-  try:
-    scale = int(raw_scale)
-  except (TypeError, ValueError):
-    return None
-  spec = KERNEL_PROBE_SPECS[kernel_name]
-  return ParityContract(max_rel_err=spec.max_rel_err_for_scale(scale))
+  """Resolve precision-aware :class:`ParityContract` with optional margin-burn ratchets."""
+  if max_margin_burn_increase is not None and (
+    isinstance(max_margin_burn_increase, bool)
+    or not math.isfinite(max_margin_burn_increase)
+    or max_margin_burn_increase <= 0.0
+  ):
+    raise ValueError(
+      f"max_margin_burn_increase must be finite and > 0.0, got {max_margin_burn_increase!r}"
+    )
+  if max_margin_burn_ratio is not None and (
+    isinstance(max_margin_burn_ratio, bool)
+    or not math.isfinite(max_margin_burn_ratio)
+    or not (0.0 < max_margin_burn_ratio <= 1.0)
+  ):
+    raise ValueError(
+      f"max_margin_burn_ratio must be finite in (0.0, 1.0], got {max_margin_burn_ratio!r}"
+    )
+
+  eff_parity = parity
+  if eff_parity is None:
+    kernel_name = baseline.config.get("kernel")
+    raw_scale = baseline.config.get("scale")
+    if not kernel_name or raw_scale is None or kernel_name not in KERNEL_PROBE_SPECS:
+      return None
+    try:
+      scale = int(raw_scale)
+    except (TypeError, ValueError):
+      return None
+    spec = KERNEL_PROBE_SPECS[kernel_name]
+    eff_parity = ParityContract(max_rel_err=spec.max_rel_err_for_scale(scale))
+
+  if max_margin_burn_increase is None and max_margin_burn_ratio is None:
+    return eff_parity
+
+  base_tol = eff_parity.max_rel_err
+  allowed_burn = 1.0
+  if max_margin_burn_ratio is not None:
+    allowed_burn = min(allowed_burn, float(max_margin_burn_ratio))
+  if max_margin_burn_increase is not None:
+    baseline_burn = _extract_rel_err_margin_burn(baseline, max_rel_err=base_tol)
+    if baseline_burn is not None and math.isfinite(baseline_burn):
+      allowed_burn = min(allowed_burn, baseline_burn + float(max_margin_burn_increase))
+
+  new_max_rel_err = min(base_tol, allowed_burn * base_tol) if base_tol is not None else None
+  updated_ceilings = dict(eff_parity.metric_ceilings)
+  has_burn_metric = ("parity_rel_err_margin_burn" in baseline.metrics) or (
+    candidate is not None and "parity_rel_err_margin_burn" in candidate.metrics
+  )
+  if has_burn_metric:
+    existing = updated_ceilings.get("parity_rel_err_margin_burn", allowed_burn)
+    updated_ceilings["parity_rel_err_margin_burn"] = min(float(existing), allowed_burn)
+
+  return dataclasses.replace(
+    eff_parity,
+    max_rel_err=new_max_rel_err,
+    metric_ceilings=updated_ceilings,
+  )
 
 
 _resolve_parity_contract = resolve_parity_contract
@@ -323,12 +432,20 @@ def run_ratchet_compare(
   hold_fixed_config: tuple[str, ...] | None = None,
   telemetry_log_dir: str | Path | None = None,
   initialize: bool = False,
+  max_margin_burn_increase: float | None = None,
+  max_margin_burn_ratio: float | None = None,
 ) -> DeltaVerdict:
   """Compare baseline and candidate ProbeRecords, update ratchet/sidecar, and emit telemetry."""
   feedback = _resolve_triage_target(from_triage_probe, triage_category)
   baseline = ProbeRecord.read(baseline_path)
   candidate = ProbeRecord.read(candidate_path)
-  eff_parity = resolve_parity_contract(baseline, parity)
+  eff_parity = resolve_parity_contract(
+    baseline,
+    parity,
+    candidate=candidate,
+    max_margin_burn_increase=max_margin_burn_increase,
+    max_margin_burn_ratio=max_margin_burn_ratio,
+  )
 
   if hold_fixed_config is None:
     shared_keys = set(baseline.config) | set(candidate.config)
@@ -389,6 +506,8 @@ def run_ratchet_compare(
 
 __all__ = [
   "KernelCycleResult",
+  "assess_margin_burn_delta",
+  "resolve_parity_contract",
   "run_kernel_probe_cycle",
   "run_ratchet_compare",
   "sanitize_probe_id",

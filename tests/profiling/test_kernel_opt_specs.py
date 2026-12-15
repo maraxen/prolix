@@ -345,3 +345,39 @@ def test_bonded_all_fused_vjp_parity_ignores_pbc_straddling_box_grad() -> None:
     )
     assert vp.ok
     assert vp.rel_l2[22] == 0.0
+
+
+def test_prolate_c1_grid_sizing_and_probe_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify PROLATE_C1=10.75 grid sizing, 7 A / 9 A cutoff, pair_chunk_mask, and mixed parity."""
+    from prolix.physics.prolate_splitting import compute_prolate_p1_grid_dims
+
+    dhfr_box = jnp.array([62.23, 62.23, 62.23], dtype=jnp.float32)
+    assert compute_prolate_p1_grid_dims(dhfr_box, 9.0, oversample=2.0) == (48, 48, 48)
+    assert compute_prolate_p1_grid_dims(dhfr_box, 7.0, oversample=2.0) == (64, 64, 64)
+
+    monkeypatch.setenv("PROLIX_PROBE_CUTOFF_A", "7.0")
+    monkeypatch.setenv("PROLIX_PROBE_PROLATE_GRID", "prolate_c1")
+
+    for cmask_flag, exp_len in (("off", 18), ("on", 19)):
+        monkeypatch.setenv("PROLIX_PROBE_PAIR_CHUNK_MASK", cmask_flag)
+        spec_tp = get_kernel_probe_spec("prolate_tile_pairs")
+        assert spec_tp.supports_mixed is True
+        scale_m = encode_scale(system_idx=0, num_replicas=1, precision="mixed")
+        args_tp, _ = specs_mod.inputs_prolate_tile_pairs(scale_m)
+        assert len(args_tp) == exp_len
+        assert args_tp[0].dtype == jnp.float64
+        eval_tp = evaluate_spec_parity(spec_tp, scale=scale_m, check_export=True)
+        assert eval_tp.merged_config()["non_degeneracy_status"] == "pass"
+        assert eval_tp.merged_config()["corruption_control_status"] == "pass"
+        assert eval_tp.export_status == "pass"
+        assert eval_tp.merged_metrics()["parity_rel_err"] <= spec_tp.max_rel_err_for_scale(scale_m)
+        jax.config.update("jax_enable_x64", False)
+
+    spec_e2e = get_kernel_probe_spec("e2e_prolate_step")
+    scale_s = encode_scale(system_idx=0, num_replicas=1, precision="single")
+    args_e2e, _ = specs_mod.inputs_e2e_prolate_step(scale_s)
+    assert len(args_e2e) == 38
+    assert args_e2e[36].shape[-3:] == compute_prolate_p1_grid_dims(args_e2e[9], 7.0, oversample=2.0)
+    eval_e2e = evaluate_spec_parity(spec_e2e, scale=scale_s, check_export=True)
+    assert eval_e2e.merged_config()["non_degeneracy_status"] == "pass"
+    assert eval_e2e.export_status == "pass"

@@ -149,14 +149,14 @@ def test_u1_consumer_reachability_100_percent() -> None:
 
 
 def test_openmm_platform_property_roundtrip() -> None:
-    """All 43 `ProlixOpenMMConfig` fields and OpenMM platform aliases round-trip cleanly."""
+    """All 44 `ProlixOpenMMConfig` fields and OpenMM platform aliases round-trip cleanly."""
     field_names = [f.name for f in dataclasses.fields(ProlixOpenMMConfig)]
-    assert len(field_names) == 43
+    assert len(field_names) == 44
     assert set(field_names) == set(_CANONICAL_NAMES.keys())
 
     plat = ProlixPlatform()
     prop_names = plat.getPropertyNames()
-    assert len(prop_names) == 43
+    assert len(prop_names) == 44
     assert set(prop_names) == set(_CANONICAL_NAMES.values())
 
     roundtrip_props = {
@@ -164,6 +164,7 @@ def test_openmm_platform_property_roundtrip() -> None:
         "NonbondedEngine": "morton_tile_pairs",
         "UsePallas": "true",
         "UsePallasPME": "true",
+        "PmeOrder": "3",
         "NbKSplits": "4",
         "TpGroup": "4",
         "GbUseNeighborList": "false",
@@ -188,6 +189,7 @@ def test_openmm_platform_property_roundtrip() -> None:
     assert cfg.nonbonded_engine == "morton_tile_pairs"
     assert cfg.use_pallas is True
     assert cfg.use_pallas_pme is True
+    assert cfg.pme_order == 3
     assert cfg.nb_k_splits == 4
     assert cfg.tp_group == 4
     assert cfg.gb_use_neighbor_list is False

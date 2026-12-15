@@ -4,13 +4,19 @@ from __future__ import annotations
 
 from prolix.profiling.loop import (
     KernelCycleResult,
+    assess_margin_burn_delta,
+    resolve_parity_contract,
     run_kernel_probe_cycle,
     run_ratchet_compare,
 )
 from prolix.profiling.parity import (
     FORBIDDEN_SUBSTRINGS,
+    BaselineParityDeclaration,
     KernelParityEvaluation,
     check_stablehlo_export_guardrail,
+    compute_margin_burn_metrics,
+    compute_subgroup_force_parity,
+    diff_baseline_parity,
     evaluate_spec_parity,
 )
 from prolix.profiling.specs import (
@@ -44,12 +50,17 @@ __all__ = [
     "KERNEL_PROBE_SPECS",
     "SYSTEM_NAME_TO_IDX",
     "SYSTEM_PRESETS",
+    "BaselineParityDeclaration",
     "KernelCycleResult",
     "KernelParityEvaluation",
     "KernelProbeSpec",
     "ScaleConfig",
+    "assess_margin_burn_delta",
     "check_stablehlo_export_guardrail",
+    "compute_margin_burn_metrics",
+    "compute_subgroup_force_parity",
     "decode_scale",
+    "diff_baseline_parity",
     "encode_scale",
     "evaluate_spec_parity",
     "get_kernel_probe_spec",
@@ -61,6 +72,7 @@ __all__ = [
     "inputs_ragged_tile_pairs",
     "inputs_spme_spread_gather",
     "list_kernel_probe_specs",
+    "resolve_parity_contract",
     "run_baoab_interstep",
     "run_bonded_all_fused",
     "run_e2e_explicit_step",

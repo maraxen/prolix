@@ -1223,6 +1223,9 @@ def lower_knob_surface(
         else raw_nb_method
     )
     is_lj_pme_out = eff_nb_method.strip().lower() in ("lj_pme", "ljpme")
+    pme_order = getattr(nonbonded, "pme_order", 4)
+    if isinstance(pme_order, bool) or not isinstance(pme_order, int) or pme_order not in (3, 4):
+        raise ValueError(f"pme_order must be 3 or 4, got {pme_order!r}.")
 
     return {
         # ThermostatControls
@@ -1264,6 +1267,7 @@ def lower_knob_surface(
             float(getattr(nonbonded, "ewald_error_tolerance", 5e-4)),
         ),
         "pme_grid_dims": getattr(nonbonded, "pme_grid_dims", None),
+        "pme_order": int(pme_order),
         "dispersion_correction": False if is_lj_pme_out else raw_disp_corr,
         "reaction_field_dielectric": float(getattr(nonbonded, "reaction_field_dielectric", 78.3)),
         "dsf_alpha": getattr(nonbonded, "dsf_alpha", None),

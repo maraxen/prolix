@@ -88,6 +88,7 @@ EXPECTED_SUB_SURFACES: dict[type, set[str]] = {
         "ewald_error_tolerance",
         "pme_alpha",
         "pme_grid_dims",
+        "pme_order",
         "dispersion_correction",
         "reaction_field_dielectric",
         "dsf_alpha",

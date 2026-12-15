@@ -1,0 +1,31 @@
+[experiment]
+hypothesis = """
+Prolix EnsemblePlan multi-bucket ragged batching, ghost-free cell pruning, and
+SETTLE velocity projection achieve high heterogeneous and homogeneous replica
+throughput with numerical parity against XLA reference and OpenMM CUDA baselines.
+"""
+
+[outcomes.benchmark_complete]
+condition = "schema_version = 'pallas_v32_e2e_buckets_v1' AND openmm_platform = 'CUDA' AND git_sha != 'unknown' AND all_finite = true AND total_wall_s > 0"
+decision = "Multi-bucket E2E EnsemblePlan benchmark passed with verified OpenMM CUDA provenance and finite outputs."
+reasoning = """
+Substep profile, ragged bucket accuracy audit, and E2E ensemble scaling completed
+with OpenMM CUDA provenance, valid git_sha, finite floats, and positive total_wall_s.
+"""
+
+[outcomes.incomplete_or_failed]
+condition = "schema_version != 'pallas_v32_e2e_buckets_v1' OR openmm_platform != 'CUDA' OR git_sha = 'unknown' OR all_finite = false OR total_wall_s IS NULL OR total_wall_s <= 0"
+decision = "Inspect Slurm log and re-run after resolving failure."
+reasoning = """
+Benchmark output lacks expected schema_version, OpenMM CUDA provenance, valid
+git_sha, finite outputs, or valid wall-clock timing.
+"""
+is_residual = true
+
+[result_schema]
+schema_version = "str"
+openmm_platform = "str"
+git_sha = "str"
+git_dirty = "bool"
+all_finite = "bool"
+total_wall_s = "float"

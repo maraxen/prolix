@@ -212,46 +212,60 @@ def test_pair_counts_degrade_cleanly_without_a_neighbor_list():
 
 
 class TestDhfrBoxResolution:
-    """#4953: the box must come from the OpenMM System, never from CRYST1.
+    """#4953/#4970: the box must come from the OpenMM System, never from CRYST1.
 
-    The DHFR fixture carries two disagreeing box records, and preferring the wrong one
-    is not a rounding nuisance -- its coordinates are unwrapped across roughly four box
-    lengths, so a 0.585 A error in the fold manufactures atomic clashes. Measured with
-    OpenMM alone, same coordinates, box the only variable:
-
-        61.6447 A (System)  ->  PE =  -73104.0 kcal/mol,  F_rms =   25.05
-        62.230  A (CRYST1)  ->  PE = +198340.2 kcal/mol,  F_rms = 4158.22
-
-    The second is what prolix integrated for the entire life of this benchmark. These
-    tests are pure XML/text parsing -- no JAX, no OpenMM, no GPU.
+    Before #4970, the committed DHFR fixture carried disagreeing box records
+    (61.6447 A System XML vs 62.230 A CRYST1); #4970 regenerated the PDB CRYST1
+    to match the System XML (61.645 A). These tests verify both that the real
+    fixture records now agree and that ``_resolve_dhfr_box_edge`` still prefers
+    the System XML and warns loudly if a fixture drifts again. Pure XML/text
+    parsing -- no JAX, no OpenMM, no GPU.
     """
 
-    def test_the_two_box_records_really_do_disagree(self):
-        """Guards the premise. If this ever fails the fixture was regenerated."""
+    @staticmethod
+    def _write_mismatched_fixture(tmp_path: Path) -> tuple[Path, Path]:
+        pdb_path = tmp_path / "mismatched.pdb"
+        xml_path = tmp_path / "mismatched_system.xml"
+        pdb_path.write_text(
+            f"CRYST1{62.230:9.3f}{62.230:9.3f}{62.230:9.3f}  90.00  90.00  90.00 P 1           1\nEND\n"
+        )
+        xml_path.write_text(
+            "<System>\n"
+            "  <PeriodicBoxVectors>\n"
+            '    <A x="6.164472315757705" y="0" z="0"/>\n'
+            '    <B x="0" y="6.164472315757705" z="0"/>\n'
+            '    <C x="0" y="0" z="6.164472315757705"/>\n'
+            "  </PeriodicBoxVectors>\n"
+            "</System>\n"
+        )
+        return pdb_path, xml_path
+
+    def test_the_two_box_records_now_agree(self):
+        """#4970 regenerated DHFR_PDB so CRYST1 matches the System XML to PDB precision."""
         cryst1 = B._read_cryst1_box_edge(B.DHFR_PDB)
         system = B._read_system_xml_box_edge(B.DHFR_SYSTEM_XML)
-        assert abs(cryst1 - system) > 0.5, (
-            f"CRYST1 ({cryst1}) and System XML ({system}) now agree. If the fixture was "
-            "regenerated that is good news -- retire this test and the warning in "
-            "_resolve_dhfr_box_edge rather than loosening the threshold."
+        assert abs(cryst1 - system) < 1e-3, (
+            f"CRYST1 ({cryst1}) and System XML ({system}) drifted apart again."
         )
 
     def test_system_xml_box_is_read_in_angstrom(self):
         """The XML stores nm; everything downstream of it is Angstrom."""
         assert B._read_system_xml_box_edge(B.DHFR_SYSTEM_XML) == pytest.approx(61.6447, abs=1e-3)
 
-    def test_resolver_prefers_the_system_over_cryst1(self):
-        """The actual regression: the resolver must not return the CRYST1 value."""
-        resolved = B._resolve_dhfr_box_edge(B.DHFR_PDB, B.DHFR_SYSTEM_XML)
-        assert resolved == pytest.approx(B._read_system_xml_box_edge(B.DHFR_SYSTEM_XML))
-        assert resolved != pytest.approx(B._read_cryst1_box_edge(B.DHFR_PDB), abs=1e-3)
+    def test_resolver_prefers_the_system_over_cryst1(self, tmp_path):
+        """The actual regression: on disagreeing records the resolver returns the System XML value."""
+        pdb_path, xml_path = self._write_mismatched_fixture(tmp_path)
+        resolved = B._resolve_dhfr_box_edge(pdb_path, xml_path)
+        assert resolved == pytest.approx(B._read_system_xml_box_edge(xml_path))
+        assert resolved != pytest.approx(B._read_cryst1_box_edge(pdb_path), abs=1e-3)
 
-    def test_resolver_warns_loudly_when_the_records_disagree(self, caplog):
+    def test_resolver_warns_loudly_when_the_records_disagree(self, tmp_path, caplog):
         """A silent preference would leave the next reader as blind as the last one."""
         import logging
 
+        pdb_path, xml_path = self._write_mismatched_fixture(tmp_path)
         with caplog.at_level(logging.WARNING):
-            B._resolve_dhfr_box_edge(B.DHFR_PDB, B.DHFR_SYSTEM_XML)
+            B._resolve_dhfr_box_edge(pdb_path, xml_path)
         assert any("DISAGREE" in r.message for r in caplog.records), (
             f"expected a loud box-mismatch warning, got: {[r.message for r in caplog.records]}"
         )

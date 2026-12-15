@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -49,6 +50,12 @@ from prolix.api.ensemble_plan import (
     _encode_bundle_nl,
 )
 from prolix.pallas_kernels import pallas_nonbonded_nl, resolve_pallas_compiler_params
+from scripts.benchmarks.openmm_cuda_guard import (
+    all_floats_finite,
+    get_openmm_platform_inventory,
+    resolve_git_provenance,
+    resolve_openmm_platform_name,
+)
 
 
 def _probe_ms(fn, *args, n_steady: int = 3, n_wall: int = 7) -> tuple[float, dict[str, float]]:
@@ -1938,8 +1945,16 @@ def run_e2e_ensemble_pipeline_benchmarks(dhfr_bundle, quick: bool = False) -> di
                 for r in single_rows + mixed_rows:
                     r["openmm_cuda_mixed_ns_per_day"] = omm_mixed_ns
                     r["openmm_cuda_single_ns_per_day"] = omm_single_ns
-                    r["speedup_vs_openmm_cuda_mixed"] = r["aggregate_ns_per_day"] / max(omm_mixed_ns, 1e-9)
-                    r["speedup_vs_openmm_cuda_single"] = r["aggregate_ns_per_day"] / max(omm_single_ns, 1e-9)
+                    # Legacy keys record aggregate B-replica throughput vs single-replica (B=1) OpenMM CUDA.
+                    agg_sp_mixed = r["aggregate_ns_per_day"] / max(omm_mixed_ns, 1e-9)
+                    agg_sp_single = r["aggregate_ns_per_day"] / max(omm_single_ns, 1e-9)
+                    per_rep_ns = r.get("per_replica_ns_per_day", 0.0)
+                    r["speedup_vs_openmm_cuda_mixed"] = agg_sp_mixed
+                    r["speedup_vs_openmm_cuda_single"] = agg_sp_single
+                    r["agg_speedup_vs_openmm_b1_mixed"] = agg_sp_mixed
+                    r["agg_speedup_vs_openmm_b1_single"] = agg_sp_single
+                    r["per_replica_speedup_vs_openmm_b1_mixed"] = per_rep_ns / max(omm_mixed_ns, 1e-9)
+                    r["per_replica_speedup_vs_openmm_b1_single"] = per_rep_ns / max(omm_single_ns, 1e-9)
         omm_dhfr = omm_raw["systems"].get("dhfr_23558", {})
         if "mixed" in omm_dhfr and "single" in omm_dhfr:
             omm_mixed_ns = omm_dhfr["mixed"]["ns_per_day"]
@@ -1947,8 +1962,15 @@ def run_e2e_ensemble_pipeline_benchmarks(dhfr_bundle, quick: bool = False) -> di
             for r in screen_rows_single + screen_rows_mixed:
                 r["openmm_cuda_mixed_ns_per_day"] = omm_mixed_ns
                 r["openmm_cuda_single_ns_per_day"] = omm_single_ns
-                r["speedup_vs_openmm_cuda_mixed"] = r["aggregate_ns_per_day"] / max(omm_mixed_ns, 1e-9)
-                r["speedup_vs_openmm_cuda_single"] = r["aggregate_ns_per_day"] / max(omm_single_ns, 1e-9)
+                agg_sp_mixed = r["aggregate_ns_per_day"] / max(omm_mixed_ns, 1e-9)
+                agg_sp_single = r["aggregate_ns_per_day"] / max(omm_single_ns, 1e-9)
+                per_rep_ns = r.get("per_variant_ns_per_day", r.get("per_replica_ns_per_day", 0.0))
+                r["speedup_vs_openmm_cuda_mixed"] = agg_sp_mixed
+                r["speedup_vs_openmm_cuda_single"] = agg_sp_single
+                r["agg_speedup_vs_openmm_b1_mixed"] = agg_sp_mixed
+                r["agg_speedup_vs_openmm_b1_single"] = agg_sp_single
+                r["per_replica_speedup_vs_openmm_b1_mixed"] = per_rep_ns / max(omm_mixed_ns, 1e-9)
+                r["per_replica_speedup_vs_openmm_b1_single"] = per_rep_ns / max(omm_single_ns, 1e-9)
     results["openmm_cuda_comparison"] = omm_raw
     return results
 
@@ -1983,6 +2005,7 @@ def main():
         print(f"Wrote {args.out}")
         return
 
+    t_start = time.perf_counter()
     ff_path = B_dhfr._resolve_ff_path()
     sys_data = B_dhfr._build_dhfr_system_dict(ff_path)
     dhfr_bundle = B_dhfr._build_bundle_from_sys_data(sys_data)
@@ -1995,7 +2018,10 @@ def main():
 
     substep_profile = run_dhfr_25k_substep_profile(dhfr_bundle, quick=args.quick)
     if args.substep_only:
+        git_sha, git_dirty = resolve_git_provenance(ROOT)
+        omm_inv = get_openmm_platform_inventory()
         payload = {
+            "schema_version": "pallas_v32_e2e_buckets_v1",
             "meta": {
                 "version": "pallas_v3.2_substep_profile",
                 "device": str(dev),
@@ -2003,8 +2029,15 @@ def main():
                 "compute_capability": cc,
                 "jax_version": jax.__version__,
             },
+            "openmm_inventory": omm_inv,
+            "xla_flags": os.environ.get("XLA_FLAGS", ""),
+            "git_sha": git_sha,
+            "git_dirty": git_dirty,
+            "all_finite": all_floats_finite(substep_profile),
+            "total_wall_s": float(time.perf_counter() - t_start),
             "dhfr_substep_profile": substep_profile,
         }
+        payload["openmm_platform"] = resolve_openmm_platform_name(payload, cpu_smoke=False)
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(payload, indent=2))
         print(f"Wrote {args.out}")
@@ -2012,8 +2045,11 @@ def main():
 
     ragged_and_audit = run_ragged_bucket_and_accuracy_audit(dhfr_bundle, quick=args.quick)
     e2e_results = run_e2e_ensemble_pipeline_benchmarks(dhfr_bundle, quick=args.quick)
+    git_sha, git_dirty = resolve_git_provenance(ROOT)
+    omm_inv = get_openmm_platform_inventory()
 
     payload = {
+        "schema_version": "pallas_v32_e2e_buckets_v1",
         "meta": {
             "version": "pallas_v3.2",
             "device": str(dev),
@@ -2029,10 +2065,23 @@ def main():
                 "num_stages": cp_large.num_stages,
             },
         },
+        "openmm_inventory": omm_inv,
+        "xla_flags": os.environ.get("XLA_FLAGS", ""),
+        "git_sha": git_sha,
+        "git_dirty": git_dirty,
+        "all_finite": all_floats_finite(
+            {
+                "dhfr_substep_profile": substep_profile,
+                "ragged_bucket_and_accuracy_audit": ragged_and_audit,
+                "e2e_ensemble_pipeline": e2e_results,
+            }
+        ),
+        "total_wall_s": float(time.perf_counter() - t_start),
         "dhfr_substep_profile": substep_profile,
         "ragged_bucket_and_accuracy_audit": ragged_and_audit,
         "e2e_ensemble_pipeline": e2e_results,
     }
+    payload["openmm_platform"] = resolve_openmm_platform_name(payload, cpu_smoke=False)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(payload, indent=2))
     print(f"Wrote {args.out}")

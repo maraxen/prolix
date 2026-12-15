@@ -74,6 +74,7 @@ from prolix.api.observables import (
 from prolix.api.xtc_sink import XtcFrameSink, write_positions_xtc
 from prolix.constants import COULOMB_CONSTANT
 from prolix.export import in_export_context
+from prolix.ffi.spme import can_use_ffi_spme, ffi_spme_fused_f32
 from prolix.knob_surface import KnobSurface, NonbondedControls
 from prolix.pallas_kernels import _infer_first_pure_water_block, pallas_bonded_all_fused
 from prolix.physics import explicit_corrections
@@ -222,6 +223,47 @@ _ORIG_BMD_SINGLE_ENERGY = _bundle_md_mod.single_padded_energy
 _ORIG_BMD_BONDED_FUSED = _bundle_md_mod.pallas_bonded_all_fused
 _ORIG_SPREAD_SINGLE = pme_pallas_mod._spread_charges_pallas_single
 _ORIG_GATHER_SINGLE = pme_pallas_mod._gather_pallas_single
+
+_MORTON_MIN_SKIN_A: float = 0.5
+_MORTON_SHORT_CUTOFF_THRESHOLD_A: float = 7.5
+_MORTON_DEFAULT_SKIN_SHORT_A: float = 1.5
+_MORTON_DEFAULT_SKIN_LONG_A: float = 2.0
+
+
+def _resolve_morton_eff_skin(
+    cutoff: float,
+    nb_cfg: Any,
+    *,
+    explicit_nb_cfg: bool = True,
+) -> float:
+    """Resolve Morton tile-pair neighbor-list skin width in Angstroms.
+
+    Respects explicit ``NeighborListConfig.skin`` with a ``0.5 A`` safety floor.
+    When no explicit neighbor-list config is supplied (``nb_cfg`` is ``None`` or
+    auto-synthesized by ``legacy_neighbor_list_config`` from ``nonbonded=None``),
+    uses ``1.5 A`` for ``cutoff <= 7.5 A`` (matching ``specs.py:_SKIN_A = 1.5``)
+    and ``2.0 A`` for ``cutoff > 7.5 A``.
+    """
+    nlc = getattr(nb_cfg, "neighbor_list", None) if nb_cfg is not None else None
+    if nlc is not None and explicit_nb_cfg:
+        skin_f = float(nlc.skin)
+        if not math.isfinite(skin_f) or skin_f < 0.0:
+            raise ValueError(
+                f"NeighborListConfig.skin must be finite and >= 0, got {nlc.skin!r}."
+            )
+        return max(skin_f, _MORTON_MIN_SKIN_A)
+    return (
+        _MORTON_DEFAULT_SKIN_SHORT_A
+        if float(cutoff) <= _MORTON_SHORT_CUTOFF_THRESHOLD_A
+        else _MORTON_DEFAULT_SKIN_LONG_A
+    )
+
+
+def _morton_sparse_rebuild_max(batch_size: int) -> int:
+    """Max dirty replicas handled via per-replica selective rebuild before full-batch."""
+    if int(batch_size) <= 1:
+        return 0
+    return min(4, max(1, int(batch_size) // 4))
 
 
 def _pad_axis0_ep(arr: Any, target: int, fill_value: float | bool = 0) -> Any:
@@ -709,7 +751,19 @@ def _extract_water_settle_params(
                     if cand_mo > 0.0 and cand_mh > 0.0:
                         m_o = cand_mo
                         m_h = cand_mh
-    return r_oh, r_hh, m_o, m_h
+
+    # Snap float32-quantized canonical TIP3P values back to exact float64 literals
+    # so float64 Bundle/EnsemblePlan runs stay bitwise-consistent with settle_langevin
+    # defaults while preserving genuine HMR or non-TIP3P water parameters.
+    def _snap_tip3p(val: float, default: float) -> float:
+        return default if abs(val - default) <= 1e-6 else val
+
+    return (
+        _snap_tip3p(r_oh, 0.9572),
+        _snap_tip3p(r_hh, 1.5139),
+        _snap_tip3p(m_o, 15.999),
+        _snap_tip3p(m_h, 1.008),
+    )
 
 
 def _canonical_box_mat_np(box_raw: Any) -> tuple[np.ndarray, bool]:
@@ -1098,6 +1152,7 @@ class EnsemblePlan:
             "pme_tier_mode": str(getattr(self, "pme_tier_mode", "auto")),
             "pressure_atm": getattr(self, "pressure_atm", None),
             "barostat_interval": int(getattr(self, "barostat_interval", 25) or 25),
+            "explicit_nb_cfg": True,
         }
         if overrides:
             for k, v in overrides.items():
@@ -1341,13 +1396,17 @@ class EnsemblePlan:
             )
             else _cached_bundle_cutoff(bundles[0], 9.0)
         )
-        nlc = getattr(nb_cfg, "neighbor_list", None) if nb_cfg is not None else None
-        eff_skin = max(float(nlc.skin) if nlc is not None else 2.0, 2.0)
+        eff_skin = _resolve_morton_eff_skin(
+            cutoff,
+            nb_cfg,
+            explicit_nb_cfg=bool(knobs.get("explicit_nb_cfg", True)),
+        )
         thresh_sq = float((0.5 * eff_skin) ** 2)
+        sparse_reb_max = _morton_sparse_rebuild_max(B)
         lj_sw = float(lj_switch_width_from_config(nb_cfg))
         tp_grp = knobs.get("tp_group")
         det_forces = bool(knobs.get("deterministic_forces", False))
-        cmm_freq = int(knobs.get("cmm_frequency", 0) or 0)
+        cmm_freq = max(0, int(knobs.get("cmm_frequency", 0) or 0))
         press_atm = knobs.get("pressure_atm")
         baro_int = max(1, int(knobs.get("barostat_interval", 25) or 25))
         chunk_k = max(1, int(nl_update_every) if int(nl_update_every) > 0 else 20)
@@ -1540,6 +1599,17 @@ class EnsemblePlan:
                 else tuple(float(x) for x in box0_np)
             )
             box_g_shape = (3, 3) if is_triclinic else (3,)
+            pme_order = int(
+                getattr(
+                    ks_nb,
+                    "pme_order",
+                    getattr(bundles[0], "pme_order", getattr(bundles[0], "order", 4)),
+                )
+                if ks_nb is not None
+                else getattr(bundles[0], "pme_order", getattr(bundles[0], "order", 4))
+            )
+            if pme_order not in (3, 4):
+                raise ValueError(f"pme_order must be 3 or 4, got {pme_order!r}")
             if is_prolate_pme:
                 G_init = jnp.broadcast_to(
                     jnp.asarray(
@@ -1549,7 +1619,7 @@ class EnsemblePlan:
                             box_g_shape,
                             "float32",
                             float(cutoff),
-                            4,
+                            pme_order,
                             "ik_rms16",
                             is_triclinic,
                         ),
@@ -1575,7 +1645,7 @@ class EnsemblePlan:
                             box_g_shape,
                             "float32",
                             pme_alpha,
-                            4,
+                            pme_order,
                         ),
                         dtype=jnp.float32,
                     )[None, ...],
@@ -1585,6 +1655,7 @@ class EnsemblePlan:
                 pme_force_scale = -float(COULOMB_CONSTANT) * n_grid_f
                 e_self_b = spme_self_energy(q_b, am_b, alpha=pme_alpha).astype(jnp.float32)
         else:
+            pme_order = 4
             grid_dims = (8, 8, 8)
             G_init = jnp.zeros((B, 1, 1, 1), dtype=jnp.float32)
             n_grid_f = 1.0
@@ -1725,28 +1796,67 @@ class EnsemblePlan:
                     else tp_st.pair_chunk_mask.reshape(B * max_pairs)
                 ),
                 electrostatic_splitting=electrostatic_splitting,
+                sig_eff_m_pre=(
+                    None if tp_st.sig_half_m is None else tp_st.sig_half_m.reshape(-1)
+                ),
+                sq_eps_m_pre=(
+                    None if tp_st.sq_eps_m is None else tp_st.sq_eps_m.reshape(-1)
+                ),
             )
             e_tot = e_dir
             fx_tot, fy_tot, fz_tot = fx_d, fy_d, fz_d
             if do_pme:
                 q_mf = tp_st.q_m.reshape(B * n_act_pad)
                 m_mf = tp_st.mask_m.reshape(B * n_act_pad)
-                mesh = _spread_charges_pallas_soa(
-                    B, (True, True, True, True), px_m, py_m, pz_m, q_mf, m_mf,
-                    box_f32_flat, grid_dims, n_act_pad, n_act_pad, interpret,
+                if can_use_ffi_spme(
+                    interpret=interpret,
+                    in_export=in_export_context(),
+                    dtype=jnp.float32,
                     is_triclinic=is_triclinic,
-                )
-                q_hat = jnp.fft.rfftn(mesh, s=grid_dims, axes=(-3, -2, -1))
-                theta = jnp.fft.irfftn(q_hat * G_b_cur, s=grid_dims, axes=(-3, -2, -1)).astype(jnp.float32)
-                fx_tot, fy_tot, fz_tot, _ = _gather_pallas_soa(
-                    B, (True, True, True, True, True), px_m, py_m, pz_m, q_mf, m_mf,
-                    box_f32_flat, theta.reshape(-1), grid_dims, n_act_pad, n_act_pad, n_act_blocks, interpret,
-                    force_scale=pme_force_scale, force_accum=(fx_tot, fy_tot, fz_tot),
-                    is_triclinic=is_triclinic,
-                )
-                if compute_energy:
-                    e_rec = 0.5 * float(COULOMB_CONSTANT) * jnp.sum(mesh * theta, axis=(-3, -2, -1)) * n_grid_f + e_self_b
-                    e_tot = e_tot + e_rec
+                    order=pme_order,
+                ):
+                    e_rec_ffi, fx_tot, fy_tot, fz_tot = ffi_spme_fused_f32(
+                        px_m,
+                        py_m,
+                        pz_m,
+                        q_mf,
+                        m_mf,
+                        box_f32_flat,
+                        G_b_cur,
+                        fx_tot,
+                        fy_tot,
+                        fz_tot,
+                        B=B,
+                        n_act_pad=n_act_pad,
+                        grid_dims=grid_dims,
+                        order=pme_order,
+                        s_q=(n_act_pad if int(q_mf.size) == B * n_act_pad else 0),
+                        s_msk=(n_act_pad if int(m_mf.size) == B * n_act_pad else 0),
+                        s_box=3,
+                        coulomb_constant=float(COULOMB_CONSTANT),
+                        compute_energy=compute_energy,
+                    )
+                    if compute_energy:
+                        e_tot = e_tot + e_rec_ffi + e_self_b
+                else:
+                    mesh = _spread_charges_pallas_soa(
+                        B, (True, True, True, True), px_m, py_m, pz_m, q_mf, m_mf,
+                        box_f32_flat, grid_dims, n_act_pad, n_act_pad, interpret,
+                        is_triclinic=is_triclinic,
+                        order=pme_order,
+                    )
+                    q_hat = jnp.fft.rfftn(mesh, s=grid_dims, axes=(-3, -2, -1))
+                    theta = jnp.fft.irfftn(q_hat * G_b_cur, s=grid_dims, axes=(-3, -2, -1)).astype(jnp.float32)
+                    fx_tot, fy_tot, fz_tot, _ = _gather_pallas_soa(
+                        B, (True, True, True, True, True), px_m, py_m, pz_m, q_mf, m_mf,
+                        box_f32_flat, theta.reshape(-1), grid_dims, n_act_pad, n_act_pad, n_act_blocks, interpret,
+                        force_scale=pme_force_scale, force_accum=(fx_tot, fy_tot, fz_tot),
+                        is_triclinic=is_triclinic,
+                        order=pme_order,
+                    )
+                    if compute_energy:
+                        e_rec = 0.5 * float(COULOMB_CONSTANT) * jnp.sum(mesh * theta, axis=(-3, -2, -1)) * n_grid_f + e_self_b
+                        e_tot = e_tot + e_rec
             if is_lj_pme:
                 b_disp_m = dispersion_charges(tp_st.sig_m, tp_st.eps_m, tp_st.mask_m > 0)
                 e_lj_rec, fx_lj, fy_lj, fz_lj = _spread_and_gather_ljpme_order5_soa(
@@ -1810,6 +1920,16 @@ class EnsemblePlan:
             c_net_q_np = np.zeros((B,), dtype=np.float64)
         c_tail_j = jnp.asarray(c_tail_np, dtype=state_dtype)
         c_net_q_j = jnp.asarray(c_net_q_np, dtype=state_dtype)
+        am_act = am_b[:, :n_act]
+        if cmm_freq > 0:
+            cmm_m_real: Any = jnp.where(am_b, mass_b, jnp.asarray(0.0, dtype=state_dtype))
+            cmm_inv_m_tot: Any = jnp.asarray(1.0, dtype=state_dtype) / jnp.maximum(
+                jnp.sum(cmm_m_real, axis=1, keepdims=True),
+                jnp.asarray(1e-12, dtype=state_dtype),
+            )
+        else:
+            cmm_m_real = None
+            cmm_inv_m_tot = None
 
         @jax.jit
         def _jit_run(
@@ -1841,20 +1961,12 @@ class EnsemblePlan:
 
             def _chunk_body(oc: Any) -> Any:
                 step_i, px, py, pz, mx, my, mz, fx_m, fy_m, fz_m, tp_c, box_c, G_c, G6_c = oc
-                pos_cur_act = jnp.stack(
-                    [px.reshape(B, N)[:, :n_act], py.reshape(B, N)[:, :n_act], pz.reshape(B, N)[:, :n_act]], axis=-1
-                ).astype(jnp.float32)
-                dr = pos_cur_act - tp_c.ref_positions[:, :n_act, :].astype(jnp.float32)
-                if is_triclinic:
-                    dr = _seq_mic_triclinic_ep(dr, box_c.astype(jnp.float32))
-                else:
-                    bx_f = box_c.astype(jnp.float32)[:, None, :]
-                    dr = dr - bx_f * jnp.round(dr / bx_f)
-                dr_sq = jnp.where(am_b[:, :n_act], jnp.sum(dr * dr, axis=-1), 0.0)
-                need_reb = (step_i > 0) & jnp.any(jnp.max(dr_sq, axis=-1) > thresh_sq)
 
-                def _do_rebuild(ops: Any) -> Any:
-                    px_r, py_r, pz_r, fx_r, fy_r, fz_r, tp_old, bx_r = ops
+                def _keep_reb(ops: Any) -> Any:
+                    return ops[3], ops[4], ops[5], ops[6]
+
+                def _do_full_rebuild(ops: Any) -> Any:
+                    px_r, py_r, pz_r, fx_r, fy_r, fz_r, tp_old, bx_r = ops[:8]
                     pos_full = jnp.stack([px_r.reshape(B, N), py_r.reshape(B, N), pz_r.reshape(B, N)], axis=-1)
                     tp_new = pallas_build_morton_tile_pairs_gpu(
                         pos_full, q_b, sig_b, eps_b, am_b, bx_r, dedup_excl,
@@ -1867,8 +1979,113 @@ class EnsemblePlan:
                     fz_n = jnp.take_along_axis(fz_r.reshape(B, n_act_pad), remap, axis=1).reshape(B * n_act_pad)
                     return fx_n, fy_n, fz_n, tp_new
 
+                def _do_sparse_rebuild(ops: Any) -> Any:
+                    px_r, py_r, pz_r, fx_r, fy_r, fz_r, tp_old, bx_r, rmask_b, nd_s = ops
+                    dirty_idx = jnp.nonzero(rmask_b, size=B, fill_value=0)[0].astype(jnp.int32)
+
+                    def _sp_cond(sc: Any) -> Any:
+                        return sc[0] < nd_s
+
+                    def _sp_body(sc: Any) -> Any:
+                        ki, fx_a, fy_a, fz_a, tp_a = sc
+                        b_idx = dirty_idx[ki]
+                        p_off = b_idx * jnp.int32(N)
+                        px_1 = jax.lax.dynamic_slice(px_r, (p_off,), (N,))
+                        py_1 = jax.lax.dynamic_slice(py_r, (p_off,), (N,))
+                        pz_1 = jax.lax.dynamic_slice(pz_r, (p_off,), (N,))
+                        pos_1 = jnp.stack([px_1, py_1, pz_1], axis=-1)[None, :, :]
+                        q_1 = jax.lax.dynamic_slice(q_b, (b_idx, jnp.int32(0)), (1, N))
+                        sig_1 = jax.lax.dynamic_slice(sig_b, (b_idx, jnp.int32(0)), (1, N))
+                        eps_1 = jax.lax.dynamic_slice(eps_b, (b_idx, jnp.int32(0)), (1, N))
+                        am_1 = jax.lax.dynamic_slice(am_b, (b_idx, jnp.int32(0)), (1, N))
+                        bx_1 = (
+                            jax.lax.dynamic_slice(bx_r, (b_idx, jnp.int32(0), jnp.int32(0)), (1, 3, 3))
+                            if is_triclinic
+                            else jax.lax.dynamic_slice(bx_r, (b_idx, jnp.int32(0)), (1, 3))
+                        )
+                        tp_1 = pallas_build_morton_tile_pairs_gpu(
+                            pos_1, q_1, sig_1, eps_1, am_1, bx_1, dedup_excl,
+                            n_act=n_act, max_pairs=max_pairs, cutoff=cutoff, skin=eff_skin,
+                            host_min_box=eff_host_min_box, is_triclinic=is_triclinic, interpret=interpret,
+                        )
+                        inv_old_1 = jax.lax.dynamic_slice(tp_a.inv_perm, (b_idx, jnp.int32(0)), (1, n_act_pad))
+                        remap_1 = jnp.take_along_axis(inv_old_1, tp_1.perm, axis=1)
+                        f_off = b_idx * jnp.int32(n_act_pad)
+                        fx_1 = jnp.take_along_axis(
+                            jax.lax.dynamic_slice(fx_a, (f_off,), (n_act_pad,))[None, :], remap_1, axis=1
+                        )[0]
+                        fy_1 = jnp.take_along_axis(
+                            jax.lax.dynamic_slice(fy_a, (f_off,), (n_act_pad,))[None, :], remap_1, axis=1
+                        )[0]
+                        fz_1 = jnp.take_along_axis(
+                            jax.lax.dynamic_slice(fz_a, (f_off,), (n_act_pad,))[None, :], remap_1, axis=1
+                        )[0]
+                        fx_a = jax.lax.dynamic_update_slice(fx_a, fx_1, (f_off,))
+                        fy_a = jax.lax.dynamic_update_slice(fy_a, fy_1, (f_off,))
+                        fz_a = jax.lax.dynamic_update_slice(fz_a, fz_1, (f_off,))
+
+                        def _upd_leaf(old_arr: Any, new_arr: Any) -> Any:
+                            if old_arr is None:
+                                return None
+                            start = (b_idx,) + (jnp.int32(0),) * (old_arr.ndim - 1)
+                            return jax.lax.dynamic_update_slice(old_arr, new_arr, start)
+
+                        tp_a = jax.tree.map(_upd_leaf, tp_a, tp_1, is_leaf=lambda x: x is None)
+                        return (ki + jnp.int32(1), fx_a, fy_a, fz_a, tp_a)
+
+                    _, fx_n, fy_n, fz_n, tp_n = jax.lax.while_loop(
+                        _sp_cond, _sp_body, (jnp.int32(0), fx_r, fy_r, fz_r, tp_old)
+                    )
+                    return fx_n, fy_n, fz_n, tp_n
+
+                def _check_and_rebuild(ops: Any) -> Any:
+                    px_r, py_r, pz_r, fx_r, fy_r, fz_r, tp_old, bx_r = ops
+                    ref_act = tp_old.ref_positions[:, :n_act, :].astype(jnp.float32)
+                    px_a = px_r.reshape(B, N)[:, :n_act].astype(jnp.float32)
+                    py_a = py_r.reshape(B, N)[:, :n_act].astype(jnp.float32)
+                    pz_a = pz_r.reshape(B, N)[:, :n_act].astype(jnp.float32)
+                    if is_triclinic:
+                        dr = jnp.stack(
+                            [px_a - ref_act[:, :, 0], py_a - ref_act[:, :, 1], pz_a - ref_act[:, :, 2]],
+                            axis=-1,
+                        )
+                        dr = _seq_mic_triclinic_ep(dr, bx_r.astype(jnp.float32))
+                        dr_sq = jnp.where(
+                            am_act, jnp.sum(dr * dr, axis=-1), jnp.asarray(0.0, dtype=jnp.float32)
+                        )
+                    else:
+                        bx_f = bx_r.astype(jnp.float32)
+                        inv_bx = jnp.asarray(1.0, dtype=jnp.float32) / bx_f
+                        dx = px_a - ref_act[:, :, 0]
+                        dy = py_a - ref_act[:, :, 1]
+                        dz = pz_a - ref_act[:, :, 2]
+                        dx = dx - bx_f[:, 0:1] * jnp.round(dx * inv_bx[:, 0:1])
+                        dy = dy - bx_f[:, 1:2] * jnp.round(dy * inv_bx[:, 1:2])
+                        dz = dz - bx_f[:, 2:3] * jnp.round(dz * inv_bx[:, 2:3])
+                        dr_sq = jnp.where(
+                            am_act,
+                            dx * dx + dy * dy + dz * dz,
+                            jnp.asarray(0.0, dtype=jnp.float32),
+                        )
+                    reb_mask_b = jnp.max(dr_sq, axis=-1) > jnp.asarray(thresh_sq, dtype=jnp.float32)
+                    if B == 1:
+                        return jax.lax.cond(reb_mask_b[0], _do_full_rebuild, _keep_reb, ops)
+                    n_dirty = jnp.sum(reb_mask_b.astype(jnp.int32))
+                    mode_idx = jnp.where(
+                        n_dirty == jnp.int32(0),
+                        jnp.int32(0),
+                        jnp.where(n_dirty <= jnp.int32(sparse_reb_max), jnp.int32(1), jnp.int32(2)),
+                    )
+                    return jax.lax.switch(
+                        mode_idx,
+                        (_keep_reb, _do_sparse_rebuild, _do_full_rebuild),
+                        (px_r, py_r, pz_r, fx_r, fy_r, fz_r, tp_old, bx_r, reb_mask_b, n_dirty),
+                    )
+
                 fx_m, fy_m, fz_m, tp_c = jax.lax.cond(
-                    need_reb, _do_rebuild, lambda ops: (ops[3], ops[4], ops[5], ops[6]),
+                    step_i > jnp.int32(0),
+                    _check_and_rebuild,
+                    _keep_reb,
                     (px, py, pz, fx_m, fy_m, fz_m, tp_c, box_c),
                 )
                 k_cur = jnp.minimum(jnp.int32(chunk_k), n_steps_i32 - step_i)
@@ -1964,21 +2181,24 @@ class EnsemblePlan:
                     inv_n, n_act_pad, dt_b, w_mo, w_mh, interpret, soa_plan, f64_accumulators=f64_acc,
                     **post_kw_c,
                 )
-                if cmm_freq > 0:
-                    do_cmm = ((step_next // jnp.int32(max(1, cmm_freq))) > (step_i // jnp.int32(max(1, cmm_freq))))
+                if cmm_freq > 0 and cmm_m_real is not None and cmm_inv_m_tot is not None:
                     def _rm_cmm(m_xyz: Any) -> Any:
                         mx_i, my_i, mz_i = m_xyz[0].reshape(B, N), m_xyz[1].reshape(B, N), m_xyz[2].reshape(B, N)
-                        m_real = jnp.where(am_b, mass_b, jnp.asarray(0.0, dtype=state_dtype))
-                        m_tot = jnp.maximum(jnp.sum(m_real, axis=1, keepdims=True), jnp.asarray(1e-12, dtype=state_dtype))
-                        vx_cm = jnp.sum(jnp.where(am_b, mx_i, 0.0), axis=1, keepdims=True) / m_tot
-                        vy_cm = jnp.sum(jnp.where(am_b, my_i, 0.0), axis=1, keepdims=True) / m_tot
-                        vz_cm = jnp.sum(jnp.where(am_b, mz_i, 0.0), axis=1, keepdims=True) / m_tot
+                        zero_s = jnp.asarray(0.0, dtype=state_dtype)
+                        vx_cm = jnp.sum(jnp.where(am_b, mx_i, zero_s), axis=1, keepdims=True) * cmm_inv_m_tot
+                        vy_cm = jnp.sum(jnp.where(am_b, my_i, zero_s), axis=1, keepdims=True) * cmm_inv_m_tot
+                        vz_cm = jnp.sum(jnp.where(am_b, mz_i, zero_s), axis=1, keepdims=True) * cmm_inv_m_tot
                         return (
-                            jnp.where(am_b, mx_i - m_real * vx_cm, 0.0).reshape(B * N),
-                            jnp.where(am_b, my_i - m_real * vy_cm, 0.0).reshape(B * N),
-                            jnp.where(am_b, mz_i - m_real * vz_cm, 0.0).reshape(B * N),
+                            jnp.where(am_b, mx_i - cmm_m_real * vx_cm, zero_s).reshape(B * N),
+                            jnp.where(am_b, my_i - cmm_m_real * vy_cm, zero_s).reshape(B * N),
+                            jnp.where(am_b, mz_i - cmm_m_real * vz_cm, zero_s).reshape(B * N),
                         )
-                    mx, my, mz = jax.lax.cond(do_cmm, _rm_cmm, lambda m_xyz: m_xyz, (mx, my, mz))
+
+                    if cmm_freq == 1:
+                        mx, my, mz = _rm_cmm((mx, my, mz))
+                    else:
+                        do_cmm = (step_next // jnp.int32(cmm_freq)) > (step_i // jnp.int32(cmm_freq))
+                        mx, my, mz = jax.lax.cond(do_cmm, _rm_cmm, lambda m_xyz: m_xyz, (mx, my, mz))
 
                 if press_atm is not None:
                     def _mc_baro(b_ops: Any) -> Any:
@@ -2011,12 +2231,12 @@ class EnsemblePlan:
                                         grid_dims,
                                         b_one,
                                         float(cutoff),
-                                        order=4,
+                                        order=pme_order,
                                         deconv_mode="ik_rms16",
                                         is_triclinic=is_triclinic,
                                     )
                                     if is_prolate_pme
-                                    else influence_function(grid_dims, b_one, pme_alpha, 4)
+                                    else influence_function(grid_dims, b_one, pme_alpha, pme_order)
                                 )
                             )(bx_prop.astype(jnp.float32)).astype(jnp.float32)
                             if do_pme
@@ -2113,6 +2333,8 @@ class EnsemblePlan:
             "n_act_pad": n_act_pad,
             "state_dtype": state_dtype,
             "eff_skin": eff_skin,
+            "sparse_rebuild_max": sparse_reb_max,
+            "cmm_frequency": cmm_freq,
             "box_safety": box_safety,
             "max_pairs": max_pairs,
             "c_tail_b": c_tail_np,
@@ -2931,12 +3153,14 @@ class EnsemblePlan:
             conv_exc_pbc = bool(getattr(first_conv, "exceptions_use_pbc", False))
             conv_sw_width = float(getattr(first_conv, "lj_switch_width", 0.0))
             conv_disp_corr = bool(getattr(first_conv, "use_dispersion_correction", True))
+            conv_pme_order = int(getattr(first_conv, "pme_order", 4))
             if (
                 conv_nb_method in ("lj_pme", "ljpme")
                 or conv_comb != "lorentz_berthelot"
                 or conv_exc_pbc
                 or conv_sw_width > 0.0
                 or not conv_disp_corr
+                or conv_pme_order != 4
             ):
                 eff_ks = KnobSurface(
                     nonbonded=NonbondedControls(
@@ -2946,6 +3170,7 @@ class EnsemblePlan:
                         ewald_error_tolerance=float(getattr(first_conv, "ewald_error_tolerance", 5e-4)),
                         pme_alpha=float(_host_float(getattr(bundles[0], "pme_alpha", 0.34), 0.34)),
                         pme_grid_dims=getattr(first_conv, "pme_grid_dims", None),
+                        pme_order=conv_pme_order,
                         dispersion_correction=conv_disp_corr,
                         reaction_field_dielectric=float(getattr(first_conv, "reaction_field_dielectric", 78.3)),
                         lj_combining_rule=conv_comb,
@@ -3148,24 +3373,26 @@ class EnsemblePlan:
                 "pme_tier_mode": pme_tier_mode,
                 "pressure_atm": eff_press,
                 "barostat_interval": eff_baro_int,
+                "explicit_nb_cfg": (nonbonded is not None),
             }
         )
-        eff_engine = str(active_knobs["nonbonded_engine"])
-        if eff_engine == "dense" and use_neighbor_list is None and use_flash_forces is None:
-            use_neighbor_list = False
-            use_flash_forces = False
-        elif eff_engine == "flash" and use_neighbor_list is None and use_flash_forces is None:
-            use_neighbor_list = False
-            use_flash_forces = True
-        elif (
-            eff_engine in ("morton_tile_pairs", "ragged_tile_pairs", "neighbor_list")
-            and use_neighbor_list is None
-            and use_flash_forces is None
-        ):
-            use_neighbor_list = True
-            use_flash_forces = False
-
         used_legacy = use_neighbor_list is not None or use_flash_forces is not None
+        eff_engine = str(active_knobs["nonbonded_engine"])
+        if nonbonded is None:
+            if eff_engine == "dense" and use_neighbor_list is None and use_flash_forces is None:
+                use_neighbor_list = False
+                use_flash_forces = False
+            elif eff_engine == "flash" and use_neighbor_list is None and use_flash_forces is None:
+                use_neighbor_list = False
+                use_flash_forces = True
+            elif (
+                eff_engine in ("morton_tile_pairs", "ragged_tile_pairs", "neighbor_list")
+                and use_neighbor_list is None
+                and use_flash_forces is None
+            ):
+                use_neighbor_list = True
+                use_flash_forces = False
+
         cutoff0 = _cached_bundle_cutoff(self.bundles[0], 9.0)
         if nonbonded is None:
             use_neighbor_list, use_flash_forces = self._resolve_nonbonded_defaults(

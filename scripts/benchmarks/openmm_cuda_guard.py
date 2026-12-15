@@ -13,15 +13,20 @@ from __future__ import annotations
 import argparse
 import ctypes.util
 import json
+import math
 import multiprocessing as mp
 import os
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    import numpy as np
 
 
 def find_lib_openmm_cuda_path() -> str | None:
@@ -479,7 +484,7 @@ class CudaMpsServerContext:
                     timeout=6,
                     check=False,
                 )
-                if probe.returncode != 0 or "\"live_cuda_context_verified\": true" not in probe.stdout:
+                if probe.returncode != 0 or '"live_cuda_context_verified": true' not in probe.stdout:
                     self.__exit__(None, None, None)
                     self.started_by_us = False
                     return {
@@ -539,6 +544,8 @@ def _mps_openmm_worker(
     temp_k: float,
     n_warmup: int,
     n_steps: int,
+    n_trials: int,
+    ready_timeout_s: float,
     allow_opencl_fallback: bool,
     allow_cpu_fallback: bool,
     ready_barrier: Any,
@@ -549,7 +556,7 @@ def _mps_openmm_worker(
     """Worker process for concurrent OpenMM CUDA + MPS benchmarking."""
     try:
         import openmm as mm
-        import openmm.unit as unit
+        from openmm import unit
 
         sys_xml = system_xml_list[rank % len(system_xml_list)]
         pos_nm = positions_nm_list[rank % len(positions_nm_list)]
@@ -569,18 +576,22 @@ def _mps_openmm_worker(
         )
         ctx.setPositions(pos_nm * unit.nanometer)
         ctx.setVelocitiesToTemperature(temp_k * unit.kelvin, 2000 + rank)
-        # Warmup & JIT / PME plan compilation BEFORE barrier synchronization
+        # Warmup & JIT / PME plan compilation BEFORE barrier synchronization;
+        # flush GPU work via lightweight position read (no extra energy reduction).
         integrator.step(int(n_warmup))
-        _ = ctx.getState(getEnergy=True).getPotentialEnergy()
+        _ = ctx.getState(getPositions=True)
 
-        ready_barrier.wait(timeout=45)
-        start_barrier.wait(timeout=45)
-        t0 = time.perf_counter()
-        integrator.step(int(n_steps))
-        state_end = ctx.getState(getEnergy=True)
-        pe_kj = float(state_end.getPotentialEnergy().value_in_unit(unit.kilojoules_per_mole))
-        elapsed_s = time.perf_counter() - t0
-        done_barrier.wait(timeout=45)
+        step_timeout_s = max(60.0, float(ready_timeout_s))
+        ready_barrier.wait(timeout=float(ready_timeout_s))
+        elapsed_trials: list[float] = []
+        for _ in range(max(1, int(n_trials))):
+            start_barrier.wait(timeout=step_timeout_s)
+            t0 = time.perf_counter()
+            integrator.step(int(n_steps))
+            # Lightweight device sync matching B=1 benchmark (no getEnergy=True reduction).
+            _ = ctx.getState(getPositions=True)
+            elapsed_trials.append(float(time.perf_counter() - t0))
+            done_barrier.wait(timeout=step_timeout_s)
 
         del ctx, integrator
         out_queue.put(
@@ -588,8 +599,8 @@ def _mps_openmm_worker(
                 "rank": rank,
                 "pid": os.getpid(),
                 "ok": True,
-                "elapsed_s": float(elapsed_s),
-                "potential_energy_kj_mol": pe_kj,
+                "elapsed_s": float(statistics.median(elapsed_trials)),
+                "elapsed_s_trials": elapsed_trials,
                 "provenance": prov,
             }
         )
@@ -627,6 +638,8 @@ def run_openmm_cuda_mps_replicas(
     temp_k: float = 300.0,
     n_warmup: int = 50,
     n_steps: int = 500,
+    n_trials: int = 1,
+    ready_timeout_s: float = 120.0,
     use_mps_daemon: bool = True,
     use_mps: bool | None = None,
     allow_opencl_fallback: bool = False,
@@ -639,7 +652,7 @@ def run_openmm_cuda_mps_replicas(
     """
     import numpy as np
     import openmm as mm
-    import openmm.unit as unit
+    from openmm import unit
 
     if use_mps is not None:
         use_mps_daemon = bool(use_mps)
@@ -686,6 +699,8 @@ def run_openmm_cuda_mps_replicas(
                         "temp_k": float(temp_k),
                         "n_warmup": int(n_warmup),
                         "n_steps": int(n_steps),
+                        "n_trials": max(1, int(n_trials)),
+                        "ready_timeout_s": float(ready_timeout_s),
                         "use_mps_daemon": bool(use_mps_daemon),
                         "allow_opencl_fallback": bool(allow_opencl_fallback),
                         "allow_cpu_fallback": bool(allow_cpu_fallback),
@@ -694,6 +709,10 @@ def run_openmm_cuda_mps_replicas(
             )
             env_sub = os.environ.copy()
             env_sub["_OPENMM_MPS_COORDINATOR_SUBPROC"] = "1"
+            subproc_timeout_s = max(
+                180.0,
+                float(ready_timeout_s) + max(1, int(n_trials)) * max(60.0, float(ready_timeout_s)) + 60.0,
+            )
             proc_c = subprocess.run(
                 [
                     sys.executable,
@@ -705,7 +724,7 @@ def run_openmm_cuda_mps_replicas(
                 env=env_sub,
                 capture_output=True,
                 text=True,
-                timeout=120,
+                timeout=subproc_timeout_s,
                 check=False,
             )
             if out_json.exists():
@@ -728,6 +747,8 @@ def run_openmm_cuda_mps_replicas(
         done_barrier = ctx_mp.Barrier(B + 1)
         out_q = ctx_mp.Queue()
 
+        eff_trials = max(1, int(n_trials))
+        step_timeout_s = max(60.0, float(ready_timeout_s))
         procs = [
             ctx_mp.Process(
                 target=_mps_openmm_worker,
@@ -741,6 +762,8 @@ def run_openmm_cuda_mps_replicas(
                     float(temp_k),
                     int(n_warmup),
                     int(n_steps),
+                    eff_trials,
+                    float(ready_timeout_s),
                     bool(allow_opencl_fallback),
                     bool(allow_cpu_fallback),
                     ready_barrier,
@@ -755,15 +778,16 @@ def run_openmm_cuda_mps_replicas(
             p.start()
 
         worker_pids = [p.pid for p in procs if p.pid is not None]
+        wall_trials_s: list[float] = []
         try:
-            ready_barrier.wait(timeout=45)
+            ready_barrier.wait(timeout=float(ready_timeout_s))
             mem_snapshot = query_gpu_compute_apps_memory_mb(worker_pids)
-            start_barrier.wait(timeout=45)
-            t0_wall = time.perf_counter()
-            done_barrier.wait(timeout=45)
-            wall_elapsed_s = time.perf_counter() - t0_wall
+            for _ in range(eff_trials):
+                start_barrier.wait(timeout=step_timeout_s)
+                t0_wall = time.perf_counter()
+                done_barrier.wait(timeout=step_timeout_s)
+                wall_trials_s.append(float(time.perf_counter() - t0_wall))
         except Exception as bar_exc:
-            wall_elapsed_s = float("nan")
             mem_snapshot = query_gpu_compute_apps_memory_mb(worker_pids)
             for p in procs:
                 if p.is_alive():
@@ -775,6 +799,7 @@ def run_openmm_cuda_mps_replicas(
                 "precision": precision,
                 "mps_info": mps_info,
                 "gpu_memory_mb": mem_snapshot.get("total_used_memory_mb", 0.0),
+                "ready_timeout_s": float(ready_timeout_s),
                 "error": f"Barrier synchronization failed across B={B} OpenMM MPS workers: {bar_exc}",
             }
 
@@ -804,10 +829,21 @@ def run_openmm_cuda_mps_replicas(
             "error": err_msg,
         }
 
-    max_worker_s = max(float(r["elapsed_s"]) for r in results)
-    eff_wall_s = max(float(wall_elapsed_s), max_worker_s)
-    ms_per_step_batch = (eff_wall_s / n_steps) * 1000.0
+    eff_trials = len(wall_trials_s)
+    eff_wall_trials_s: list[float] = []
+    for t_idx in range(eff_trials):
+        max_worker_t = max(
+            float(r["elapsed_s_trials"][t_idx]) if "elapsed_s_trials" in r else float(r["elapsed_s"])
+            for r in results
+        )
+        eff_wall_trials_s.append(max(float(wall_trials_s[t_idx]), max_worker_t))
+    ms_batch_trials = [(w / n_steps) * 1000.0 for w in eff_wall_trials_s]
+    q25_b, med_b, q75_b = np.percentile(np.asarray(ms_batch_trials, dtype=np.float64), [25.0, 50.0, 75.0])
+    ms_per_step_batch = float(med_b)
+    ms_per_step_batch_iqr = float(q75_b - q25_b)
     ms_per_step_per_rep = ms_per_step_batch / B
+    ms_per_step_per_rep_iqr = ms_per_step_batch_iqr / B
+    eff_wall_s = float(np.median(eff_wall_trials_s))
     ps_per_step = dt_fs * 1e-3
     ns_per_day_per_rep = ((86400.0 * 1000.0) / ms_per_step_batch) * (ps_per_step * 1e-3)
     aggregate_ns_per_day = ns_per_day_per_rep * B
@@ -819,10 +855,15 @@ def run_openmm_cuda_mps_replicas(
         "replicas_B": B,
         "precision": precision,
         "n_steps": int(n_steps),
+        "n_trials": int(eff_trials),
+        "ready_timeout_s": float(ready_timeout_s),
         "dt_fs": float(dt_fs),
         "wall_elapsed_s": float(eff_wall_s),
         "ms_per_step_batch": float(ms_per_step_batch),
+        "ms_per_step_batch_iqr": float(ms_per_step_batch_iqr),
+        "ms_per_step_batch_trials": [float(x) for x in ms_batch_trials],
         "ms_per_step_per_replica": float(ms_per_step_per_rep),
+        "ms_per_step_per_replica_iqr": float(ms_per_step_per_rep_iqr),
         "per_replica_ns_per_day": float(ns_per_day_per_rep),
         "aggregate_ns_per_day": float(aggregate_ns_per_day),
         "total_gpu_memory_mb": total_mem_mb,
@@ -830,6 +871,101 @@ def run_openmm_cuda_mps_replicas(
         "mps_info": mps_info,
         "provenance": results[0].get("provenance", {}),
     }
+
+
+def resolve_git_provenance(repo_root: Path | None = None) -> tuple[str, bool]:
+    """Return ``(git_sha, git_dirty)`` from live git, env vars, or ``.git_sha``."""
+    root = repo_root or Path(__file__).resolve().parents[2]
+    sha = ""
+    dirty = False
+    try:
+        head_proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if head_proc.returncode == 0 and head_proc.stdout.strip():
+            sha = head_proc.stdout.strip()
+            stat_proc = subprocess.run(
+                ["git", "-C", str(root), "status", "--porcelain"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if stat_proc.returncode == 0:
+                dirty = bool(stat_proc.stdout.strip())
+    except Exception:
+        sha = ""
+
+    if not sha or sha == "unknown":
+        for key in ("PROLIX_GIT_SHA", "XTRAX_GIT_SHA"):
+            env_val = os.environ.get(key, "").strip()
+            if env_val and env_val != "unknown":
+                if env_val.endswith("-dirty"):
+                    sha = env_val[: -len("-dirty")]
+                    dirty = True
+                else:
+                    sha = env_val
+                break
+
+    if not sha or sha == "unknown":
+        sha_file = root / ".git_sha"
+        if sha_file.is_file():
+            raw = sha_file.read_text(encoding="utf-8", errors="ignore").strip().splitlines()
+            if raw:
+                cand = raw[0].strip()
+                if cand.endswith("-dirty"):
+                    sha = cand[: -len("-dirty")]
+                    dirty = True
+                elif cand:
+                    sha = cand
+
+    return (sha or "unknown"), bool(dirty)
+
+
+def all_floats_finite(obj: Any) -> bool:
+    """Recursively verify every nested float/real scalar is finite."""
+    if isinstance(obj, bool) or obj is None or isinstance(obj, str):
+        return True
+    if isinstance(obj, (int, float)):
+        return math.isfinite(float(obj))
+    if isinstance(obj, dict):
+        return all(all_floats_finite(v) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return all(all_floats_finite(v) for v in obj)
+    if hasattr(obj, "tolist"):
+        return all_floats_finite(obj.tolist())
+    return True
+
+
+def resolve_openmm_platform_name(payload: dict[str, Any], *, cpu_smoke: bool = False) -> str:
+    """Infer verified OpenMM platform string (``'CUDA'``, ``'OpenCL'``, ``'CPU'``, or ``'unknown'``)."""
+    if cpu_smoke:
+        return "CPU"
+    inv = payload.get("openmm_inventory")
+    if isinstance(inv, dict) and inv.get("has_cuda_platform"):
+        return "CUDA"
+    mps = payload.get("mps")
+    if isinstance(mps, dict):
+        b1 = mps.get("b1")
+        if isinstance(b1, dict):
+            for prec_entry in b1.values():
+                if isinstance(prec_entry, dict):
+                    prov = prec_entry.get("provenance")
+                    if isinstance(prov, dict) and prov.get("platform_name"):
+                        return str(prov["platform_name"])
+    nve = payload.get("nve")
+    if isinstance(nve, dict):
+        prov = nve.get("openmm_double_force_provenance")
+        if isinstance(prov, dict) and prov.get("platform_name"):
+            return str(prov["platform_name"])
+    omm_comp = payload.get("openmm_cuda_comparison")
+    if isinstance(omm_comp, dict) and omm_comp.get("platform"):
+        return str(omm_comp["platform"])
+    return "unknown"
 
 
 def main() -> None:
@@ -862,6 +998,8 @@ def main() -> None:
             temp_k=task["temp_k"],
             n_warmup=task["n_warmup"],
             n_steps=task["n_steps"],
+            n_trials=task.get("n_trials", 1),
+            ready_timeout_s=task.get("ready_timeout_s", 120.0),
             use_mps_daemon=task["use_mps_daemon"],
             allow_opencl_fallback=task["allow_opencl_fallback"],
             allow_cpu_fallback=task["allow_cpu_fallback"],

@@ -68,6 +68,12 @@ from prolix.pallas_kernels import (
     pallas_nonbonded_tile_pairs,
 )
 from prolix.physics.cmap import precompute_cmap_coefficients
+from scripts.benchmarks.openmm_cuda_guard import (
+    all_floats_finite,
+    get_openmm_platform_inventory,
+    resolve_git_provenance,
+    resolve_openmm_platform_name,
+)
 from prolix.physics.neighbor_list import (
     ExclusionSpec,
     build_tile_pair_neighbor_list_gpu,
@@ -297,8 +303,8 @@ def build_implicit_protein_bundle(
     bucket_atoms: int | None = None,
 ) -> tuple[MolecularBundle, Any, Any]:
     """Build an implicit-solvent (`OBC2` GBSA + `ff19SB` 2D CMAPs) bundle + OpenMM System."""
-    import openmm.app as app
     import proxide
+    from openmm import app
     from proxide import (
         CoordFormat,
         OutputSpec,
@@ -413,8 +419,7 @@ def build_apoa1_bundle(
 ) -> tuple[MolecularBundle, Any, Any]:
     """Build the 92,224-atom ApoA1 non-cubic lipoprotein bundle (`108.86 x 108.86 x 77.76 A`)."""
     import openmm as mm
-    import openmm.app as app
-    import openmm.unit as unit
+    from openmm import app, unit
 
     pdb_path = _resolve_benchmark_pdb_path("data/pdb/apoa1.pdb")
     pdb = app.PDBFile(str(pdb_path))
@@ -761,7 +766,7 @@ def _time_openmm_context(
 ) -> dict[str, Any]:
     """Benchmark an OpenMM System on the CUDA platform (`single` or `mixed`) with Anti-Fallback Sensor."""
     import openmm as mm
-    import openmm.unit as unit
+    from openmm import unit
 
     allow_fb = _ALLOW_OPENCL_FALLBACK if allow_opencl_fallback is None else bool(allow_opencl_fallback)
     integrator = mm.LangevinMiddleIntegrator(
@@ -933,8 +938,8 @@ def run_axis1_implicit_fold_panel(
                 warm_s = time.perf_counter() - t0
                 ms_batch = (warm_s / n_steps) * 1000.0
                 ms_rep = ms_batch / B
-                ns_day_rep = _ns_per_day(ms_rep, dt_fs=2.0)
-                ns_day_agg = _ns_per_day(ms_batch, dt_fs=2.0) * B
+                ns_day_rep = _ns_per_day(ms_batch, dt_fs=2.0)
+                ns_day_agg = _ns_per_day(ms_rep, dt_fs=2.0)
                 omm_ms = omm_single.get("ms_per_step", float("nan"))
                 batch_rows.append({
                     "B": B,
@@ -1247,16 +1252,18 @@ def run_axis2_explicit_ragged_screen(
                 warm_s = time.perf_counter() - t0
                 ms_batch = (warm_s / n_steps) * 1000.0
                 ms_rep = ms_batch / B
+                ns_day_rep = _ns_per_day(ms_batch, dt_fs=2.0)
+                ns_day_agg = _ns_per_day(ms_rep, dt_fs=2.0)
                 batch_rows.append({
                     "B": B,
                     "ms_per_step_batch": float(ms_batch),
                     "ms_per_step_per_replica": float(ms_rep),
-                    "ns_per_day_per_replica": _ns_per_day(ms_rep, dt_fs=2.0),
-                    "ns_per_day_aggregate": _ns_per_day(ms_batch, dt_fs=2.0) * B,
+                    "ns_per_day_per_replica": float(ns_day_rep),
+                    "ns_per_day_aggregate": float(ns_day_agg),
                 })
                 print(
                     f"  [Axis 2] {label:26s} (N={n_real:5d}/{bucket_atoms:5d}, {occupancy_pct:4.1f}%) B={B:2d}: "
-                    f"{ms_rep:.4f} ms/step/rep ({_ns_per_day(ms_rep, 2.0):.1f} ns/day/rep)"
+                    f"{ms_rep:.4f} ms/step/rep ({ns_day_rep:.1f} ns/day/rep, {ns_day_agg:.1f} ns/day agg)"
                 )
 
             records.append({
@@ -1405,16 +1412,18 @@ def run_axis3_apoa1_noncubic(
                 warm_s = time.perf_counter() - t0
                 ms_batch = (warm_s / n_steps) * 1000.0
                 ms_rep = ms_batch / B
+                ns_day_rep = _ns_per_day(ms_batch, dt_fs=2.0)
+                ns_day_agg = _ns_per_day(ms_rep, dt_fs=2.0)
                 rows.append({
                     "B": B,
                     "ms_per_step_batch": float(ms_batch),
                     "ms_per_step_per_replica": float(ms_rep),
-                    "ns_per_day_per_replica": _ns_per_day(ms_rep, dt_fs=2.0),
-                    "ns_per_day_aggregate": _ns_per_day(ms_batch, dt_fs=2.0) * B,
+                    "ns_per_day_per_replica": float(ns_day_rep),
+                    "ns_per_day_aggregate": float(ns_day_agg),
                 })
                 print(
                     f"  [Axis 3] {m_name:20s} B={B}: {ms_rep:.4f} ms/step/rep "
-                    f"({_ns_per_day(ms_rep, 2.0):.1f} ns/day/rep)"
+                    f"({ns_day_rep:.1f} ns/day/rep, {ns_day_agg:.1f} ns/day agg)"
                 )
             mode_results[m_name] = rows
     finally:
@@ -1649,7 +1658,7 @@ def run_axis4_rattle_npt_and_logged_md(
             excl_scales_vdw=dhfr_f32.excl_dense_scales_vdw,
             excl_scales_elec=dhfr_f32.excl_dense_scales_elec,
             atom_mask=dhfr_f32.atom_mask,
-            max_pairs=int(tp_gpu_cap := 49152),
+            max_pairs=(tp_gpu_cap := 49152),
         )
         jax.block_until_ready(tp_gpu0.tile_pairs)
         t_gpu0 = time.perf_counter()
@@ -1700,15 +1709,18 @@ def run_axis4_rattle_npt_and_logged_md(
                 warm_s = time.perf_counter() - t0
                 ms_batch = (warm_s / n_steps) * 1000.0
                 ms_rep = ms_batch / B
+                ns_day_rep = _ns_per_day(ms_batch, dt_fs=2.0)
+                ns_day_agg = _ns_per_day(ms_rep, dt_fs=2.0)
                 rows.append({
                     "B": B,
                     "ms_per_step_batch": float(ms_batch),
                     "ms_per_step_per_replica": float(ms_rep),
-                    "ns_per_day_per_replica": _ns_per_day(ms_rep, dt_fs=2.0),
+                    "ns_per_day_per_replica": float(ns_day_rep),
+                    "ns_per_day_aggregate": float(ns_day_agg),
                 })
                 print(
                     f"  [Axis 4 E2E {prec_name:28s}] B={B}: {ms_rep:.4f} ms/step/rep "
-                    f"({_ns_per_day(ms_rep, 2.0):.1f} ns/day/rep)"
+                    f"({ns_day_rep:.1f} ns/day/rep, {ns_day_agg:.1f} ns/day agg)"
                 )
             e2e_single_vs_mixed[prec_name] = rows
     finally:
@@ -1912,8 +1924,10 @@ def run_v33_diverse_benchmark_panel(
     if dhfr_bundle is None and any(a in axes for a in (2, 4, 5)):
         dhfr_bundle, _ = B_dhfr.build_dhfr_prolix_bundle()
 
+    t_wall0 = time.perf_counter()
     dev = jax.devices()[0]
     results: dict[str, Any] = {
+        "schema_version": "pallas_v33_diverse_panel_v1",
         "benchmark": "pallas_v33_diverse_6axis_panel",
         "gpu_tag": gpu_tag,
         "backend": jax.default_backend(),
@@ -1942,6 +1956,15 @@ def run_v33_diverse_benchmark_panel(
             dhfr_bundle, quick=quick
         )
 
+    axis_results = {k: v for k, v in results.items() if k.startswith("axis")}
+    git_sha, git_dirty = resolve_git_provenance(ROOT)
+    results["openmm_inventory"] = get_openmm_platform_inventory()
+    results["xla_flags"] = os.environ.get("XLA_FLAGS", "")
+    results["git_sha"] = git_sha
+    results["git_dirty"] = git_dirty
+    results["openmm_platform"] = resolve_openmm_platform_name(results, cpu_smoke=False)
+    results["all_finite"] = all_floats_finite(axis_results)
+    results["total_wall_s"] = float(time.perf_counter() - t_wall0)
     return results
 
 

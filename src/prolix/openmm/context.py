@@ -1089,6 +1089,7 @@ def _eval_nonbonded_terms(  # noqa: PLR0913
     force_pure_jax_tile_pairs: bool = False,
     lj_pme_alpha: float | None = None,
     lj_pme_grid_dims: tuple[int, int, int] | None = None,
+    pme_order: int = 4,
 ) -> jnp.ndarray:
     """Evaluate pairwise Lennard-Jones, Coulomb, exclusions, 1-4 exceptions, and PME/LJPME/RF/dispersion."""
     g_nb = force_group_by_component.get("nonbonded", 0)
@@ -1568,7 +1569,7 @@ def _eval_nonbonded_terms(  # noqa: PLR0913
                 box_pbc,
                 pme_grid_dims,
                 alpha=alpha_float,
-                order=4,
+                order=pme_order,
                 use_pallas_pme=use_pallas_pme,
             )
         e_self = spme_self_energy(q, atom_mask, alpha=alpha_float)
@@ -1668,6 +1669,7 @@ def _eval_system_potential_energy(  # noqa: PLR0913
     force_pure_jax_tile_pairs: bool = False,
     lj_pme_alpha: float | None = None,
     lj_pme_grid_dims: tuple[int, int, int] | None = None,
+    pme_order: int = 4,
 ) -> jnp.ndarray:
     """Compute total potential energy (in kcal/mol) for active force groups."""
     e = _eval_bonded_terms(
@@ -1717,6 +1719,7 @@ def _eval_system_potential_energy(  # noqa: PLR0913
         force_pure_jax_tile_pairs=force_pure_jax_tile_pairs,
         lj_pme_alpha=lj_pme_alpha,
         lj_pme_grid_dims=lj_pme_grid_dims,
+        pme_order=pme_order,
     )
 
     # Position Restraints
@@ -1879,6 +1882,7 @@ def _pure_compute_energy_and_forces(  # noqa: PLR0913
     dispersion_follows_parameters: bool = True,
     lj_pme_alpha: float | None = None,
     lj_pme_grid_dims: tuple[int, int, int] | None = None,
+    pme_order: int = 4,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """Pure JIT evaluation of potential energy and negative gradient forces."""
     eval_pos = pos.astype(jnp.float32) if mixed_precision else pos
@@ -1933,6 +1937,7 @@ def _pure_compute_energy_and_forces(  # noqa: PLR0913
             dispersion_follows_parameters=dispersion_follows_parameters,
             lj_pme_alpha=lj_pme_alpha,
             lj_pme_grid_dims=lj_pme_grid_dims,
+            pme_order=pme_order,
         )
 
     pe, grad = jax.value_and_grad(e_fn)(eval_pos)
@@ -2005,6 +2010,7 @@ def _pure_step_rollout(  # noqa: PLR0913
     dispersion_follows_parameters: bool = True,
     lj_pme_alpha: float | None = None,
     lj_pme_grid_dims: tuple[int, int, int] | None = None,
+    pme_order: int = 4,
 ) -> tuple[jnp.ndarray, jnp.ndarray, jax.Array]:
     """Pure compiled multi-step rollout kernel via jax.lax.fori_loop with inter-step force reuse."""
     c1 = jnp.exp(-gamma * dt) if is_langevin else 1.0
@@ -2064,6 +2070,7 @@ def _pure_step_rollout(  # noqa: PLR0913
             dispersion_follows_parameters=dispersion_follows_parameters,
             lj_pme_alpha=lj_pme_alpha,
             lj_pme_grid_dims=lj_pme_grid_dims,
+            pme_order=pme_order,
         )
         f = (
             virtual_sites.redistribute_forces(f_raw, p_recon)
@@ -2482,6 +2489,7 @@ def _build_context_morton_runner(  # noqa: PLR0913
     baro_z_mode: int = 0,
     has_custom_forces: bool = False,
     param_names: tuple[str, ...] = (),
+    pme_order: int = 4,
 ) -> dict[str, Any]:
     """Build a persistent B=1 GPU-resident BAOAB + Morton 32x32 tile-pair + SPME/LJPME/RF + VS/PR/CF + NPT runner."""
     B = 1
@@ -2599,7 +2607,7 @@ def _build_context_morton_runner(  # noqa: PLR0913
                 host_box0_f32_np.shape,
                 "float32",
                 pme_alpha,
-                4,
+                pme_order,
             ),
             dtype=jnp.float32,
         )[None, ...]
@@ -2705,7 +2713,7 @@ def _build_context_morton_runner(  # noqa: PLR0913
             bx_0.astype(jnp.float32),
             alpha=pme_alpha,
             grid_dims=grid_dims,
-            order=4,
+            order=pme_order,
         ).astype(jnp.float32)[None, ...]
 
     def _build_tp_gpu(
@@ -2880,6 +2888,7 @@ def _build_context_morton_runner(  # noqa: PLR0913
                     n_act_pad,
                     n_act_pad,
                     interpret,
+                    order=pme_order,
                     **sp_kw,
                 )
                 q_hat = jnp.fft.rfftn(mesh, s=grid_dims, axes=(-3, -2, -1))
@@ -2903,6 +2912,7 @@ def _build_context_morton_runner(  # noqa: PLR0913
                     interpret,
                     force_scale=pme_force_scale,
                     force_accum=(fx_d, fy_d, fz_d),
+                    order=pme_order,
                     **ga_kw,
                 )
                 if compute_energy:
@@ -3197,12 +3207,29 @@ def _build_context_morton_runner(  # noqa: PLR0913
                 qp = _pad_atom_1d(q_b_in, 0.0)
                 sp = _pad_atom_1d(sig_b_in, 1.0)
                 ep = _pad_atom_1d(eps_b_in, 0.0)
+                sig_m_new = jnp.take_along_axis(sp, tp_in.perm, axis=1)
+                eps_m_new = jnp.take_along_axis(ep, tp_in.perm, axis=1)
+                sig_half_m_new = (
+                    (0.5 * sig_m_new).astype(jnp.float32)
+                    if tp_in.sig_half_m is not None
+                    else None
+                )
+                sq_eps_m_new = (
+                    jnp.sqrt(
+                        jnp.maximum(
+                            eps_m_new.astype(jnp.float32),
+                            jnp.asarray(0.0, dtype=jnp.float32),
+                        )
+                    )
+                    if tp_in.sq_eps_m is not None
+                    else None
+                )
                 return MortonTilePairState(
                     tp_in.perm,
                     tp_in.inv_perm,
                     jnp.take_along_axis(qp, tp_in.perm, axis=1),
-                    jnp.take_along_axis(sp, tp_in.perm, axis=1),
-                    jnp.take_along_axis(ep, tp_in.perm, axis=1),
+                    sig_m_new,
+                    eps_m_new,
                     tp_in.mask_m,
                     tp_in.pair_ti,
                     tp_in.pair_tj,
@@ -3214,6 +3241,8 @@ def _build_context_morton_runner(  # noqa: PLR0913
                     n_act_blocks=n_act_blocks,
                     max_pairs=max_pairs,
                     pair_chunk_mask=tp_in.pair_chunk_mask,
+                    sig_half_m=sig_half_m_new,
+                    sq_eps_m=sq_eps_m_new,
                 )
 
             tp_k = jax.lax.cond(forces_dirty_b, _refresh_params, lambda _: tp_in, None)
@@ -4194,12 +4223,29 @@ def _build_context_morton_runner(  # noqa: PLR0913
                 qp = _pad_atom_1d(q_b_in, 0.0)
                 sp = _pad_atom_1d(sig_b_in, 1.0)
                 ep = _pad_atom_1d(eps_b_in, 0.0)
+                sig_m_new = jnp.take_along_axis(sp, tp_in.perm, axis=1)
+                eps_m_new = jnp.take_along_axis(ep, tp_in.perm, axis=1)
+                sig_half_m_new = (
+                    (0.5 * sig_m_new).astype(jnp.float32)
+                    if tp_in.sig_half_m is not None
+                    else None
+                )
+                sq_eps_m_new = (
+                    jnp.sqrt(
+                        jnp.maximum(
+                            eps_m_new.astype(jnp.float32),
+                            jnp.asarray(0.0, dtype=jnp.float32),
+                        )
+                    )
+                    if tp_in.sq_eps_m is not None
+                    else None
+                )
                 return MortonTilePairState(
                     tp_in.perm,
                     tp_in.inv_perm,
                     jnp.take_along_axis(qp, tp_in.perm, axis=1),
-                    jnp.take_along_axis(sp, tp_in.perm, axis=1),
-                    jnp.take_along_axis(ep, tp_in.perm, axis=1),
+                    sig_m_new,
+                    eps_m_new,
                     tp_in.mask_m,
                     tp_in.pair_ti,
                     tp_in.pair_tj,
@@ -4211,6 +4257,8 @@ def _build_context_morton_runner(  # noqa: PLR0913
                     n_act_blocks=n_act_blocks,
                     max_pairs=max_pairs,
                     pair_chunk_mask=tp_in.pair_chunk_mask,
+                    sig_half_m=sig_half_m_new,
+                    sq_eps_m=sq_eps_m_new,
                 )
 
             tp_k = jax.lax.cond(forces_dirty_b, _refresh_params, lambda _: tp_in, None)
@@ -6134,6 +6182,7 @@ class ProlixContext:
             int(eff_cmm),
             int(nl_freq),
             pme_dims,
+            int(self._config.pme_order),
             round(float(eff_alpha or 0.0), 12),
             str(self._lj_combining_rule),
             bool(is_lj_pme),
@@ -6232,6 +6281,7 @@ class ProlixContext:
                     is_triclinic=self._is_triclinic,
                     has_custom_forces=(len(self._custom_forces) > 0),
                     param_names=param_names,
+                    pme_order=int(self._config.pme_order),
                 )
                 if len(_MORTON_RUNNER_CACHE) >= 16:
                     _MORTON_RUNNER_CACHE.pop(next(iter(_MORTON_RUNNER_CACHE)))
@@ -6626,6 +6676,7 @@ class ProlixContext:
                 dispersion_follows_parameters=self._dispersion_follows_parameters,
                 lj_pme_alpha=self._effective_lj_pme_alpha(),
                 lj_pme_grid_dims=self._converted_system.lj_pme_grid_dims,
+                pme_order=int(self._config.pme_order),
             )
             remaining -= chunk
             self._step_count += chunk
@@ -6873,6 +6924,7 @@ class ProlixContext:
             dispersion_follows_parameters=self._dispersion_follows_parameters,
             lj_pme_alpha=self._effective_lj_pme_alpha(),
             lj_pme_grid_dims=self._converted_system.lj_pme_grid_dims,
+            pme_order=int(self._config.pme_order),
         )
         new_box_jnp = jnp.asarray(new_box, dtype=self._box_vectors.dtype)
         new_bundle = eqx.tree_at(lambda b: b.box, self._bundle, new_box_jnp)
@@ -6921,6 +6973,7 @@ class ProlixContext:
             dispersion_follows_parameters=self._dispersion_follows_parameters,
             lj_pme_alpha=self._effective_lj_pme_alpha(),
             lj_pme_grid_dims=self._converted_system.lj_pme_grid_dims,
+            pme_order=int(self._config.pme_order),
         )
 
         delta_u = float(e_new - e_curr)
@@ -7038,6 +7091,7 @@ class ProlixContext:
                     force_pure_jax_tile_pairs=True,
                     lj_pme_alpha=self._effective_lj_pme_alpha(),
                     lj_pme_grid_dims=self._converted_system.lj_pme_grid_dims,
+                    pme_order=int(self._config.pme_order),
                 )
 
             du_dlam = jax.grad(_u_of_lam)(jnp.asarray(1.0, dtype=pos_u.dtype))
@@ -7095,6 +7149,7 @@ class ProlixContext:
                 dispersion_follows_parameters=self._dispersion_follows_parameters,
                 lj_pme_alpha=self._effective_lj_pme_alpha(),
                 lj_pme_grid_dims=self._converted_system.lj_pme_grid_dims,
+                pme_order=int(self._config.pme_order),
             )
             if self._converted_system.virtual_sites is not None:
                 forces_akma = self._converted_system.redistribute_virtual_site_forces(
@@ -7485,6 +7540,7 @@ class ProlixContext:
             dispersion_follows_parameters=self._dispersion_follows_parameters,
             lj_pme_alpha=self._effective_lj_pme_alpha(),
             lj_pme_grid_dims=self._converted_system.lj_pme_grid_dims,
+            pme_order=int(self._config.pme_order),
         )
         if self._converted_system.virtual_sites is not None:
             forces_akma = self._converted_system.redistribute_virtual_site_forces(
@@ -8451,6 +8507,7 @@ class ProlixContext:
                     force_pure_jax_tile_pairs=True,
                     lj_pme_alpha=eff_lj_alpha,
                     lj_pme_grid_dims=self._converted_system.lj_pme_grid_dims,
+                    pme_order=int(self._config.pme_order),
                 )
 
             _, grad_nb = jax.value_and_grad(_nb_energy_of_gp)(gp_nb)
@@ -8933,6 +8990,7 @@ class ProlixContext:
                     dispersion_follows_parameters=self._dispersion_follows_parameters,
                     lj_pme_alpha=self._effective_lj_pme_alpha(),
                     lj_pme_grid_dims=self._converted_system.lj_pme_grid_dims,
+                    pme_order=int(self._config.pme_order),
                 )
                 if req_energy:
                     pe_kj = float(pe_akma * KCAL_PER_MOL_TO_KJ_PER_MOL)

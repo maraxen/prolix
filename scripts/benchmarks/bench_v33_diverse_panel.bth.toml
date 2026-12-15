@@ -1,0 +1,37 @@
+[experiment]
+hypothesis = """
+Prolix 5-axis benchmark panel (implicit GBSA fold panel, explicit ragged screens,
+non-cubic ApoA1 92k PME/RF, constrained HBonds+NPT logged MD, and differentiable
+jax.value_and_grad force-field gradients) achieves release parity and throughput
+against guarded OpenMM CUDA baselines.
+"""
+
+[outcomes.panel_complete]
+condition = "schema_version = 'pallas_v33_diverse_panel_v1' AND openmm_platform = 'CUDA' AND git_sha != 'unknown' AND all_finite = true AND total_wall_s > 0"
+decision = "5-axis diverse benchmark panel completed cleanly with verified OpenMM CUDA provenance."
+reasoning = """
+Requested benchmark axes completed with finite outputs, verified OpenMM CUDA
+platform, non-unknown git_sha, and positive wall-clock timing.
+"""
+
+[outcomes.incomplete_or_failed]
+condition = "schema_version != 'pallas_v33_diverse_panel_v1' OR openmm_platform != 'CUDA' OR git_sha = 'unknown' OR all_finite = false OR total_wall_s IS NULL OR total_wall_s <= 0"
+decision = "Inspect Slurm log and re-run after resolving failure."
+reasoning = """
+Panel output lacks expected schema_version, OpenMM CUDA provenance, valid git_sha,
+finite outputs, or positive wall-clock timing.
+"""
+is_residual = true
+
+[result_schema]
+schema_version = "str"
+benchmark = "str"
+gpu_tag = "str"
+backend = "str"
+device_kind = "str"
+quick = "bool"
+openmm_platform = "str"
+git_sha = "str"
+git_dirty = "bool"
+all_finite = "bool"
+total_wall_s = "float"

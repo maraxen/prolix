@@ -105,8 +105,10 @@ from prolix.physics.pallas_gbsa_tile import build_gbsa_tile_pair_list, pallas_gb
 from prolix.physics.settle import settle_langevin
 from prolix.simulate import AKMA_TIME_UNIT_FS, BOLTZMANN_KCAL
 from scripts.benchmarks.openmm_cuda_guard import (
+    all_floats_finite,
     get_openmm_platform_inventory,
     require_openmm_cuda_context,
+    resolve_git_provenance,
 )
 from scripts.validation._release_observables_helpers import (
     ValidatedSystemSpec,
@@ -3296,11 +3298,18 @@ def main(argv: list[str] | None = None) -> int:
         )
         _save_checkpoint(output_path, payload)
 
+    git_sha, git_dirty = resolve_git_provenance(ROOT)
+    payload["schema_version"] = "validate_release_physics_and_observables_v1"
     payload["mode"] = mode_str
     payload["n_tiers_executed"] = len(tiers_to_run)
     payload["openmm_platform"] = str(
         payload.get("provenance", {}).get("openmm_live_cuda_verification", {}).get("platform_name", "unknown")
     )
+    payload["xla_flags"] = os.environ.get("XLA_FLAGS", "")
+    payload["git_sha"] = git_sha
+    payload["git_dirty"] = git_dirty
+    tier_sections = {k: v for k, v in payload.items() if k.startswith("tier")}
+    payload["all_finite"] = all_floats_finite(tier_sections)
     payload["total_wall_time_s"] = round(time.perf_counter() - t_start, 2)
     _save_checkpoint(output_path, payload)
     print(f"\n[DONE] Wrote four-tier physics & observable validation report to {output_path} ({payload['total_wall_time_s']:.1f}s)")

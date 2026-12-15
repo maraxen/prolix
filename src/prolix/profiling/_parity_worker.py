@@ -57,6 +57,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "config_statuses": dict(evaluation.payload.config_statuses),
         "work_metrics": dict(evaluation.work_metrics),
         "export_metrics": dict(evaluation.export_metrics),
+        "margin_metrics": dict(evaluation.margin_metrics),
         "export_status": evaluation.export_status,
         "passed": _parity_all_passed(
             evaluation.payload.config_statuses,

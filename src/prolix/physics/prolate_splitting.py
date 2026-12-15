@@ -58,6 +58,7 @@ from prolix.physics.pme import (
     _is_triclinic_box_array,
     compute_openmm_pme_params,
     resolve_use_pallas_pme,
+    snap_fft_dim,
     spread_charges,
 )
 from prolix.physics.pme_pallas import make_gather_op
@@ -79,6 +80,7 @@ __all__ = [
     "prolate_p1_self_energy_coeff",
     "prolate_p6_self_energy_coeff",
     "prolate_p1_dc_coeff",
+    "compute_prolate_p1_grid_dims",
     "prolate_p1_influence_function",
     "prolate_spme_electrostatics",
     "prolate_dispersion_pme",
@@ -1099,6 +1101,40 @@ def _reciprocal_k2_and_vol(
     return four_pi2 * m_sq, box_arr[0] * box_arr[1] * box_arr[2]
 
 
+def compute_prolate_p1_grid_dims(
+    box_size: jnp.ndarray | np.ndarray,
+    r_c: float,
+    *,
+    oversample: float = 2.0,
+    min_dim: int = 8,
+) -> tuple[int, int, int]:
+    """Compute 5-smooth SPME FFT grid dimensions from Prolate bandwidth ``PROLATE_C1 = 10.75``.
+
+    Uses ``k_max = PROLATE_C1 / r_c`` and ``K_d = snap_fft_dim(ceil(oversample * k_max * L_d / pi))``
+    so Nyquist (``oversample = 1.0``) covers ``k_max`` and ``oversample = 2.0`` gives 2x
+    B-spline oversampling.
+    """
+    cut = float(r_c)
+    if cut <= 0.0:
+        raise ValueError(f"r_c must be positive, got {r_c!r}")
+    over = float(oversample)
+    if over <= 0.0:
+        raise ValueError(f"oversample must be positive, got {oversample!r}")
+    box_np = np.asarray(box_size, dtype=np.float64)
+    if box_np.ndim == 3:
+        box_diag = np.diag(box_np[0])
+    elif box_np.ndim == 2:
+        box_diag = np.diag(box_np) if _is_triclinic_box_array(box_np) else box_np[0]
+    else:
+        box_diag = box_np
+    k_max = PROLATE_C1 / cut
+    dims = [
+        snap_fft_dim(math.ceil(over * k_max * float(box_diag[d]) / math.pi), min_dim=min_dim)
+        for d in range(3)
+    ]
+    return (dims[0], dims[1], dims[2])
+
+
 def prolate_p1_influence_function(
     grid_dims: tuple[int, int, int],
     box_size: jnp.ndarray,
@@ -1107,7 +1143,9 @@ def prolate_p1_influence_function(
     deconv_mode: DeconvMode = "ik_rms16",
     is_triclinic: bool = False,
 ) -> jnp.ndarray:
-    """Compute Prolate ``P=1`` SPME reciprocal influence grid ``G(k)`` with order-4 B-spline deconvolution."""
+    """Compute Prolate ``P=1`` SPME reciprocal influence grid ``G(k)`` with order-3 (C2OSpline<3>) or order-4 (B-spline4) deconvolution."""
+    if int(order) not in (3, 4):
+        raise ValueError(f"prolate_p1_influence_function supports order in (3, 4), got {order}")
     box_arr = jnp.asarray(box_size)
     if box_arr.ndim == 3 or (
         box_arr.ndim == 2 and not is_triclinic and not _is_triclinic_box_array(box_arr)
@@ -1400,9 +1438,12 @@ def prolate_spme_electrostatics(  # noqa: PLR0913
 
     Supports orthorhombic ``(3,)`` and lower-triangular triclinic ``(3, 3)`` boxes
     (with ``B == 3`` disambiguated via ``is_triclinic``), ``O(N * K)`` neighbor lists
-    (or dense small-``N`` evaluation when ``neighbor_idx is None``), analytical
+    (or dense small-``N`` evaluation when ``neighbor_idx is None``), order-3
+    (``C2OSpline<3>``) and order-4 (``B-spline4``) SPME kernels, analytical
     ``@jax.custom_vjp`` forces/gradients, and pure StableHLO export.
     """
+    if int(order) not in (3, 4):
+        raise ValueError(f"prolate_spme_electrostatics supports order in (3, 4), got {order}")
     if cutoff is not None:
         r_c = float(cutoff)
     dtype = positions.dtype

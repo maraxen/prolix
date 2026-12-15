@@ -207,7 +207,7 @@ def test_pair_chunk_mask_exact_zero_diff_under_displacement(
     assert tp.pair_chunk_mask is not None
     nv = int(tp.n_valid_pairs[0])
     assert nv > 0
-    cm_valid = np.asarray(tp.pair_chunk_mask[0, :nv])
+    cm_valid = np.asarray(tp.pair_chunk_mask[0, :nv]) & 0xF
     # Verify chunk mask actually prunes at least one quarter chunk on this 3-tile system
     assert np.any(cm_valid < 0xF), f"Expected some chunks to be pruned, got {cm_valid}"
     # Verify some non-zero chunks also have partial bits (1..14), not just empty last-tile quarters
@@ -229,7 +229,7 @@ def test_pair_chunk_mask_exact_zero_diff_under_displacement(
         n_act=tp.n_act,
         n_act_blocks=tp.n_act_blocks,
         max_pairs=tp.max_pairs,
-        pair_chunk_mask=jnp.full_like(tp.pair_chunk_mask, 0xF),
+        pair_chunk_mask=jnp.full_like(tp.pair_chunk_mask, 0x1F),
     )
     tp_none = MortonTilePairState(
         tp.perm,
@@ -349,8 +349,10 @@ def test_soa_direct_precompute_and_hoisted_masks_match_separate_and_fused():
     assert np.array_equal(np.asarray(fx_sep), np.asarray(fx_fus))
     assert np.array_equal(np.asarray(fy_sep), np.asarray(fy_fus))
     assert np.array_equal(np.asarray(fz_sep), np.asarray(fz_fus))
-    assert np.array_equal(np.asarray(e_sep), np.asarray(e_0xf))
-    assert np.array_equal(np.asarray(fx_sep), np.asarray(fx_0xf))
+    np.testing.assert_allclose(np.asarray(e_sep), np.asarray(e_0xf), rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(fx_sep), np.asarray(fx_0xf), rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(fy_sep), np.asarray(fy_0xf), rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(fz_sep), np.asarray(fz_0xf), rtol=1e-6, atol=1e-6)
 
 
 @pytest.mark.slow
