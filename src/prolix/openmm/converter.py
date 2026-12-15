@@ -16,7 +16,7 @@ import jax.numpy as jnp
 import numpy as np
 from jaxtyping import Array, Float, Int
 
-from prolix.openmm.config import ProlixOpenMMConfig, _DefaultFloat
+from prolix.openmm.config import ProlixOpenMMConfig
 from prolix.openmm.exceptions import (
     UnsupportedOpenMMForceError,
     check_unsupported_force,
@@ -1629,7 +1629,7 @@ def from_openmm_system(
                     )
                     lj_switch_width = max(nonbonded_cutoff - sw_dist_A, 0.0)
                 else:
-                    lj_switch_width = 0.0
+                    lj_switch_width = float(config.lj_switch_width)
                 use_dispersion_correction = bool(f.getUseDispersionCorrection())
             get_exc_pbc = getattr(f, "getExceptionsUsePeriodicBoundaryConditions", None)
             if callable(get_exc_pbc):
@@ -1844,7 +1844,7 @@ def from_openmm_system(
                 )
                 box_diag_np = np.diag(np.asarray(box_mat_np, dtype=np.float64))
                 if (
-                    isinstance(config.pme_grid_spacing, _DefaultFloat)
+                    config.pme_grid_spacing is None
                     and nonbonded_method in ("pme", "lj_pme")
                     and 0.0 < nonbonded_cutoff < float("inf")
                 ):
@@ -1863,9 +1863,14 @@ def from_openmm_system(
                     else:
                         pme_grid_dims = omm_dims
                 else:
+                    eff_grid_spacing = (
+                        float(config.pme_grid_spacing)
+                        if config.pme_grid_spacing is not None
+                        else 1.0
+                    )
                     pme_grid_dims = compute_pme_grid_dims(
                         jnp.asarray(box_diag_np),
-                        grid_spacing=config.pme_grid_spacing,
+                        grid_spacing=eff_grid_spacing,
                     )
 
             # Dispersion LJ-PME grid parameters

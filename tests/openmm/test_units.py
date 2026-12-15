@@ -99,8 +99,8 @@ class TestUnitConstants:
         assert FORCE_OMM_TO_AKMA * FORCE_AKMA_TO_OMM == pytest.approx(1.0, rel=1e-15)
 
     def test_pressure_constants(self):
-        assert BAR_PER_AKMA_PRESSURE == 69477.0
-        assert AKMA_PRESSURE_PER_BAR == pytest.approx(1.0 / 69477.0, rel=1e-15)
+        assert BAR_PER_AKMA_PRESSURE == 69476.95457
+        assert AKMA_PRESSURE_PER_BAR == pytest.approx(1.0 / 69476.95457, rel=1e-15)
         assert BAR_PER_AKMA_PRESSURE * AKMA_PRESSURE_PER_BAR == pytest.approx(1.0, rel=1e-15)
 
     def test_cross_module_consistency(self):

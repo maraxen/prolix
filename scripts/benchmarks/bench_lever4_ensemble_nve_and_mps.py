@@ -1059,27 +1059,26 @@ def run_nve_and_force_gate(
             f"  [Force Parity vs OpenMM double 60^3] {name:<11s} | RMSE={rmse:.5f} max={max_abs:.4f} rel={rel_l2:.4e}",
             flush=True,
         )
-        if name != "9a_ewald_60":
-            nve_prolix[name] = _run_nve_drift_morton(
-                jax_mod,
-                jnp_mod,
-                EnsemblePlan,
-                KnobSurface,
-                NonbondedControls,
-                ThermostatControls,
-                bun_f64,
-                op,
-                init_mom_akma=init_mom_akma,
-                n_steps=nve_steps,
-                sample_every=nve_sample_every,
-                n_warmup=nve_warmup,
-            )
-            print(
-                f"  [NVE 1fs] {name:<11s} | drift={nve_prolix[name]['drift_kcal_mol_ns_dof']:+.4e} kcal/(mol*ns*dof) "
-                f"std(Etot)/std(PE)={nve_prolix[name]['etot_to_pe_std_ratio']:.4e} "
-                f"nl_rebuilds={nve_prolix[name]['n_nl_rebuilds']}",
-                flush=True,
-            )
+        nve_prolix[name] = _run_nve_drift_morton(
+            jax_mod,
+            jnp_mod,
+            EnsemblePlan,
+            KnobSurface,
+            NonbondedControls,
+            ThermostatControls,
+            bun_f64,
+            op,
+            init_mom_akma=init_mom_akma,
+            n_steps=nve_steps,
+            sample_every=nve_sample_every,
+            n_warmup=nve_warmup,
+        )
+        print(
+            f"  [NVE 1fs] {name:<11s} | drift={nve_prolix[name]['drift_kcal_mol_ns_dof']:+.4e} kcal/(mol*ns*dof) "
+            f"std(Etot)/std(PE)={nve_prolix[name]['etot_to_pe_std_ratio']:.4e} "
+            f"nl_rebuilds={nve_prolix[name]['n_nl_rebuilds']}",
+            flush=True,
+        )
 
     return {
         "openmm_double_force_provenance": prov_ref,

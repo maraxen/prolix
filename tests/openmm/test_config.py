@@ -39,8 +39,8 @@ class TestDefaultConfig:
 
         # Nonbonded Engine & Pallas
         assert cfg.nonbonded_engine == "auto"
-        assert cfg.use_pallas is False
-        assert cfg.use_pallas_pme is False
+        assert cfg.use_pallas is None
+        assert cfg.use_pallas_pme is None
         assert cfg.pallas_interpret is False
         assert cfg.nb_k_splits is None
         assert cfg.tp_group is None
@@ -50,10 +50,11 @@ class TestDefaultConfig:
         assert cfg.device_index is None
 
         # PME & LJ
-        assert cfg.pme_grid_spacing == 1.0
+        assert cfg.pme_grid_spacing is None
         assert cfg.ewald_error_tolerance == 5e-4
-        assert cfg.lj_switch_width == 1.5
+        assert cfg.lj_switch_width == 0.0
         assert cfg.use_dispersion_correction is True
+        assert cfg.lj_combining_rule is None
 
         # Neighbor List
         assert cfg.nl_skin == 2.0
@@ -274,6 +275,8 @@ class TestParsePlatformProperties:
     @pytest.mark.parametrize(
         ("val_str", "expected"),
         [
+            ("none", None),
+            ("auto", None),
             ("true", True),
             ("True", True),
             ("TRUE", True),
@@ -327,7 +330,19 @@ class TestParsePlatformProperties:
     @pytest.mark.parametrize("bad_float", ["fast", "none", "1.2.3"])
     def test_invalid_float_string(self, bad_float):
         with pytest.raises(ValueError, match="Invalid float value"):
-            parse_platform_properties({"pme_grid_spacing": bad_float})
+            parse_platform_properties({"nl_skin": bad_float})
+
+    def test_optional_auto_none_parsing(self):
+        cfg = parse_platform_properties({
+            "UsePallas": "auto",
+            "UsePallasPME": "none",
+            "PmeGridSpacing": "none",
+            "LjCombiningRule": "auto",
+        })
+        assert cfg.use_pallas is None
+        assert cfg.use_pallas_pme is None
+        assert cfg.pme_grid_spacing is None
+        assert cfg.lj_combining_rule is None
 
     def test_unknown_property_rejection(self):
         with pytest.raises(ValueError, match="Unknown platform property"):
@@ -392,7 +407,7 @@ class TestProlixPlatform:
         platform = openmm.Platform.getPlatformByName("Prolix")
         assert platform.getPropertyDefaultValue("Precision") == "single"
         assert platform.getPropertyDefaultValue("NonbondedEngine") == "auto"
-        assert platform.getPropertyDefaultValue("UsePallas") in ("false", "False", "0")
+        assert platform.getPropertyDefaultValue("UsePallas") in ("none", "auto")
 
     def test_get_property_default_value_unknown(self):
         platform = openmm.Platform.getPlatformByName("Prolix")

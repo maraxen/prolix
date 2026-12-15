@@ -132,6 +132,7 @@ from prolix.physics.settle import (
     _pallas_baoab_pre_force_batch,
     build_baoab_soa_static_plan,
     settle_langevin,
+    validate_precision_accumulator_mode,
 )
 from prolix.types.bundles import (
     ANGLE_BUCKETS,
@@ -1181,6 +1182,12 @@ class EnsemblePlan:
             return False
         knobs = self._current_v35_knobs()
         prec = str(knobs.get("precision") or "").strip().lower()
+        eff_prec = prec if prec else (
+            "mixed" if bundles[0].positions.dtype == jnp.float64 else "single"
+        )
+        validate_precision_accumulator_mode(
+            eff_prec, os.environ.get("PROLIX_BAOAB_ACCUMULATOR", "auto")
+        )
         if prec == "double":
             return False
         engine = str(knobs.get("nonbonded_engine", "auto")).strip().lower()
@@ -1197,8 +1204,9 @@ class EnsemblePlan:
             if not use_neighbor_list or jax.default_backend() == "cpu":
                 return False
             if self.knob_surface is not None and self.knob_surface.nonbonded is not None:
+                raw_comb = getattr(self.knob_surface.nonbonded, "lj_combining_rule", None)
                 comb_m = (
-                    str(getattr(self.knob_surface.nonbonded, "lj_combining_rule", "lorentz_berthelot"))
+                    str(raw_comb if raw_comb is not None else "lorentz_berthelot")
                     .strip()
                     .lower()
                     .replace("-", "_")
@@ -1331,6 +1339,12 @@ class EnsemblePlan:
     ) -> dict[str, Any]:
         knobs = self._current_v35_knobs()
         prec = str(knobs.get("precision") or "").strip().lower()
+        eff_prec = prec if prec else (
+            "mixed" if bundles[0].positions.dtype == jnp.float64 else "single"
+        )
+        validate_precision_accumulator_mode(
+            eff_prec, os.environ.get("PROLIX_BAOAB_ACCUMULATOR", "auto")
+        )
         if prec == "mixed":
             if not bool(jax.config.read("jax_enable_x64")):
                 jax.config.update("jax_enable_x64", True)
@@ -1387,13 +1401,7 @@ class EnsemblePlan:
         ks_nb = self.knob_surface.nonbonded if self.knob_surface is not None else None
         cutoff = (
             float(ks_nb.cutoff_angstrom)
-            if (
-                ks_nb is not None
-                and (
-                    abs(float(ks_nb.cutoff_angstrom) - 9.0) > 1e-12
-                    or getattr(bundles[0], "cutoff_distance", None) is None
-                )
-            )
+            if (ks_nb is not None and ks_nb.cutoff_angstrom is not None)
             else _cached_bundle_cutoff(bundles[0], 9.0)
         )
         eff_skin = _resolve_morton_eff_skin(
@@ -1404,6 +1412,11 @@ class EnsemblePlan:
         thresh_sq = float((0.5 * eff_skin) ** 2)
         sparse_reb_max = _morton_sparse_rebuild_max(B)
         lj_sw = float(lj_switch_width_from_config(nb_cfg))
+        if lj_sw <= 0.0:
+            if ks_nb is not None and float(ks_nb.switch_width_angstrom) > 0.0:
+                lj_sw = float(ks_nb.switch_width_angstrom)
+            else:
+                lj_sw = float(getattr(bundles[0], "lj_switch_width", 0.0) or 0.0)
         tp_grp = knobs.get("tp_group")
         det_forces = bool(knobs.get("deterministic_forces", False))
         cmm_freq = max(0, int(knobs.get("cmm_frequency", 0) or 0))
@@ -1490,7 +1503,7 @@ class EnsemblePlan:
         ks_nb = self.knob_surface.nonbonded if self.knob_surface is not None else None
         pme_alpha_raw = (
             float(ks_nb.pme_alpha)
-            if ks_nb is not None
+            if ks_nb is not None and ks_nb.pme_alpha is not None
             else float(_host_float(getattr(bundles[0], "pme_alpha", 0.34), 0.34))
         )
         bundle_nb_raw = str(
@@ -1559,10 +1572,15 @@ class EnsemblePlan:
         )
         use_disp = False if is_lj_pme else use_disp_raw
         eff_lj_sw = 0.0 if is_lj_pme else lj_sw
+        ks_comb_raw = (
+            getattr(ks_nb, "lj_combining_rule", None)
+            if ks_nb is not None
+            else None
+        )
         comb_rule = (
             str(
-                getattr(ks_nb, "lj_combining_rule", "lorentz_berthelot")
-                if ks_nb is not None
+                ks_comb_raw
+                if ks_comb_raw is not None
                 else getattr(bundles[0], "lj_combining_rule", "lorentz_berthelot")
             )
             .strip()
@@ -2094,19 +2112,80 @@ class EnsemblePlan:
                     k_cur = jnp.minimum(k_cur, next_baro - step_i)
                 step_next = step_i + k_cur
                 inv_n = _inv_for_n(tp_c.inv_perm)
+                post_kw_c: dict[str, Any] = {"box": box_c, "is_triclinic": is_triclinic} if _has_post_box else {}
+                has_cmm = cmm_freq > 0 and cmm_m_real is not None and cmm_inv_m_tot is not None
+
+                def _rm_cmm(m_xyz: Any) -> Any:
+                    mx_i, my_i, mz_i = m_xyz[0].reshape(B, N), m_xyz[1].reshape(B, N), m_xyz[2].reshape(B, N)
+                    zero_s = jnp.asarray(0.0, dtype=state_dtype)
+                    vx_cm = jnp.sum(jnp.where(am_b, mx_i, zero_s), axis=1, keepdims=True) * cmm_inv_m_tot
+                    vy_cm = jnp.sum(jnp.where(am_b, my_i, zero_s), axis=1, keepdims=True) * cmm_inv_m_tot
+                    vz_cm = jnp.sum(jnp.where(am_b, mz_i, zero_s), axis=1, keepdims=True) * cmm_inv_m_tot
+                    return (
+                        jnp.where(am_b, mx_i - cmm_m_real * vx_cm, zero_s).reshape(B * N),
+                        jnp.where(am_b, my_i - cmm_m_real * vy_cm, zero_s).reshape(B * N),
+                        jnp.where(am_b, mz_i - cmm_m_real * vz_cm, zero_s).reshape(B * N),
+                    )
+
+                def _pre_step_with_optional_cmm(
+                    step_done_idx: Any,
+                    px_s: Any,
+                    py_s: Any,
+                    pz_s: Any,
+                    mxh_s: Any,
+                    myh_s: Any,
+                    mzh_s: Any,
+                    fx_s: Any,
+                    fy_s: Any,
+                    fz_s: Any,
+                    seeds_s: Any,
+                ) -> tuple[Any, ...]:
+                    def _fused_no_cmm(op: Any) -> tuple[Any, ...]:
+                        px_f, py_f, pz_f, mxh_f, myh_f, mzh_f, fx_f, fy_f, fz_f, sd_f = op
+                        return _pallas_baoab_pre_force_batch(
+                            B, in_b_pre, pos_init_b, pos_init_b, pos_init_b, mass_b, sd_f,
+                            wi_b, wm_b, box_c, dt_b, kT_b, gamma_akma, w_roh, w_rhh, w_mo, w_mh,
+                            True, True, interpret, atom_mask=am_b, constraint_pairs=cp_b,
+                            constraint_lengths=cl_b, constraint_mask=cm_b, n_active_atoms=n_act,
+                            n_active_waters=n_waters_real, f64_accumulators=f64_acc, fuse_prev_post=True,
+                            morton_inv_perm=inv_n, morton_pad=n_act_pad,
+                            prebuilt_soa=(px_f, py_f, pz_f, mxh_f, myh_f, mzh_f, fx_f, fy_f, fz_f, soa_plan),
+                            **_pre_tri_kw,
+                        )
+
+                    def _unfused_with_cmm(op: Any) -> tuple[Any, ...]:
+                        px_u, py_u, pz_u, mxh_u, myh_u, mzh_u, fx_u, fy_u, fz_u, sd_u = op
+                        mx_c, my_c, mz_c = _pallas_baoab_post_soa(
+                            px_u, py_u, pz_u, mxh_u, myh_u, mzh_u, fx_u, fy_u, fz_u,
+                            inv_n, n_act_pad, dt_b, w_mo, w_mh, interpret, soa_plan,
+                            f64_accumulators=f64_acc, **post_kw_c,
+                        )
+                        mx_c, my_c, mz_c = _rm_cmm((mx_c, my_c, mz_c))
+                        return _pallas_baoab_pre_force_batch(
+                            B, in_b_pre, pos_init_b, pos_init_b, pos_init_b, mass_b, sd_u,
+                            wi_b, wm_b, box_c, dt_b, kT_b, gamma_akma, w_roh, w_rhh, w_mo, w_mh,
+                            True, True, interpret, atom_mask=am_b, constraint_pairs=cp_b,
+                            constraint_lengths=cl_b, constraint_mask=cm_b, n_active_atoms=n_act,
+                            n_active_waters=n_waters_real, f64_accumulators=f64_acc, fuse_prev_post=False,
+                            morton_inv_perm=inv_n, morton_pad=n_act_pad,
+                            prebuilt_soa=(px_u, py_u, pz_u, mx_c, my_c, mz_c, fx_u, fy_u, fz_u, soa_plan),
+                            **_pre_tri_kw,
+                        )
+
+                    state_tuple = (px_s, py_s, pz_s, mxh_s, myh_s, mzh_s, fx_s, fy_s, fz_s, seeds_s)
+                    if not has_cmm:
+                        return _fused_no_cmm(state_tuple)
+                    if cmm_freq == 1:
+                        return _unfused_with_cmm(state_tuple)
+                    do_cmm_step = (step_done_idx % jnp.int32(cmm_freq)) == jnp.int32(0)
+                    return jax.lax.cond(do_cmm_step, _unfused_with_cmm, _fused_no_cmm, state_tuple)
 
                 def _inner_step(s_rel: Any, ic: Any) -> Any:
                     px_s, py_s, pz_s, mxh_s, myh_s, mzh_s, fx_s, fy_s, fz_s = ic
                     seeds_s = jax.vmap(lambda k: jax.random.fold_in(k, step_i + s_rel))(keys_b)
-                    px_s, py_s, pz_s, mxh_s, myh_s, mzh_s, px_ms, py_ms, pz_ms = _pallas_baoab_pre_force_batch(
-                        B, in_b_pre, pos_init_b, pos_init_b, pos_init_b, mass_b, seeds_s,
-                        wi_b, wm_b, box_c, dt_b, kT_b, gamma_akma, w_roh, w_rhh, w_mo, w_mh,
-                        True, True, interpret, atom_mask=am_b, constraint_pairs=cp_b,
-                        constraint_lengths=cl_b, constraint_mask=cm_b, n_active_atoms=n_act,
-                        n_active_waters=n_waters_real, f64_accumulators=f64_acc, fuse_prev_post=True,
-                        morton_inv_perm=inv_n, morton_pad=n_act_pad,
-                        prebuilt_soa=(px_s, py_s, pz_s, mxh_s, myh_s, mzh_s, fx_s, fy_s, fz_s, soa_plan),
-                        **_pre_tri_kw,
+                    px_s, py_s, pz_s, mxh_s, myh_s, mzh_s, px_ms, py_ms, pz_ms = _pre_step_with_optional_cmm(
+                        step_i + s_rel,
+                        px_s, py_s, pz_s, mxh_s, myh_s, mzh_s, fx_s, fy_s, fz_s, seeds_s,
                     )
                     _, fx_s, fy_s, fz_s = _eval_morton_forces(px_ms, py_ms, pz_ms, tp_c, box_c, G_c, G6_c, False)
                     return (px_s, py_s, pz_s, mxh_s, myh_s, mzh_s, fx_s, fy_s, fz_s)
@@ -2155,15 +2234,9 @@ class EnsemblePlan:
                     def _final_md_step(st_last: Any) -> Any:
                         _, px_l, py_l, pz_l, mxh_l, myh_l, mzh_l, fx_l, fy_l, fz_l = st_last
                         seeds_l = jax.vmap(lambda k: jax.random.fold_in(k, step_i + k_cur - jnp.int32(1)))(keys_b)
-                        px_l, py_l, pz_l, mxh_l, myh_l, mzh_l, px_ml, py_ml, pz_ml = _pallas_baoab_pre_force_batch(
-                            B, in_b_pre, pos_init_b, pos_init_b, pos_init_b, mass_b, seeds_l,
-                            wi_b, wm_b, box_c, dt_b, kT_b, gamma_akma, w_roh, w_rhh, w_mo, w_mh,
-                            True, True, interpret, atom_mask=am_b, constraint_pairs=cp_b,
-                            constraint_lengths=cl_b, constraint_mask=cm_b, n_active_atoms=n_act,
-                            n_active_waters=n_waters_real, f64_accumulators=f64_acc, fuse_prev_post=True,
-                            morton_inv_perm=inv_n, morton_pad=n_act_pad,
-                            prebuilt_soa=(px_l, py_l, pz_l, mxh_l, myh_l, mzh_l, fx_l, fy_l, fz_l, soa_plan),
-                            **_pre_tri_kw,
+                        px_l, py_l, pz_l, mxh_l, myh_l, mzh_l, px_ml, py_ml, pz_ml = _pre_step_with_optional_cmm(
+                            step_i + k_cur - jnp.int32(1),
+                            px_l, py_l, pz_l, mxh_l, myh_l, mzh_l, fx_l, fy_l, fz_l, seeds_l,
                         )
                         e_l, fx_l, fy_l, fz_l = _eval_forces_cond_e(px_ml, py_ml, pz_ml, do_baro)
                         return (e_l, px_l, py_l, pz_l, mxh_l, myh_l, mzh_l, fx_l, fy_l, fz_l)
@@ -2175,29 +2248,16 @@ class EnsemblePlan:
                         (e_old, px, py, pz, mxh, myh, mzh, fx_m, fy_m, fz_m),
                     )
 
-                post_kw_c: dict[str, Any] = {"box": box_c, "is_triclinic": is_triclinic} if _has_post_box else {}
                 mx, my, mz = _pallas_baoab_post_soa(
                     px, py, pz, mxh, myh, mzh, fx_m, fy_m, fz_m,
                     inv_n, n_act_pad, dt_b, w_mo, w_mh, interpret, soa_plan, f64_accumulators=f64_acc,
                     **post_kw_c,
                 )
-                if cmm_freq > 0 and cmm_m_real is not None and cmm_inv_m_tot is not None:
-                    def _rm_cmm(m_xyz: Any) -> Any:
-                        mx_i, my_i, mz_i = m_xyz[0].reshape(B, N), m_xyz[1].reshape(B, N), m_xyz[2].reshape(B, N)
-                        zero_s = jnp.asarray(0.0, dtype=state_dtype)
-                        vx_cm = jnp.sum(jnp.where(am_b, mx_i, zero_s), axis=1, keepdims=True) * cmm_inv_m_tot
-                        vy_cm = jnp.sum(jnp.where(am_b, my_i, zero_s), axis=1, keepdims=True) * cmm_inv_m_tot
-                        vz_cm = jnp.sum(jnp.where(am_b, mz_i, zero_s), axis=1, keepdims=True) * cmm_inv_m_tot
-                        return (
-                            jnp.where(am_b, mx_i - cmm_m_real * vx_cm, zero_s).reshape(B * N),
-                            jnp.where(am_b, my_i - cmm_m_real * vy_cm, zero_s).reshape(B * N),
-                            jnp.where(am_b, mz_i - cmm_m_real * vz_cm, zero_s).reshape(B * N),
-                        )
-
+                if has_cmm:
                     if cmm_freq == 1:
                         mx, my, mz = _rm_cmm((mx, my, mz))
                     else:
-                        do_cmm = (step_next // jnp.int32(cmm_freq)) > (step_i // jnp.int32(cmm_freq))
+                        do_cmm = (step_next % jnp.int32(cmm_freq)) == jnp.int32(0)
                         mx, my, mz = jax.lax.cond(do_cmm, _rm_cmm, lambda m_xyz: m_xyz, (mx, my, mz))
 
                 if press_atm is not None:
@@ -2370,6 +2430,12 @@ class EnsemblePlan:
         B = len(bundles)
         knobs = self._current_v35_knobs()
         prec = str(knobs.get("precision") or "").strip().lower()
+        eff_prec = prec if prec else (
+            "mixed" if bundles[0].positions.dtype == jnp.float64 else "single"
+        )
+        validate_precision_accumulator_mode(
+            eff_prec, os.environ.get("PROLIX_BAOAB_ACCUMULATOR", "auto")
+        )
         if prec in ("mixed", "double") and not bool(jax.config.read("jax_enable_x64")):
             jax.config.update("jax_enable_x64", True)
 
@@ -2507,6 +2573,12 @@ class EnsemblePlan:
         N = int(integration_prefix) if integration_prefix is not None else int(bundles[0].positions.shape[0])
         knobs = self._current_v35_knobs()
         prec = str(knobs.get("precision") or "").strip().lower()
+        eff_prec = prec if prec else (
+            "mixed" if bundles[0].positions.dtype == jnp.float64 else "single"
+        )
+        validate_precision_accumulator_mode(
+            eff_prec, os.environ.get("PROLIX_BAOAB_ACCUMULATOR", "auto")
+        )
         state_dtype: Any = (
             jnp.float64
             if prec in ("mixed", "double")
@@ -2934,6 +3006,12 @@ class EnsemblePlan:
         B = len(bundles)
         knobs = self._current_v35_knobs()
         prec = str(knobs.get("precision") or "").strip().lower()
+        eff_prec = prec if prec else (
+            "mixed" if bundles[0].positions.dtype == jnp.float64 else "single"
+        )
+        validate_precision_accumulator_mode(
+            eff_prec, os.environ.get("PROLIX_BAOAB_ACCUMULATOR", "auto")
+        )
         if prec in ("mixed", "double") and not bool(jax.config.read("jax_enable_x64")):
             jax.config.update("jax_enable_x64", True)
 
@@ -3280,7 +3358,7 @@ class EnsemblePlan:
         run_mode: RunMode = "trajectory",
         save_every: int | None = None,
         use_neighbor_list: bool | None = None,
-        nl_update_every: int = 20,
+        nl_update_every: int | None = None,
         use_flash_forces: bool | None = None,
         nonbonded: Any = None,
         use_pallas: bool | None = None,
@@ -3420,7 +3498,24 @@ class EnsemblePlan:
                 use_neighbor_list = True
                 use_flash_forces = False
 
-        cutoff0 = _cached_bundle_cutoff(self.bundles[0], 9.0)
+        eff_nl_update_every = (
+            int(nl_update_every)
+            if nl_update_every is not None
+            else (
+                int(self.knob_surface.pallas.nl_update_every)
+                if (
+                    self.knob_surface is not None
+                    and self.knob_surface.pallas.nl_update_every is not None
+                )
+                else 20
+            )
+        )
+        ks_nb_run = self.knob_surface.nonbonded if self.knob_surface is not None else None
+        cutoff0 = (
+            float(ks_nb_run.cutoff_angstrom)
+            if (ks_nb_run is not None and ks_nb_run.cutoff_angstrom is not None)
+            else _cached_bundle_cutoff(self.bundles[0], 9.0)
+        )
         if nonbonded is None:
             use_neighbor_list, use_flash_forces = self._resolve_nonbonded_defaults(
                 run_mode, use_neighbor_list, use_flash_forces
@@ -3429,7 +3524,7 @@ class EnsemblePlan:
                 engine_nl=bool(use_neighbor_list),
                 engine_flash=bool(use_flash_forces),
                 cutoff=cutoff0,
-                nl_update_every=nl_update_every,
+                nl_update_every=eff_nl_update_every,
                 nonbonded=None,
                 used_legacy_flags=False,
             )
@@ -3438,14 +3533,14 @@ class EnsemblePlan:
                 engine_nl=False,
                 engine_flash=False,
                 cutoff=cutoff0,
-                nl_update_every=nl_update_every,
+                nl_update_every=eff_nl_update_every,
                 nonbonded=nonbonded,
                 used_legacy_flags=used_legacy,
             )
             use_neighbor_list, use_flash_forces = engine_flags(nb_cfg)
             nlc = nb_cfg.neighbor_list
             if nlc is not None and nlc.nl_update_every is not None:
-                nl_update_every = int(nlc.nl_update_every)
+                eff_nl_update_every = int(nlc.nl_update_every)
 
         if use_neighbor_list and run_mode != "inference":
             raise ValueError(
@@ -4645,6 +4740,12 @@ class EnsemblePlan:
 
         knobs = self._current_v35_knobs()
         prec = str(knobs.get("precision") or "").strip().lower()
+        eff_prec = prec if prec else (
+            "mixed" if bundle.positions.dtype == jnp.float64 else "single"
+        )
+        validate_precision_accumulator_mode(
+            eff_prec, os.environ.get("PROLIX_BAOAB_ACCUMULATOR", "auto")
+        )
         if prec in ("mixed", "double"):
             if not bool(jax.config.read("jax_enable_x64")):
                 jax.config.update("jax_enable_x64", True)
@@ -4713,8 +4814,6 @@ class EnsemblePlan:
         # _make_settle_compatible_force_fn/make_force_fn_like_canonicalize),
         # so no other change is needed here for the integrator itself to
         # skip the dense-energy autodiff pass.
-        import os
-
         _has_ad_tracer = any(
             isinstance(x, jax_ad.JVPTracer)
             for x in (
@@ -4991,6 +5090,12 @@ class EnsemblePlan:
 
         knobs = self._current_v35_knobs()
         prec = str(knobs.get("precision") or "").strip().lower()
+        eff_prec = prec if prec else (
+            "mixed" if bundle.positions.dtype == jnp.float64 else "single"
+        )
+        validate_precision_accumulator_mode(
+            eff_prec, os.environ.get("PROLIX_BAOAB_ACCUMULATOR", "auto")
+        )
         if prec in ("mixed", "double"):
             if not bool(jax.config.read("jax_enable_x64")):
                 jax.config.update("jax_enable_x64", True)
@@ -5128,7 +5233,6 @@ class EnsemblePlan:
     ) -> Trajectory:
         """Carry-only MD via while_loop; Trajectory holds final frame only."""
         import dataclasses
-        import os
 
         import jax
         import jax.numpy as jnp

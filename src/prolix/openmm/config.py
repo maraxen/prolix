@@ -64,13 +64,6 @@ MinimizerBackendType = Literal["lbfgs", "fire", "openmm_cpu"]
 LjCombiningRuleType = Literal["lorentz_berthelot", "geometric"]
 
 
-class _DefaultFloat(float):
-    """Marker subclass for default float parameters, allowing distinction between default and explicit values."""
-
-
-DEFAULT_PME_GRID_SPACING = _DefaultFloat(1.0)
-
-
 @dataclass(frozen=True)
 class ProlixOpenMMConfig:
     """Configuration for Prolix OpenMM Context, Simulation, and Rollout runtime.
@@ -89,8 +82,8 @@ class ProlixOpenMMConfig:
     nonbonded_engine: NonbondedEngineType = "auto"
 
     # --- Pallas Kernels ---
-    use_pallas: bool = False
-    use_pallas_pme: bool = False
+    use_pallas: bool | None = None
+    use_pallas_pme: bool | None = None
     pallas_interpret: bool = False
     nb_k_splits: int | None = None
     tp_group: int | None = None
@@ -100,12 +93,12 @@ class ProlixOpenMMConfig:
     device_index: str | None = None
 
     # --- PME & LJ Parameters (Lengths in Å) ---
-    pme_grid_spacing: float = DEFAULT_PME_GRID_SPACING
+    pme_grid_spacing: float | None = None
     pme_order: int = 4
     ewald_error_tolerance: float = 5e-4
-    lj_switch_width: float = 1.5
+    lj_switch_width: float = 0.0
     use_dispersion_correction: bool = True
-    lj_combining_rule: LjCombiningRuleType = "lorentz_berthelot"
+    lj_combining_rule: LjCombiningRuleType | None = None
     exceptions_use_pbc: bool = False
     dispersion_follows_parameters: bool = True
     use_lj_pme: bool = False
@@ -171,6 +164,16 @@ class ProlixOpenMMConfig:
                 f"Allowed: {valid_nb_engines}."
             )
 
+        # Pallas flags validation
+        if self.use_pallas is not None and not isinstance(self.use_pallas, bool):
+            raise ValueError(
+                f"use_pallas must be a boolean or None, got {self.use_pallas!r}."
+            )
+        if self.use_pallas_pme is not None and not isinstance(self.use_pallas_pme, bool):
+            raise ValueError(
+                f"use_pallas_pme must be a boolean or None, got {self.use_pallas_pme!r}."
+            )
+
         # Pallas v3.5 kernel split / tile-pair group validation
         if self.nb_k_splits is not None and (
             isinstance(self.nb_k_splits, bool)
@@ -190,8 +193,9 @@ class ProlixOpenMMConfig:
             )
 
         # PME & LJ validation
-        if (
-            not isinstance(self.pme_grid_spacing, (int, float))
+        if self.pme_grid_spacing is not None and (
+            isinstance(self.pme_grid_spacing, bool)
+            or not isinstance(self.pme_grid_spacing, (int, float))
             or not math.isfinite(self.pme_grid_spacing)
             or self.pme_grid_spacing <= 0.0
         ):
@@ -218,10 +222,13 @@ class ProlixOpenMMConfig:
             raise ValueError(
                 f"lj_switch_width must be non-negative and finite, got {self.lj_switch_width} Å."
             )
-        if self.lj_combining_rule not in ("lorentz_berthelot", "geometric"):
+        if self.lj_combining_rule is not None and self.lj_combining_rule not in (
+            "lorentz_berthelot",
+            "geometric",
+        ):
             raise ValueError(
                 f"Invalid lj_combining_rule: {self.lj_combining_rule!r}. "
-                "Allowed: 'lorentz_berthelot', 'geometric'."
+                "Allowed: 'lorentz_berthelot', 'geometric', or None."
             )
         if not isinstance(self.exceptions_use_pbc, bool):
             raise ValueError(
@@ -386,6 +393,17 @@ def _parse_bool(val: Any, key: str) -> bool:
     raise ValueError(f"Invalid boolean value for property {key!r}: {val!r}")
 
 
+def _parse_opt_bool(val: Any, key: str) -> bool | None:
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return val
+    s = str(val).strip().lower()
+    if s in ("none", "null", "auto", ""):
+        return None
+    return _parse_bool(val, key)
+
+
 def _parse_int(val: Any, key: str) -> int:
     if isinstance(val, int) and not isinstance(val, bool):
         return val
@@ -421,6 +439,14 @@ def _parse_float(val: Any, key: str) -> float:
     return f
 
 
+def _parse_opt_float(val: Any, key: str) -> float | None:
+    if val is None:
+        return None
+    if isinstance(val, str) and val.strip().lower() in ("none", "null", "auto", ""):
+        return None
+    return _parse_float(val, key)
+
+
 def _parse_str(val: Any, key: str) -> str:
     return str(val).strip().lower()
 
@@ -444,12 +470,21 @@ def _parse_combining_rule(val: Any, _key: str) -> str:
     return s
 
 
+def _parse_opt_combining_rule(val: Any, key: str) -> str | None:
+    if val is None:
+        return None
+    s = str(val).strip().lower()
+    if s in ("none", "null", "auto", ""):
+        return None
+    return _parse_combining_rule(val, key)
+
+
 # Parsers per field
 _FIELD_PARSERS: dict[str, Any] = {
     "precision": _parse_str,
     "nonbonded_engine": _parse_str,
-    "use_pallas": _parse_bool,
-    "use_pallas_pme": _parse_bool,
+    "use_pallas": _parse_opt_bool,
+    "use_pallas_pme": _parse_opt_bool,
     "pallas_interpret": _parse_bool,
     "nb_k_splits": _parse_opt_int,
     "tp_group": _parse_opt_int,
@@ -457,12 +492,12 @@ _FIELD_PARSERS: dict[str, Any] = {
     "deterministic_forces": _parse_bool,
     "disable_pme_stream": _parse_bool,
     "device_index": _parse_opt_str,
-    "pme_grid_spacing": _parse_float,
+    "pme_grid_spacing": _parse_opt_float,
     "pme_order": _parse_int,
     "ewald_error_tolerance": _parse_float,
     "lj_switch_width": _parse_float,
     "use_dispersion_correction": _parse_bool,
-    "lj_combining_rule": _parse_combining_rule,
+    "lj_combining_rule": _parse_opt_combining_rule,
     "exceptions_use_pbc": _parse_bool,
     "dispersion_follows_parameters": _parse_bool,
     "use_lj_pme": _parse_bool,

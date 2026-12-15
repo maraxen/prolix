@@ -331,7 +331,7 @@ def _coulomb_energy_masked(
         if pme_alpha > 0.0:
             from jax.scipy.special import erfc
             e_pair = e_pair * erfc(pme_alpha * dist_safe)
-        if method == "cutoff" and cutoff is not None and cutoff > 0.0:
+        if method in ("cutoff", "pme", "ewald") and cutoff is not None and cutoff > 0.0:
             e_pair = jnp.where(dist < float(cutoff), e_pair, 0.0)
     
     n = len(charges)
