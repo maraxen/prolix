@@ -11,6 +11,39 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  fast-gates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Check no orphan gitlinks
+        if: ${{ !cancelled() }}
+        run: |
+          python3 scripts/ci/check_no_orphan_gitlinks.py
+
+      - name: Import graph architecture gate
+        if: ${{ !cancelled() }}
+        run: |
+          python3 scripts/ci/import_graph.py --package src/prolix
+
+      - name: REGRESSION_EXPLICIT_PME docs export is in sync
+        if: ${{ !cancelled() }}
+        run: |
+          python3 scripts/export_regression_pme.py --check
+
+      - name: KnobSurface U1/U5 static governance
+        if: ${{ !cancelled() }}
+        run: |
+          python3 tests/governance/test_knob_superset_parity.py
+
+      - name: Pytest shard partition check (12 shards)
+        if: ${{ !cancelled() }}
+        run: |
+          python3 scripts/ci/run_pytest_shard.py --dry-run --shard 1 --total-shards 12
+
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -80,12 +113,12 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         python-version: ['3.13']
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
 
     steps:
       - uses: actions/checkout@v4
@@ -107,17 +140,15 @@ jobs:
         run: |
           uv run --extra dev --extra agent python scripts/ci/check_xtrax_pin.py
 
-      - name: REGRESSION_EXPLICIT_PME docs export is in sync
-        if: ${{ !cancelled() && matrix.shard == 1 }}
-        run: |
-          uv run --extra dev --extra agent python scripts/export_regression_pme.py --check
-
       # Skip slow, integration (OpenMM-dependent), and dynamics tests in CI;
-      # override pyproject.toml's --json-report addopts and shard across 6 VMs.
-      - name: Run tests (shard ${{ matrix.shard }}/6)
+      # override pyproject.toml's --json-report addopts and shard across 12 VMs
+      # using duration-weighted LPT (scripts/ci/test_timings.json).
+      - name: Run tests (shard ${{ matrix.shard }}/12)
         if: ${{ !cancelled() }}
+        env:
+          PROLIX_CI_CLEAR_JAX_CACHES: "1"
         run: |
           uv run --extra dev --extra agent python scripts/ci/run_pytest_shard.py \
             --shard "${{ matrix.shard }}" \
-            --total-shards 6 \
-            -- -m "not (slow or integration or dynamics)" -v -rs -o addopts=
+            --total-shards 12 \
+            -- -m "not (slow or integration or dynamics)" -v -rs --durations=20 -o addopts=
