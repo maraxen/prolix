@@ -2483,7 +2483,8 @@ class ProlixBatchSimulation:
         npt_or_rf_unsupported_on_plan = bool(
             (self._pressure_atm is not None or self._is_reaction_field)
             and (
-                self.config.lj_combining_rule != "lorentz_berthelot"
+                self.config.lj_combining_rule not in (None, "lorentz_berthelot")
+                or any(cs.lj_combining_rule != "lorentz_berthelot" for cs in self._converted_systems)
                 or self.config.nonbonded_engine in ("dense", "flash", "neighbor_list")
             )
         )

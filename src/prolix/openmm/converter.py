@@ -1575,7 +1575,11 @@ def from_openmm_system(
     explicit_lj_pme_alpha: float | None = None
     lj_pme_grid_dims: tuple[int, int, int] | None = None
     exceptions_use_pbc = bool(config.exceptions_use_pbc)
-    lj_combining_rule = str(config.lj_combining_rule)
+    lj_combining_rule = (
+        str(config.lj_combining_rule)
+        if config.lj_combining_rule is not None
+        else "lorentz_berthelot"
+    )
     dispersion_follows_parameters = bool(config.dispersion_follows_parameters)
     nonbonded_offsets: NonbondedParameterOffsets | None = None
 

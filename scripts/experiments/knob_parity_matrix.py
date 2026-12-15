@@ -101,7 +101,8 @@ def _compute_reference_energy_from_lowered(cfg: dict[str, Any]) -> float:
     box = np.array([25.0, 25.0, 25.0], dtype=np.float32)
     disp_fn, _ = space.periodic(jnp.asarray(box))
 
-    rc = float(cfg.get("cutoff_angstrom", 9.0))
+    raw_rc = cfg.get("cutoff_angstrom")
+    rc = float(raw_rc) if raw_rc is not None else 9.0
     eps_rf = float(cfg.get("reaction_field_dielectric", 78.3))
     coulomb = float(cfg.get("coulomb_constant", 332.0637))
     sys_rf = cast(
@@ -182,7 +183,8 @@ def _compute_reference_energy_from_lowered(cfg: dict[str, Any]) -> float:
             beta_nm=float(cfg.get("plumed_min_beta_nm", 20.0)),
         )
     )
-    comb_rule = str(cfg.get("lj_combining_rule", "lorentz_berthelot"))
+    raw_comb = cfg.get("lj_combining_rule")
+    comb_rule = str(raw_comb) if raw_comb is not None else "lorentz_berthelot"
     sig1, sig2 = 2.0, 4.0
     sig_pair = math.sqrt(sig1 * sig2) if comb_rule == "geometric" else 0.5 * (sig1 + sig2)
     exc_pbc = bool(cfg.get("exceptions_use_pbc", False))

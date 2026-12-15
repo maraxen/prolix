@@ -1577,11 +1577,16 @@ class EnsemblePlan:
             if ks_nb is not None
             else None
         )
+        bundle_comb_raw = getattr(bundles[0], "lj_combining_rule", None)
         comb_rule = (
             str(
                 ks_comb_raw
                 if ks_comb_raw is not None
-                else getattr(bundles[0], "lj_combining_rule", "lorentz_berthelot")
+                else (
+                    bundle_comb_raw
+                    if bundle_comb_raw is not None
+                    else "lorentz_berthelot"
+                )
             )
             .strip()
             .lower()
@@ -2113,19 +2118,32 @@ class EnsemblePlan:
                 step_next = step_i + k_cur
                 inv_n = _inv_for_n(tp_c.inv_perm)
                 post_kw_c: dict[str, Any] = {"box": box_c, "is_triclinic": is_triclinic} if _has_post_box else {}
-                has_cmm = cmm_freq > 0 and cmm_m_real is not None and cmm_inv_m_tot is not None
+                cmm_m_arr = cmm_m_real
+                cmm_inv_arr = cmm_inv_m_tot
+                has_cmm = cmm_freq > 0 and cmm_m_arr is not None and cmm_inv_arr is not None
+                need_inner_cmm = has_cmm and (
+                    cmm_freq == 1 or press_atm is not None or (cmm_freq % chunk_k != 0)
+                )
 
-                def _rm_cmm(m_xyz: Any) -> Any:
-                    mx_i, my_i, mz_i = m_xyz[0].reshape(B, N), m_xyz[1].reshape(B, N), m_xyz[2].reshape(B, N)
-                    zero_s = jnp.asarray(0.0, dtype=state_dtype)
-                    vx_cm = jnp.sum(jnp.where(am_b, mx_i, zero_s), axis=1, keepdims=True) * cmm_inv_m_tot
-                    vy_cm = jnp.sum(jnp.where(am_b, my_i, zero_s), axis=1, keepdims=True) * cmm_inv_m_tot
-                    vz_cm = jnp.sum(jnp.where(am_b, mz_i, zero_s), axis=1, keepdims=True) * cmm_inv_m_tot
-                    return (
-                        jnp.where(am_b, mx_i - cmm_m_real * vx_cm, zero_s).reshape(B * N),
-                        jnp.where(am_b, my_i - cmm_m_real * vy_cm, zero_s).reshape(B * N),
-                        jnp.where(am_b, mz_i - cmm_m_real * vz_cm, zero_s).reshape(B * N),
-                    )
+                if cmm_freq > 0 and cmm_m_arr is not None and cmm_inv_arr is not None:
+                    def _rm_cmm(
+                        m_xyz: Any,
+                        _cmm_m: Any = cmm_m_arr,
+                        _cmm_inv: Any = cmm_inv_arr,
+                    ) -> Any:
+                        mx_i, my_i, mz_i = m_xyz[0].reshape(B, N), m_xyz[1].reshape(B, N), m_xyz[2].reshape(B, N)
+                        zero_s = jnp.asarray(0.0, dtype=state_dtype)
+                        vx_cm = jnp.sum(jnp.where(am_b, mx_i, zero_s), axis=1, keepdims=True) * _cmm_inv
+                        vy_cm = jnp.sum(jnp.where(am_b, my_i, zero_s), axis=1, keepdims=True) * _cmm_inv
+                        vz_cm = jnp.sum(jnp.where(am_b, mz_i, zero_s), axis=1, keepdims=True) * _cmm_inv
+                        return (
+                            jnp.where(am_b, mx_i - _cmm_m * vx_cm, zero_s).reshape(B * N),
+                            jnp.where(am_b, my_i - _cmm_m * vy_cm, zero_s).reshape(B * N),
+                            jnp.where(am_b, mz_i - _cmm_m * vz_cm, zero_s).reshape(B * N),
+                        )
+                else:
+                    def _rm_cmm(m_xyz: Any) -> Any:
+                        return m_xyz
 
                 def _pre_step_with_optional_cmm(
                     step_done_idx: Any,
@@ -2173,7 +2191,7 @@ class EnsemblePlan:
                         )
 
                     state_tuple = (px_s, py_s, pz_s, mxh_s, myh_s, mzh_s, fx_s, fy_s, fz_s, seeds_s)
-                    if not has_cmm:
+                    if not need_inner_cmm:
                         return _fused_no_cmm(state_tuple)
                     if cmm_freq == 1:
                         return _unfused_with_cmm(state_tuple)
@@ -3254,7 +3272,12 @@ class EnsemblePlan:
         eff_ks = knob_surface
         if eff_ks is None and first_conv is not None:
             conv_nb_method = str(getattr(first_conv, "nonbonded_method", "pme")).strip().lower()
-            conv_comb = str(getattr(first_conv, "lj_combining_rule", "lorentz_berthelot")).strip().lower()
+            raw_conv_comb = getattr(first_conv, "lj_combining_rule", None)
+            conv_comb = (
+                str(raw_conv_comb if raw_conv_comb is not None else "lorentz_berthelot")
+                .strip()
+                .lower()
+            )
             conv_exc_pbc = bool(getattr(first_conv, "exceptions_use_pbc", False))
             conv_sw_width = float(getattr(first_conv, "lj_switch_width", 0.0))
             conv_disp_corr = bool(getattr(first_conv, "use_dispersion_correction", True))
@@ -3498,19 +3521,20 @@ class EnsemblePlan:
                 use_neighbor_list = True
                 use_flash_forces = False
 
+        ks_run = getattr(self, "knob_surface", None)
         eff_nl_update_every = (
             int(nl_update_every)
             if nl_update_every is not None
             else (
-                int(self.knob_surface.pallas.nl_update_every)
+                int(ks_run.pallas.nl_update_every)
                 if (
-                    self.knob_surface is not None
-                    and self.knob_surface.pallas.nl_update_every is not None
+                    ks_run is not None
+                    and ks_run.pallas.nl_update_every is not None
                 )
                 else 20
             )
         )
-        ks_nb_run = self.knob_surface.nonbonded if self.knob_surface is not None else None
+        ks_nb_run = ks_run.nonbonded if ks_run is not None else None
         cutoff0 = (
             float(ks_nb_run.cutoff_angstrom)
             if (ks_nb_run is not None and ks_nb_run.cutoff_angstrom is not None)
@@ -3573,7 +3597,7 @@ class EnsemblePlan:
                     gamma=gamma,
                     save_every=save_every,
                     use_neighbor_list=use_neighbor_list,
-                    nl_update_every=nl_update_every,
+                    nl_update_every=eff_nl_update_every,
                     use_flash_forces=use_flash_forces,
                     nb_cfg=nb_cfg,
                     use_pallas=eff_use_pallas,

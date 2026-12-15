@@ -5058,7 +5058,7 @@ class ProlixContext:
         self._lj_combining_rule = (
             str(self._config.lj_combining_rule)
             if self._config.lj_combining_rule is not None
-            else str(self._converted_system.lj_combining_rule)
+            else str(self._converted_system.lj_combining_rule or "lorentz_berthelot")
         )
         self._exceptions_use_pbc = bool(
             self._converted_system.exceptions_use_pbc or self._config.exceptions_use_pbc
@@ -7863,7 +7863,7 @@ class ProlixContext:
         self._lj_combining_rule = (
             str(self._config.lj_combining_rule)
             if self._config.lj_combining_rule is not None
-            else str(self._converted_system.lj_combining_rule)
+            else str(self._converted_system.lj_combining_rule or "lorentz_berthelot")
         )
         self._exceptions_use_pbc = bool(
             self._converted_system.exceptions_use_pbc or self._config.exceptions_use_pbc

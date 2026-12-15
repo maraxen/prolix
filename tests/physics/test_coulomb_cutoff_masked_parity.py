@@ -17,7 +17,7 @@ from prolix.physics.pallas_tile_pairs import pallas_morton_tile_pairs_energy
 @pytest.fixture(autouse=True, scope="module")
 def _scoped_x64():
     """Enable JAX float64 within this module and restore prior state on exit."""
-    prev = jax.config.jax_enable_x64
+    prev = bool(jax.config.read("jax_enable_x64"))
     jax.config.update("jax_enable_x64", True)
     try:
         yield
