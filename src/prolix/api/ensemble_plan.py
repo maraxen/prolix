@@ -2647,7 +2647,20 @@ class EnsemblePlan:
                 jnp.stack(refs, axis=0),
             )
 
-        def _bonded_one(pos_1: Any, sb_1: Any, bx_1: Any) -> Any:
+        imp_harm_flags = [
+            bool(
+                (
+                    getattr(b, "improper_params", None) is not None
+                    and b.improper_params.shape[-1] == 2
+                )
+                or not bool(np.asarray(getattr(b, "improper_is_periodic", True)))
+            )
+            for b in bundles
+        ]
+        uniform_imp_harm = len(set(imp_harm_flags)) <= 1
+        static_imp_harm = bool(imp_harm_flags[0]) if imp_harm_flags else False
+
+        def _bonded_one(pos_1: Any, sb_1: Any, bx_1: Any, *, imp_harm: bool) -> Any:
             dp_1 = sb_1.dihedral_params
             flat_d = dp_1.reshape(-1, dp_1.shape[-1]) if dp_1.ndim == 3 else dp_1[..., :3]
             ip_1 = sb_1.improper_params
@@ -2674,9 +2687,7 @@ class EnsemblePlan:
                 impropers=sb_1.improper_idx,
                 improper_params=flat_i,
                 improper_mask=sb_1.improper_mask,
-                improper_is_harmonic=bool(
-                    flat_i.shape[-1] == 2 or not bool(getattr(sb_1, "improper_is_periodic", True))
-                ),
+                improper_is_harmonic=bool(flat_i.shape[-1] == 2 or imp_harm),
                 exception_pairs=sb_1.exception_pairs,
                 exception_sigmas=sb_1.exception_sigmas,
                 exception_epsilons=sb_1.exception_epsilons,
@@ -2703,7 +2714,23 @@ class EnsemblePlan:
             perm_c, inv_c, tp_c, ef_c, e14_c, qm_c, sm_c, em_c, mm_c, _ref_c = tp_tuple
             pos_f32 = pos_cur_b.astype(jnp.float32)
             bx_f32 = box_cur_b.astype(jnp.float32)
-            f_bond = jax.vmap(_bonded_one)(pos_f32, stacked_bun, bx_f32)
+            if uniform_imp_harm:
+                f_bond = jax.vmap(
+                    lambda p, sb, bx: _bonded_one(p, sb, bx, imp_harm=static_imp_harm)
+                )(pos_f32, stacked_bun, bx_f32)
+            else:
+                f_bond = jnp.stack(
+                    [
+                        _bonded_one(
+                            pos_f32[i],
+                            jax.tree_util.tree_map(lambda x: x[i], stacked_bun),
+                            bx_f32[i],
+                            imp_harm=imp_harm_flags[i],
+                        )
+                        for i in range(B)
+                    ],
+                    axis=0,
+                )
             pos_pad = jnp.pad(pos_f32, ((0, 0), (0, pad_tail), (0, 0))) if pad_tail > 0 else pos_f32
             pos_m = jnp.take_along_axis(pos_pad, perm_c[:, :, None], axis=1)
             _, f_dir_m = pallas_nonbonded_tile_pairs_ragged(

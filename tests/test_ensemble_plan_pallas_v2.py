@@ -883,10 +883,6 @@ def test_single_bundle_inference_runner_cache_no_retrace(monkeypatch):
                 )
                 if patch_row_nl:
                     mp.setattr(nl_mod, "make_neighbor_list_fn", spy_make_nl)
-                if use_pallas_flag:
-                    import sys
-
-                    sys.modules.pop("prolix.physics.pme_pallas", None)
                 _SINGLE_INFERENCE_CACHE.clear()
                 _JITTED_WHILE_CACHE.clear()
                 alloc_before = alloc_calls["n"]
@@ -1596,10 +1592,34 @@ def test_pallas_v25_spme_active_ad_charge_gradient_gating(monkeypatch):
     seen_compute_dq: list[bool] = []
     orig_gather_batch = pme_pallas._gather_pallas_batch
 
-    def spy_gather_batch(B, in_batched, positions, charges, atom_mask, box_size, theta_norm, gdims, interpret, compute_dq=True):
+    def spy_gather_batch(
+        B,
+        in_batched,
+        positions,
+        charges,
+        atom_mask,
+        box_size,
+        theta_norm,
+        gdims,
+        interpret,
+        compute_dq=True,
+        *args,
+        **kwargs,
+    ):
         seen_compute_dq.append(bool(compute_dq))
         return orig_gather_batch(
-            B, in_batched, positions, charges, atom_mask, box_size, theta_norm, gdims, interpret, compute_dq=compute_dq
+            B,
+            in_batched,
+            positions,
+            charges,
+            atom_mask,
+            box_size,
+            theta_norm,
+            gdims,
+            interpret,
+            compute_dq=compute_dq,
+            *args,
+            **kwargs,
         )
 
     monkeypatch.setattr(pme_pallas, "_gather_pallas_batch", spy_gather_batch)
