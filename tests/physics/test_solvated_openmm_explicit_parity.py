@@ -14,7 +14,15 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-jax.config.update("jax_enable_x64", True)
+@pytest.fixture(scope="module", autouse=True)
+def _enable_x64():
+    """Enable float64 for this test module without leaking global JAX state."""
+    prev = bool(jax.config.read("jax_enable_x64"))
+    jax.config.update("jax_enable_x64", True)
+    try:
+        yield
+    finally:
+        jax.config.update("jax_enable_x64", prev)
 
 try:
   import openmm

@@ -606,9 +606,11 @@ def _improper_forces_harmonic(
         b1s = jax.vmap(displacement_fn)(pos[k_idxs], pos[j_idxs])
         b2s = jax.vmap(displacement_fn)(pos[l_idxs], pos[k_idxs])
 
-        # epsilon must match compute_dihedral_angles in bonded.py to keep this
-        # analytical path's gradient bit-equivalent to the reference energy's gradient
-        b1_norms = jnp.linalg.norm(b1s, axis=-1, keepdims=True) + 1e-8
+        # epsilon and degenerate guard must match compute_dihedral_angles in bonded.py
+        # to keep this analytical path's gradient bit-equivalent to the reference energy's gradient
+        b1_norms = jnp.sqrt(
+            jnp.sum(b1s**2, axis=-1, keepdims=True) + jnp.asarray(1e-12, dtype=pos.dtype)
+        )
         b1_units = b1s / b1_norms
 
         vs = b0s - jnp.sum(b0s * b1_units, axis=-1, keepdims=True) * b1_units
@@ -618,7 +620,10 @@ def _improper_forces_harmonic(
         ys = jnp.sum(jnp.cross(b1_units, vs) * ws, axis=-1)
 
         # Dihedral angles using bonded convention
-        phis = jnp.arctan2(ys, xs)
+        is_deg = (xs * xs + ys * ys) < 1e-20
+        safe_xs = jnp.where(is_deg, jnp.ones_like(xs), xs)
+        safe_ys = jnp.where(is_deg, jnp.zeros_like(ys), ys)
+        phis = jnp.where(is_deg, jnp.zeros_like(xs), jnp.arctan2(safe_ys, safe_xs))
 
         # Harmonic improper energy
         # params shape: (N_improper, N_terms, 2) with [k, phi0]

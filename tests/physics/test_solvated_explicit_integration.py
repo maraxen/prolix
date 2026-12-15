@@ -26,7 +26,15 @@ from prolix.physics import pbc
 from prolix.physics.solvation import solvate_protein
 from prolix.physics.water_models import WaterModelType
 
-jax.config.update("jax_enable_x64", True)
+@pytest.fixture(scope="module", autouse=True)
+def _enable_x64():
+    """Enable float64 for this test module without leaking global JAX state."""
+    prev = bool(jax.config.read("jax_enable_x64"))
+    jax.config.update("jax_enable_x64", True)
+    try:
+        yield
+    finally:
+        jax.config.update("jax_enable_x64", prev)
 
 _DATA_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = _DATA_ROOT / "data" / "pdb"

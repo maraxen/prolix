@@ -68,13 +68,17 @@ def dtype_mode(request):
     yield dtype
     jax.config.update("jax_enable_x64", x64_before)
 
-@pytest.fixture(scope="session", autouse=True)
+@pytest.fixture(scope="package", autouse=True)
 def _enable_x64_for_physics_tests():
-    """Session-scoped fixture to enable x64 precision for physics tests.
+    """Package-scoped fixture to enable x64 precision for physics tests.
 
     This allows all fixtures and tests in this package to use float64 without
-    per-function configuration. Avoids repetition of jax.config.update() calls.
+    per-function configuration and restores the prior setting when leaving the
+    package so x64 state does not leak to other test packages.
     """
+    prev = bool(jax.config.read("jax_enable_x64"))
     jax.config.update("jax_enable_x64", True)
-    yield
-    jax.config.update("jax_enable_x64", False)
+    try:
+        yield
+    finally:
+        jax.config.update("jax_enable_x64", prev)
