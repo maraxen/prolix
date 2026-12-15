@@ -2795,7 +2795,7 @@ class EnsemblePlan:
                     [
                         _bonded_one(
                             pos_f32[i],
-                            jax.tree_util.tree_map(lambda x: x[i], stacked_bun),
+                            jax.tree_util.tree_map(lambda x, _i=i: x[_i], stacked_bun),
                             bx_f32[i],
                             imp_harm=imp_harm_flags[i],
                         )
