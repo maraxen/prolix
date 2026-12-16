@@ -111,8 +111,11 @@ def test_openmm_config_new_knobs_and_fail_closed_contradictions() -> None:
             ProlixOpenMMConfig(**kwargs)
 
 
-def test_settle_and_ensemble_validation_helpers() -> None:
+def test_settle_and_ensemble_validation_helpers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Validate precision/accumulator and backend/engine helper contracts."""
+    monkeypatch.delenv("PROLIX_BAOAB_ACCUMULATOR", raising=False)
     validate_precision_accumulator_mode("single", "auto")
     validate_precision_accumulator_mode("single", "f32")
     validate_precision_accumulator_mode("mixed", "fltflt")
@@ -138,9 +141,12 @@ def test_settle_and_ensemble_validation_helpers() -> None:
     with pytest.raises(ValueError):
         _validate_ensemble_engine_and_backend("auto", "auto", "bad_acc")
 
-    assert _resolve_eff_accumulator_mode({"precision": "single", "accumulator_mode": "auto"}) == "f32"
-    assert _resolve_eff_accumulator_mode({"precision": "mixed", "accumulator_mode": "auto"}) == "f64"
+    assert _resolve_eff_accumulator_mode({"precision": "single", "accumulator_mode": "auto"}) == "auto"
+    assert _resolve_eff_accumulator_mode({"precision": "mixed", "accumulator_mode": "auto"}) == "auto"
     assert _resolve_eff_accumulator_mode({"precision": "mixed", "accumulator_mode": "fltflt"}) == "fltflt"
+    monkeypatch.setenv("PROLIX_BAOAB_ACCUMULATOR", "fltflt")
+    assert _resolve_eff_accumulator_mode({"precision": "mixed", "accumulator_mode": "auto"}) == "fltflt"
+    monkeypatch.delenv("PROLIX_BAOAB_ACCUMULATOR", raising=False)
 
 
 def test_ffi_gate_fail_closed_preconditions() -> None:
@@ -188,7 +194,7 @@ def test_converter_decoupled_cutoff_elec_validation_and_pme_alpha() -> None:
     )
     assert conv_decoupled.cutoff_elec == pytest.approx(8.0)
     assert conv_decoupled.nonbonded_cutoff == pytest.approx(10.0)
-    assert conv_decoupled.pme_alpha > conv_same.pme_alpha
+    assert float(conv_decoupled.bundle.pme_alpha) > float(conv_same.bundle.pme_alpha)
 
     with pytest.raises(ValueError, match="cutoff_elec_angstrom"):
         from_openmm_system(pme_sys, config=ProlixOpenMMConfig(cutoff_elec_angstrom=11.0))

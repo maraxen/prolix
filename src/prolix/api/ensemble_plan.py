@@ -200,6 +200,27 @@ def _validate_ensemble_engine_and_backend(
         raise ValueError(
             f"Invalid accumulator_mode={accumulator_mode!r}; allowed: {_VALID_ACCUMULATOR_MODES}."
         )
+    if bk == "cuda_ffi":
+        if nb not in ("auto", "morton_tile_pairs"):
+            raise ValueError(
+                f"backend='cuda_ffi' is incompatible with nonbonded_engine={nb!r}."
+            )
+        if acc == "fltflt":
+            raise ValueError(
+                "backend='cuda_ffi' is incompatible with accumulator_mode='fltflt'."
+            )
+    elif bk == "pallas" and nb in ("flash", "dense"):
+        raise ValueError(
+            f"backend='pallas' is incompatible with nonbonded_engine={nb!r}."
+        )
+    elif bk == "jax" and nb in (
+        "morton_tile_pairs",
+        "ragged_tile_pairs",
+        "gbsa_tile",
+    ):
+        raise ValueError(
+            f"backend='jax' is incompatible with nonbonded_engine={nb!r}."
+        )
     return nb, bk, acc
 
 
@@ -1221,6 +1242,13 @@ class EnsemblePlan(Generic[_TrajT_co]):
             else (ks_pallas.precision if ks_pallas is not None else None)
         )
         validate_precision_accumulator_mode(self.precision, self.accumulator_mode)
+        if (
+            self.backend in ("cuda_ffi", "pallas")
+            and str(self.precision or "").strip().lower() == "double"
+        ):
+            raise ValueError(
+                f"Incompatible backend={self.backend!r} with precision='double'."
+            )
         self.nb_k_splits = (
             int(nb_k_splits)
             if nb_k_splits is not None
@@ -3825,8 +3853,11 @@ class EnsemblePlan(Generic[_TrajT_co]):
         active_knobs["nonbonded_engine"] = eff_engine
         active_knobs["backend"] = eff_backend
         active_knobs["accumulator_mode"] = eff_acc_raw
+        pos0 = getattr(self.bundles[0], "positions", None)
         eff_prec_run = str(active_knobs.get("precision") or "").strip().lower() or (
-            "mixed" if self.bundles[0].positions.dtype == jnp.float64 else "single"
+            "mixed"
+            if (pos0 is not None and getattr(pos0, "dtype", None) == jnp.float64)
+            else "single"
         )
         eff_acc_run = _resolve_eff_accumulator_mode(active_knobs)
         validate_precision_accumulator_mode(eff_prec_run, eff_acc_run)

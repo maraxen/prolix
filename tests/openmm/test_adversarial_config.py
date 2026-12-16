@@ -123,6 +123,11 @@ class TestParsePlatformPropertiesFuzzing:
             "disable_cell_list": "false",
             "custom_force_mode": "lepton_only",
             "custom_nonbonded_chunk_size": "64",
+            "cutoff_elec_angstrom": "8.5",
+            "backend": "pallas",
+            "accumulator_mode": "auto",
+            "split_coulomb_only_tiles": "true",
+            "predictive_skin": "true",
             "integrator_scheme": "baoab",
             "thermostat_override": "andersen",
             "remove_com_motion": "false",
@@ -514,10 +519,10 @@ class TestProlixPlatformShimStress:
         assert plat.supportsKernels() is True
 
     def test_all_39_platform_property_defaults_and_mutation(self):
-        """Test getting and setting default values across all 44 properties."""
+        """Test getting and setting default values across all 49 properties."""
         plat = ProlixPlatform()
         names = plat.getPropertyNames()
-        assert len(names) == 44
+        assert len(names) == 49
 
         for name in names:
             # Case-insensitivity for property access

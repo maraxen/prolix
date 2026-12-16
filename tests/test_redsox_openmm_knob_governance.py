@@ -180,7 +180,7 @@ def test_openmm_platform_property_roundtrip() -> None:
         "DispersionFollowsParameters": "false",
         "UseLjPme": "true",
         "CutoffElecAngstrom": "9.0",
-        "Backend": "cuda_ffi",
+        "Backend": "pallas",
         "AccumulatorMode": "fltflt",
         "SplitCoulombOnlyTiles": "true",
         "PredictiveSkin": "true",
@@ -210,10 +210,14 @@ def test_openmm_platform_property_roundtrip() -> None:
     assert cfg.dispersion_follows_parameters is False
     assert cfg.use_lj_pme is True
     assert cfg.cutoff_elec_angstrom == 9.0
-    assert cfg.backend == "cuda_ffi"
+    assert cfg.backend == "pallas"
     assert cfg.accumulator_mode == "fltflt"
     assert cfg.split_coulomb_only_tiles is True
     assert cfg.predictive_skin is True
+
+    ffi_cfg = parse_platform_properties({"Backend": "cuda_ffi", "AccumulatorMode": "f32"})
+    assert ffi_cfg.backend == "cuda_ffi"
+    assert ffi_cfg.accumulator_mode == "f32"
 
     # Also verify CUDA/OpenCL & OpenMM PascalCase alias compatibility
     alias_cfg = parse_platform_properties(
