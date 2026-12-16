@@ -152,7 +152,7 @@ SUPERSET_ALIAS_MAP: dict[str, str] = {
     "use_neighbor_list": "nonbonded_method",
     "neighbor_update_interval_fs": "nl_update_every",
     "fire_neighbor_update_interval": "nl_update_every",
-    "skin": "cutoff_angstrom",
+    "skin": "skin_angstrom",
     "capacity_multiplier": "cutoff_angstrom",
     "disable_cell_list": "nonbonded_method",
     "flash_tile_size": "nonbonded_method",
@@ -258,7 +258,8 @@ SUPERSET_ALIAS_MAP: dict[str, str] = {
     "random_number_seed": "seed",
     "lj_switch_width": "switch_width_angstrom",
     "switching_distance": "switch_width_angstrom",
-    "nl_skin": "cutoff_angstrom",
+    "nl_skin": "skin_angstrom",
+    "Skin": "skin_angstrom",
     "nl_capacity_multiplier": "cutoff_angstrom",
     "pme_parameters": "pme_grid_dims",
     "barostat_mode": "barostat_method",
@@ -296,6 +297,13 @@ SUPERSET_ALIAS_MAP: dict[str, str] = {
     "ljpme_parameters": "use_lj_pme",
     "lj_pme": "use_lj_pme",
     "UseLjPme": "use_lj_pme",
+    "cutoff_elec": "cutoff_elec_angstrom",
+    "CutoffElec": "cutoff_elec_angstrom",
+    "CutoffElecAngstrom": "cutoff_elec_angstrom",
+    "Backend": "backend",
+    "AccumulatorMode": "accumulator_mode",
+    "SplitCoulombOnlyTiles": "split_coulomb_only_tiles",
+    "PredictiveSkin": "predictive_skin",
 }
 
 

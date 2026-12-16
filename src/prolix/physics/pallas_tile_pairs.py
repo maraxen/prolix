@@ -33,6 +33,7 @@ from prolix.ffi.nonbonded import (
     FLAG_UNIT_LAM,
     can_use_ffi_nonbonded,
     ffi_nonbonded_tile_pairs_fwd,
+    require_ffi_nonbonded,
 )
 from prolix.physics.optimization import _lj_switch_weight_and_deriv
 from prolix.physics.pallas_bonded import (
@@ -2596,6 +2597,7 @@ def _pallas_bonded_and_tile_pairs_soa(  # noqa: PLR0913
     electrostatic_splitting: str = "ewald",
     sig_eff_m_pre: jax.Array | None = None,
     sq_eps_m_pre: jax.Array | None = None,
+    backend: str = "auto",
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """MK-65/71 + v3.7/v3.8/v3.9: Morton 32x32 tile-pairs + 6 bonded CTA groups (ortho/triclinic, LB/geometric, SPME/Prolate/RF/LJ-PME, 2^20 det planes)."""
     comb_rule = _normalize_lj_combining_rule(lj_combining_rule)
@@ -3730,17 +3732,32 @@ def _pallas_bonded_and_tile_pairs_soa(  # noqa: PLR0913
     else:
         elec_mode = ELEC_MODE_COULOMB
 
-    use_ffi = can_use_ffi_nonbonded(
-        interpret=interpret,
-        in_export=in_exp,
-        det_f=det_f,
-        dtype=dtype,
-        is_triclinic=eff_tri,
-        unit_lam=unit_lam,
-        has_ljpme=has_ljpme,
-        lj_switch_width=float(lj_switch_width),
-        elec_mode=elec_mode,
-    )
+    if backend == "cuda_ffi":
+        require_ffi_nonbonded(
+            interpret=interpret,
+            in_export=in_exp,
+            det_f=det_f,
+            dtype=dtype,
+            is_triclinic=eff_tri,
+            unit_lam=unit_lam,
+            has_ljpme=has_ljpme,
+            lj_switch_width=float(lj_switch_width),
+            elec_mode=elec_mode,
+        )
+        use_ffi = True
+    else:
+        use_ffi = can_use_ffi_nonbonded(
+            interpret=interpret,
+            in_export=in_exp,
+            det_f=det_f,
+            dtype=dtype,
+            is_triclinic=eff_tri,
+            unit_lam=unit_lam,
+            has_ljpme=has_ljpme,
+            lj_switch_width=float(lj_switch_width),
+            elec_mode=elec_mode,
+            backend=backend,
+        )
 
     if use_ffi:
         ffi_flags = FLAG_UNIT_LAM

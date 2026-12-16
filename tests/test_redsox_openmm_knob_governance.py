@@ -149,14 +149,14 @@ def test_u1_consumer_reachability_100_percent() -> None:
 
 
 def test_openmm_platform_property_roundtrip() -> None:
-    """All 44 `ProlixOpenMMConfig` fields and OpenMM platform aliases round-trip cleanly."""
+    """All 49 `ProlixOpenMMConfig` fields and OpenMM platform aliases round-trip cleanly."""
     field_names = [f.name for f in dataclasses.fields(ProlixOpenMMConfig)]
-    assert len(field_names) == 44
+    assert len(field_names) == 49
     assert set(field_names) == set(_CANONICAL_NAMES.keys())
 
     plat = ProlixPlatform()
     prop_names = plat.getPropertyNames()
-    assert len(prop_names) == 44
+    assert len(prop_names) == 49
     assert set(prop_names) == set(_CANONICAL_NAMES.values())
 
     roundtrip_props = {
@@ -179,6 +179,11 @@ def test_openmm_platform_property_roundtrip() -> None:
         "ExceptionsUsePbc": "true",
         "DispersionFollowsParameters": "false",
         "UseLjPme": "true",
+        "CutoffElecAngstrom": "9.0",
+        "Backend": "cuda_ffi",
+        "AccumulatorMode": "fltflt",
+        "SplitCoulombOnlyTiles": "true",
+        "PredictiveSkin": "true",
     }
     for k, v in roundtrip_props.items():
         plat.setPropertyDefaultValue(k, v)
@@ -204,6 +209,11 @@ def test_openmm_platform_property_roundtrip() -> None:
     assert cfg.exceptions_use_pbc is True
     assert cfg.dispersion_follows_parameters is False
     assert cfg.use_lj_pme is True
+    assert cfg.cutoff_elec_angstrom == 9.0
+    assert cfg.backend == "cuda_ffi"
+    assert cfg.accumulator_mode == "fltflt"
+    assert cfg.split_coulomb_only_tiles is True
+    assert cfg.predictive_skin is True
 
     # Also verify CUDA/OpenCL & OpenMM PascalCase alias compatibility
     alias_cfg = parse_platform_properties(

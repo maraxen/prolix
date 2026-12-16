@@ -99,6 +99,8 @@ EXPECTED_SUB_SURFACES: dict[type, set[str]] = {
         "exceptions_use_pbc",
         "dispersion_follows_parameters",
         "use_lj_pme",
+        "cutoff_elec_angstrom",
+        "skin_angstrom",
     },
     ImplicitSolventControls: {
         "solvent_model",
@@ -173,6 +175,10 @@ EXPECTED_SUB_SURFACES: dict[type, set[str]] = {
         "execution_mode",
         "minimizer_backend",
         "nl_update_every",
+        "backend",
+        "accumulator_mode",
+        "split_coulomb_only_tiles",
+        "predictive_skin",
     },
 }
 

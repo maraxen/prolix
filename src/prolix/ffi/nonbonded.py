@@ -160,24 +160,91 @@ def can_use_ffi_nonbonded(
     has_ljpme: bool = False,
     lj_switch_width: float = 0.0,
     elec_mode: int = ELEC_MODE_EWALD,
+    backend: str = "auto",
 ) -> bool:
     """Return True when FFI dispatch is enabled, available, and supports the requested Phase 1 mode."""
-    if interpret or in_export or _in_export_context() or det_f:
+    if backend in ("pallas", "jax"):
         return False
+    if backend not in ("auto", "cuda_ffi"):
+        raise ValueError(f"Unsupported FFI backend value: {backend!r}")
+    if (
+        interpret
+        or in_export
+        or _in_export_context()
+        or det_f
+        or jnp.dtype(dtype) != jnp.float32
+        or is_triclinic
+        or (not unit_lam)
+        or has_ljpme
+        or float(lj_switch_width) > 0.0
+        or elec_mode
+        not in (
+            ELEC_MODE_EWALD,
+            ELEC_MODE_PROLATE_P1,
+            ELEC_MODE_RF,
+            ELEC_MODE_COULOMB,
+        )
+    ):
+        return False
+    if backend == "auto" and not ffi_enabled():
+        return False
+    return ffi_available()
+
+
+def require_ffi_nonbonded(
+    *,
+    interpret: bool = False,
+    in_export: bool = False,
+    det_f: bool = False,
+    dtype: Any = jnp.float32,
+    is_triclinic: bool = False,
+    unit_lam: bool = False,
+    has_ljpme: bool = False,
+    lj_switch_width: float = 0.0,
+    elec_mode: int = ELEC_MODE_EWALD,
+) -> None:
+    """Validate preconditions and runtime availability for pinned ``backend='cuda_ffi'`` nonbonded dispatch."""
+    reasons: list[str] = []
+    if interpret:
+        reasons.append("pallas_interpret=True")
+    if in_export or _in_export_context():
+        reasons.append("StableHLO export_context()")
+    if det_f:
+        reasons.append("deterministic_forces=True")
     if jnp.dtype(dtype) != jnp.float32:
-        return False
-    if is_triclinic or (not unit_lam) or has_ljpme or float(lj_switch_width) > 0.0:
-        return False
+        reasons.append(f"force_dtype={jnp.dtype(dtype)} (expected float32)")
+    if is_triclinic:
+        reasons.append("is_triclinic=True")
+    if not unit_lam:
+        reasons.append("non-unit alchemical lambda")
+    if has_ljpme:
+        reasons.append("use_lj_pme=True")
+    if float(lj_switch_width) > 0.0:
+        reasons.append(f"lj_switch_width={float(lj_switch_width)} > 0")
     if elec_mode not in (
         ELEC_MODE_EWALD,
         ELEC_MODE_PROLATE_P1,
         ELEC_MODE_RF,
         ELEC_MODE_COULOMB,
     ):
-        return False
-    if not ffi_enabled():
-        return False
-    return ffi_available()
+        reasons.append(f"unsupported elec_mode={elec_mode}")
+    if reasons:
+        raise ValueError(
+            "backend='cuda_ffi' cannot run nonbonded tile pairs for configuration: "
+            + ", ".join(reasons)
+        )
+    if sys.platform != "linux":
+        raise RuntimeError(f"backend='cuda_ffi' requires Linux, got platform={sys.platform!r}")
+    try:
+        dev_backend = jax.default_backend()
+    except Exception as exc:
+        raise RuntimeError(f"backend='cuda_ffi' failed querying JAX backend: {exc}") from exc
+    if dev_backend != "gpu":
+        raise RuntimeError(f"backend='cuda_ffi' requires a GPU backend, got {dev_backend!r}")
+    if not _ensure_ffi_registered():
+        raise RuntimeError(
+            f"backend='cuda_ffi' requested, but FFI shared library failed to load: {ffi_last_error()}"
+        )
 
 
 def ffi_nonbonded_tile_pairs_fwd(  # noqa: PLR0913

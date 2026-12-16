@@ -519,6 +519,7 @@ class ConvertedOpenMMSystem(eqx.Module):
     default_parameters: dict[str, float] = eqx.field(static=True, default_factory=dict)
     nonbonded_method: str = eqx.field(static=True, default="pme")
     nonbonded_cutoff: float = eqx.field(static=True, default=9.0)
+    cutoff_elec: float | None = eqx.field(static=True, default=None)
     lj_switch_width: float = eqx.field(static=True, default=0.0)
     use_dispersion_correction: bool = eqx.field(static=True, default=True)
     reaction_field_dielectric: float = eqx.field(static=True, default=78.3)
@@ -1565,6 +1566,7 @@ def from_openmm_system(
     nonbonded_method = "pme" if has_pbc else "coulomb"
     has_nonbonded = False
     nonbonded_cutoff = 9.0  # Å
+    cutoff_elec: float | None = config.cutoff_elec_angstrom
     lj_switch_width = 0.0  # Å
     use_dispersion_correction = True
     reaction_field_dielectric = 78.3
@@ -1638,6 +1640,33 @@ def from_openmm_system(
             get_exc_pbc = getattr(f, "getExceptionsUsePeriodicBoundaryConditions", None)
             if callable(get_exc_pbc):
                 exceptions_use_pbc = bool(get_exc_pbc()) or bool(config.exceptions_use_pbc)
+
+            if cutoff_elec is not None:
+                c_elec = float(cutoff_elec)
+                if not math.isfinite(c_elec) or c_elec <= 0.0:
+                    raise ValueError(
+                        f"cutoff_elec_angstrom must be positive and finite, got {cutoff_elec!r}"
+                    )
+                if c_elec > nonbonded_cutoff:
+                    raise ValueError(
+                        f"cutoff_elec_angstrom ({c_elec} A) must be <= nonbonded_cutoff ({nonbonded_cutoff} A)"
+                    )
+                if c_elec < nonbonded_cutoff and nonbonded_method not in (
+                    "pme",
+                    "spme",
+                    "prolate_pme",
+                    "prolate",
+                    "lj_pme",
+                    "ljpme",
+                    "bcc",
+                ):
+                    raise ValueError(
+                        "Decoupled cutoff_elec_angstrom < cutoff_lj requires split electrostatics "
+                        f"(pme/spme/prolate/bcc/lj_pme), got nonbonded_method={nonbonded_method!r}"
+                    )
+                eff_cutoff_elec = c_elec
+            else:
+                eff_cutoff_elec = float(nonbonded_cutoff)
 
             # Pre-scan ParticleParameterOffsets and ExceptionParameterOffsets
             raw_p_offsets: list[tuple[str, int, float, float, float]] = []
@@ -1821,12 +1850,22 @@ def from_openmm_system(
                 if hasattr(alpha_omm, "value_in_unit")
                 else float(alpha_omm)
             )
+            if (
+                cutoff_elec is not None
+                and float(cutoff_elec) < float(nonbonded_cutoff)
+                and (alpha_omm_val > 0.0 or (nx > 0 and ny > 0 and nz > 0))
+            ):
+                raise ValueError(
+                    "OpenMM NonbondedForce specifies explicit PMEParameters "
+                    f"(alpha={alpha_omm_val} nm^-1, grid=({nx}, {ny}, {nz})) for cutoff_lj={nonbonded_cutoff} A; "
+                    f"cannot decouple cutoff_elec_angstrom={cutoff_elec} A without mismatching Ewald splitting."
+                )
             if alpha_omm_val > 0.0:
                 pme_alpha = float(alpha_omm_val / 10.0)  # nm^-1 to Å^-1
                 explicit_pme_alpha = pme_alpha
             elif (
                 nonbonded_method in ("pme", "lj_pme")
-                and 0.0 < nonbonded_cutoff < float("inf")
+                and 0.0 < eff_cutoff_elec < float("inf")
             ):
                 eff_tol_alpha = (
                     float(ewald_error_tolerance)
@@ -1834,7 +1873,7 @@ def from_openmm_system(
                     else float(config.ewald_error_tolerance)
                 )
                 pme_alpha = float(
-                    (1.0 / nonbonded_cutoff)
+                    (1.0 / eff_cutoff_elec)
                     * math.sqrt(-math.log(2.0 * eff_tol_alpha))
                 )
 
@@ -1850,11 +1889,11 @@ def from_openmm_system(
                 if (
                     config.pme_grid_spacing is None
                     and nonbonded_method in ("pme", "lj_pme")
-                    and 0.0 < nonbonded_cutoff < float("inf")
+                    and 0.0 < eff_cutoff_elec < float("inf")
                 ):
                     _, omm_dims = compute_openmm_pme_params(
                         box_diag_np,
-                        cutoff=float(nonbonded_cutoff),
+                        cutoff=float(eff_cutoff_elec),
                         ewald_error_tolerance=eff_ewald_tol,
                     )
                     if float(np.max(box_diag_np)) <= 36.0:
@@ -2466,6 +2505,7 @@ def from_openmm_system(
             default_parameters=dict(global_params),
             nonbonded_method=nonbonded_method,
             nonbonded_cutoff=float(nonbonded_cutoff),
+            cutoff_elec=float(cutoff_elec) if cutoff_elec is not None else None,
             lj_switch_width=float(lj_switch_width),
             use_dispersion_correction=use_dispersion_correction,
             reaction_field_dielectric=float(reaction_field_dielectric),

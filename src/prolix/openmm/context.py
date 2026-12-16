@@ -20,6 +20,11 @@ from jax_md import space
 import prolix.api.ensemble_plan as _ensemble_plan_mod
 from prolix.constants import COULOMB_CONSTANT
 from prolix.export import in_export_context
+from prolix.ffi import (
+    can_use_ffi_spme,
+    ffi_spme_fused_f32,
+    require_ffi_spme,
+)
 from prolix.openmm.config import (
     ProlixOpenMMConfig,
     ProlixPlatform,
@@ -127,6 +132,7 @@ from prolix.physics.settle import (
     _pallas_baoab_post_soa,
     _pallas_baoab_pre_force_batch,
     build_baoab_soa_static_plan,
+    validate_precision_accumulator_mode,
 )
 from prolix.types.bundles import MolecularBundle
 
@@ -2486,8 +2492,16 @@ def _build_context_morton_runner(  # noqa: PLR0913
     has_custom_forces: bool = False,
     param_names: tuple[str, ...] = (),
     pme_order: int = 4,
+    backend: str = "auto",
+    accumulator_mode: str = "auto",
+    cutoff_elec: float | None = None,
+    split_coulomb_only_tiles: bool = False,
+    predictive_skin: bool = False,
 ) -> dict[str, Any]:
     """Build a persistent B=1 GPU-resident BAOAB + Morton 32x32 tile-pair + SPME/LJPME/RF + VS/PR/CF + NPT runner."""
+    validate_precision_accumulator_mode(precision, accumulator_mode)
+    eff_cutoff_elec = float(cutoff_elec) if cutoff_elec is not None else float(cutoff)
+    _ = (eff_cutoff_elec, split_coulomb_only_tiles, predictive_skin)
     B = 1
     N = int(bundle.positions.shape[0])
     n_act_blocks = max(1, (n_act + 31) // 32)
@@ -2864,64 +2878,107 @@ def _build_context_morton_runner(  # noqa: PLR0913
                 tp_group=tp_group,
                 compute_energy=compute_energy,
                 interpret=interpret,
+                backend=backend,
                 **soa_extra,
             )
             if do_pme:
                 q_mf = tp_st.q_m.reshape(n_act_pad)
                 m_mf = tp_st.mask_m.reshape(n_act_pad)
-                sp_kw = {"is_triclinic": True} if (is_triclinic and spread_has_tri_kw) else {}
-                ga_kw = {"is_triclinic": True} if (is_triclinic and gather_has_tri_kw) else {}
-                mesh = _spread_charges_pallas_soa(
-                    1,
-                    (True, True, True, True),
-                    px_m,
-                    py_m,
-                    pz_m,
-                    q_mf,
-                    m_mf,
-                    box_f32_flat,
-                    grid_dims,
-                    n_act_pad,
-                    n_act_pad,
-                    interpret,
-                    order=pme_order,
-                    **sp_kw,
-                )
-                q_hat = jnp.fft.rfftn(mesh, s=grid_dims, axes=(-3, -2, -1))
-                theta = jnp.fft.irfftn(
-                    q_hat * G_b_cur, s=grid_dims, axes=(-3, -2, -1)
-                ).astype(jnp.float32)
-                fx_tot, fy_tot, fz_tot, _ = _gather_pallas_soa(
-                    1,
-                    (True, True, True, True, True),
-                    px_m,
-                    py_m,
-                    pz_m,
-                    q_mf,
-                    m_mf,
-                    box_f32_flat,
-                    theta.reshape(-1),
-                    grid_dims,
-                    n_act_pad,
-                    n_act_pad,
-                    n_act_blocks,
-                    interpret,
-                    force_scale=pme_force_scale,
-                    force_accum=(fx_d, fy_d, fz_d),
-                    order=pme_order,
-                    **ga_kw,
-                )
-                if compute_energy:
-                    e_rec = (
-                        0.5
-                        * float(COULOMB_CONSTANT)
-                        * jnp.sum(mesh * theta, axis=(-3, -2, -1))
-                        * n_grid_f
-                        + e_self_b
+                if backend == "cuda_ffi":
+                    require_ffi_spme(
+                        interpret=interpret,
+                        in_export=in_export_context(),
+                        dtype=jnp.float32,
+                        is_triclinic=is_triclinic,
+                        order=pme_order,
                     )
-                    e_tot = e_dir + e_rec
+                    use_ffi_spme = True
                 else:
-                    e_tot = e_dir
+                    use_ffi_spme = can_use_ffi_spme(
+                        interpret=interpret,
+                        in_export=in_export_context(),
+                        dtype=jnp.float32,
+                        is_triclinic=is_triclinic,
+                        order=pme_order,
+                        backend=backend,
+                    )
+                if use_ffi_spme:
+                    e_rec_ffi, fx_tot, fy_tot, fz_tot = ffi_spme_fused_f32(
+                        px_m,
+                        py_m,
+                        pz_m,
+                        q_mf,
+                        m_mf,
+                        box_f32_flat,
+                        G_b_cur,
+                        fx_d,
+                        fy_d,
+                        fz_d,
+                        B=B,
+                        n_act_pad=n_act_pad,
+                        grid_dims=grid_dims,
+                        order=pme_order,
+                        s_q=(n_act_pad if int(q_mf.size) == B * n_act_pad else 0),
+                        s_msk=(n_act_pad if int(m_mf.size) == B * n_act_pad else 0),
+                        s_box=3,
+                        coulomb_constant=float(COULOMB_CONSTANT),
+                        compute_energy=compute_energy,
+                    )
+                    e_tot = (e_dir + e_rec_ffi + e_self_b) if compute_energy else e_dir
+                else:
+                    sp_kw = {"is_triclinic": True} if (is_triclinic and spread_has_tri_kw) else {}
+                    ga_kw = {"is_triclinic": True} if (is_triclinic and gather_has_tri_kw) else {}
+                    mesh = _spread_charges_pallas_soa(
+                        1,
+                        (True, True, True, True),
+                        px_m,
+                        py_m,
+                        pz_m,
+                        q_mf,
+                        m_mf,
+                        box_f32_flat,
+                        grid_dims,
+                        n_act_pad,
+                        n_act_pad,
+                        interpret,
+                        order=pme_order,
+                        **sp_kw,
+                    )
+                    q_hat = jnp.fft.rfftn(mesh, s=grid_dims, axes=(-3, -2, -1))
+                    theta = jnp.fft.irfftn(
+                        q_hat * G_b_cur, s=grid_dims, axes=(-3, -2, -1)
+                    ).astype(jnp.float32)
+                    fx_tot, fy_tot, fz_tot, _ = _gather_pallas_soa(
+                        1,
+                        (True, True, True, True, True),
+                        px_m,
+                        py_m,
+                        pz_m,
+                        q_mf,
+                        m_mf,
+                        box_f32_flat,
+                        theta.reshape(-1),
+                        grid_dims,
+                        n_act_pad,
+                        n_act_pad,
+                        n_act_blocks,
+                        interpret,
+                        force_scale=pme_force_scale,
+                        force_accum=(fx_d, fy_d, fz_d),
+                        order=pme_order,
+                        **ga_kw,
+                    )
+                    if compute_energy:
+                        e_rec = (
+                            0.5
+                            * float(COULOMB_CONSTANT)
+                            * jnp.sum(mesh * theta, axis=(-3, -2, -1))
+                            * n_grid_f
+                            + e_self_b
+                        )
+                        e_tot = e_dir + e_rec
+                    else:
+                        e_tot = e_dir
             else:
                 e_tot, fx_tot, fy_tot, fz_tot = e_dir, fx_d, fy_d, fz_d
 
@@ -3378,6 +3435,7 @@ def _build_context_morton_runner(  # noqa: PLR0913
                 n_active_atoms=n_act,
                 n_active_waters=n_waters_real,
                 f64_accumulators=f64_acc,
+                accumulator_mode=accumulator_mode,
                 fuse_prev_post=False,
                 morton_inv_perm=inv_n,
                 morton_pad=n_act_pad,
@@ -3463,6 +3521,7 @@ def _build_context_morton_runner(  # noqa: PLR0913
                     n_active_atoms=n_act,
                     n_active_waters=n_waters_real,
                     f64_accumulators=f64_acc,
+                    accumulator_mode=accumulator_mode,
                     fuse_prev_post=True,
                     morton_inv_perm=inv_n,
                     morton_pad=n_act_pad,
@@ -3546,6 +3605,7 @@ def _build_context_morton_runner(  # noqa: PLR0913
                 interpret,
                 soa_plan,
                 f64_accumulators=f64_acc,
+                accumulator_mode=accumulator_mode,
                 box=box_c if post_has_box_kw else None,
                 is_triclinic=bool(is_triclinic and post_has_box_kw),
             )
@@ -4401,8 +4461,10 @@ def _build_context_gbsa_runner(  # noqa: PLR0913
     has_custom_forces: bool = False,
     param_names: tuple[str, ...] = (),
     init_positions: jnp.ndarray,
+    accumulator_mode: str = "auto",
 ) -> dict[str, Any]:
     """Build a persistent B=1 GPU-resident BAOAB + 2-pass OBC2 GBSA + bonded + VS/PR runner."""
+    validate_precision_accumulator_mode(precision, accumulator_mode)
     B = 1
     N = int(bundle.positions.shape[0])
     pad_N = N - n_act
@@ -4796,6 +4858,7 @@ def _build_context_gbsa_runner(  # noqa: PLR0913
                 n_active_atoms=n_act,
                 n_active_waters=n_waters_real,
                 f64_accumulators=f64_acc,
+                accumulator_mode=accumulator_mode,
                 fuse_prev_post=False,
                 morton_inv_perm=None,
                 morton_pad=0,
@@ -4834,6 +4897,7 @@ def _build_context_gbsa_runner(  # noqa: PLR0913
                     n_active_atoms=n_act,
                     n_active_waters=n_waters_real,
                     f64_accumulators=f64_acc,
+                    accumulator_mode=accumulator_mode,
                     fuse_prev_post=True,
                     morton_inv_perm=None,
                     morton_pad=0,
@@ -4877,6 +4941,7 @@ def _build_context_gbsa_runner(  # noqa: PLR0913
                 interpret,
                 soa_plan,
                 f64_accumulators=f64_acc,
+                accumulator_mode=accumulator_mode,
             )
 
             step_next = step_i + k_cur
@@ -5002,6 +5067,16 @@ class ProlixContext:
         # Particle counts & allocation
         self._n_particles = self._converted_system.n_real_particles
         self._precision = str(self._config.precision)
+        self._backend = str(self._config.backend)
+        self._accumulator_mode = str(self._config.accumulator_mode)
+        validate_precision_accumulator_mode(self._precision, self._accumulator_mode)
+        self._split_coulomb_only_tiles = bool(self._config.split_coulomb_only_tiles)
+        self._predictive_skin = bool(self._config.predictive_skin)
+        self._cutoff_elec: float | None = (
+            float(self._config.cutoff_elec_angstrom)
+            if self._config.cutoff_elec_angstrom is not None
+            else self._converted_system.cutoff_elec
+        )
         if self._precision in ("double", "mixed"):
             jax.config.update("jax_enable_x64", True)
         self._dtype = (
@@ -5017,9 +5092,64 @@ class ProlixContext:
             )
 
         # Wire configuration knobs and engine attributes
-        self._use_pallas = bool(self._config.use_pallas)
-        self._use_pallas_pme = bool(self._config.use_pallas_pme)
         self._pallas_interpret = bool(self._config.pallas_interpret)
+        self._deterministic_forces = bool(self._config.deterministic_forces)
+        if self._backend in ("cuda_ffi", "pallas"):
+            if self._config.use_pallas is False:
+                raise ValueError(
+                    f"Contradictory backend={self._backend!r} with use_pallas=False."
+                )
+            if self._precision == "double":
+                raise ValueError(
+                    f"backend={self._backend!r} is incompatible with precision='double'."
+                )
+            if in_export_context():
+                raise ValueError(
+                    f"backend={self._backend!r} is forbidden inside StableHLO export_context()."
+                )
+            if self._backend == "cuda_ffi" and (
+                self._deterministic_forces or self._accumulator_mode == "fltflt"
+            ):
+                raise ValueError(
+                    "backend='cuda_ffi' is incompatible with deterministic_forces=True or accumulator_mode='fltflt'."
+                )
+            if jax.default_backend() == "cpu" and not self._pallas_interpret:
+                if self._backend == "cuda_ffi":
+                    raise RuntimeError(
+                        "backend='cuda_ffi' requires a GPU backend, got 'cpu'."
+                    )
+                raise ValueError(
+                    "backend='pallas' on CPU requires pallas_interpret=True."
+                )
+            self._use_pallas = True
+            self._use_pallas_pme = (
+                True
+                if self._config.use_pallas_pme is None
+                else bool(self._config.use_pallas_pme)
+            )
+        elif self._backend == "jax":
+            if self._config.use_pallas is True or self._config.use_pallas_pme is True:
+                raise ValueError(
+                    "Contradictory backend='jax' with use_pallas=True or use_pallas_pme=True."
+                )
+            self._use_pallas = False
+            self._use_pallas_pme = False
+        else:
+            auto_pallas_ok = (
+                jax.default_backend() != "cpu"
+                and self._precision in ("single", "mixed")
+                and not in_export_context()
+            )
+            self._use_pallas = (
+                bool(self._config.use_pallas)
+                if self._config.use_pallas is not None
+                else auto_pallas_ok
+            )
+            self._use_pallas_pme = (
+                bool(self._config.use_pallas_pme)
+                if self._config.use_pallas_pme is not None
+                else self._use_pallas
+            )
         self._nb_k_splits = (
             int(self._config.nb_k_splits)
             if self._config.nb_k_splits is not None
@@ -5031,7 +5161,6 @@ class ProlixContext:
             else None
         )
         self._gb_use_neighbor_list = bool(self._config.gb_use_neighbor_list)
-        self._deterministic_forces = bool(self._config.deterministic_forces)
         self._disable_pme_stream = bool(self._config.disable_pme_stream)
         self._device_index = (
             str(self._config.device_index)
@@ -5074,6 +5203,10 @@ class ProlixContext:
         )
 
         cfg_nb_engine = str(self._config.nonbonded_engine)
+        if cfg_nb_engine == "ragged_tile_pairs":
+            raise ValueError(
+                "nonbonded_engine='ragged_tile_pairs' is only supported in EnsemblePlan multi-replica batches."
+            )
         if cfg_nb_engine in (
             "morton_tile_pairs",
             "gbsa_tile",
@@ -5081,6 +5214,37 @@ class ProlixContext:
             "flash",
             "dense",
         ):
+            if cfg_nb_engine == "morton_tile_pairs":
+                if self._backend == "jax":
+                    raise ValueError(
+                        "nonbonded_engine='morton_tile_pairs' is incompatible with backend='jax'."
+                    )
+                if (
+                    self._precision not in ("single", "mixed")
+                    or not self._converted_system.has_pbc
+                    or not self._converted_system.has_nonbonded
+                    or not self._has_finite_cutoff
+                    or self._converted_system.has_implicit_solvent
+                    or (self._is_triclinic and not _triclinic_morton_kernels_supported())
+                ):
+                    raise ValueError(
+                        "nonbonded_engine='morton_tile_pairs' is unsupported for this system/precision configuration."
+                    )
+            elif cfg_nb_engine == "gbsa_tile":
+                if self._backend in ("jax", "cuda_ffi"):
+                    raise ValueError(
+                        f"nonbonded_engine='gbsa_tile' is incompatible with backend={self._backend!r}."
+                    )
+                if (
+                    self._precision not in ("single", "mixed")
+                    or not self._converted_system.has_implicit_solvent
+                    or self._converted_system.has_pbc
+                    or self._is_triclinic
+                    or self._n_particles > 8192
+                ):
+                    raise ValueError(
+                        "nonbonded_engine='gbsa_tile' requires non-periodic OBC2 implicit solvent, <= 8192 atoms, and single/mixed precision."
+                    )
             self._nonbonded_engine = cfg_nb_engine
         elif (
             self._use_pallas
@@ -5102,8 +5266,6 @@ class ProlixContext:
             self._nonbonded_engine = "gbsa_tile"
         elif self._n_particles >= 4000 and self._has_finite_cutoff:
             self._nonbonded_engine = "neighbor_list"
-        elif self._use_pallas:
-            self._nonbonded_engine = "pallas"
         else:
             self._nonbonded_engine = "dense"
 
@@ -5659,6 +5821,8 @@ class ProlixContext:
         candidate_kwargs: dict[str, Any] = {
             "use_pallas": self._use_pallas,
             "use_pallas_pme": self._use_pallas_pme,
+            "backend": self._backend,
+            "accumulator_mode": self._accumulator_mode,
             "precision": self._precision,
             "nonbonded_engine": self._nonbonded_engine,
             "nb_k_splits": self._nb_k_splits,
@@ -5940,7 +6104,8 @@ class ProlixContext:
     def _can_use_morton_obs(self) -> bool:
         """Return True when GPU Morton runner can serve `getState(groups=-1)` / `getForcesJax` on GPU."""
         return bool(
-            self._nonbonded_engine == "morton_tile_pairs"
+            self._backend != "jax"
+            and self._nonbonded_engine == "morton_tile_pairs"
             and not in_export_context()
             and self._precision in ("single", "mixed")
             and self._converted_system.has_pbc
@@ -5968,7 +6133,8 @@ class ProlixContext:
     ) -> bool:
         """Return True when `step(steps)` can run end-to-end on the persistent GPU Morton BAOAB runner."""
         base_ok = (
-            self._nonbonded_engine == "morton_tile_pairs"
+            self._backend != "jax"
+            and self._nonbonded_engine == "morton_tile_pairs"
             and not in_export_context()
             and self._precision in ("single", "mixed")
             and self._converted_system.has_pbc
@@ -6009,7 +6175,8 @@ class ProlixContext:
     ) -> bool:
         """Return True when non-periodic OBC2 GBSA `step(steps)` can run on the persistent GPU runner."""
         return bool(
-            self._converted_system.has_implicit_solvent
+            self._backend not in ("jax", "cuda_ffi")
+            and self._converted_system.has_implicit_solvent
             and not self._converted_system.has_pbc
             and not has_barostat
             and not in_export_context()
@@ -6188,6 +6355,11 @@ class ProlixContext:
             int(n_pr_terms),
             bool(has_vs_flag),
             bool(self._deterministic_forces),
+            str(self._backend),
+            str(self._accumulator_mode),
+            round(float(self._cutoff_elec or 0.0), 12),
+            bool(self._split_coulomb_only_tiles),
+            bool(self._predictive_skin),
             cf_sig,
             param_names,
         )
@@ -6278,6 +6450,11 @@ class ProlixContext:
                     has_custom_forces=(len(self._custom_forces) > 0),
                     param_names=param_names,
                     pme_order=int(self._config.pme_order),
+                    backend=self._backend,
+                    accumulator_mode=self._accumulator_mode,
+                    cutoff_elec=self._cutoff_elec,
+                    split_coulomb_only_tiles=self._split_coulomb_only_tiles,
+                    predictive_skin=self._predictive_skin,
                 )
                 if len(_MORTON_RUNNER_CACHE) >= 16:
                     _MORTON_RUNNER_CACHE.pop(next(iter(_MORTON_RUNNER_CACHE)))
@@ -6346,6 +6523,25 @@ class ProlixContext:
             self._config.use_dispersion_correction
             and self._converted_system.use_dispersion_correction
         )
+
+        if self._backend == "cuda_ffi" and not self._can_use_morton_step_runner(
+            has_barostat, baro_mode, baro_info, eff_scheme
+        ):
+            raise ValueError(
+                "backend='cuda_ffi' requires the persistent Morton GPU step runner, which is unsupported for this integrator/system/barostat configuration."
+            )
+        if str(self._config.nonbonded_engine) == "morton_tile_pairs" and not self._can_use_morton_step_runner(
+            has_barostat, baro_mode, baro_info, eff_scheme
+        ):
+            raise ValueError(
+                "nonbonded_engine='morton_tile_pairs' cannot execute step() with this integrator/barostat/custom-force configuration."
+            )
+        if str(self._config.nonbonded_engine) == "gbsa_tile" and not self._can_use_gbsa_step_runner(
+            has_barostat, eff_scheme
+        ):
+            raise ValueError(
+                "nonbonded_engine='gbsa_tile' cannot execute step() with this integrator/barostat/system configuration."
+            )
 
         if self._can_use_morton_step_runner(
             has_barostat, baro_mode, baro_info, eff_scheme
@@ -6490,6 +6686,7 @@ class ProlixContext:
                 len(self._position_restraints),
                 int(n_pr_gb),
                 self._converted_system.virtual_sites is not None,
+                str(self._accumulator_mode),
                 cf_sig_gb,
                 param_names_gb,
             )
@@ -6530,6 +6727,7 @@ class ProlixContext:
                     has_custom_forces=(len(self._custom_forces) > 0),
                     param_names=param_names_gb,
                     init_positions=self._positions[: self._n_particles],
+                    accumulator_mode=self._accumulator_mode,
                 )
                 self._gbsa_runner = gb_runner
                 self._gbsa_runner_key = gb_key
