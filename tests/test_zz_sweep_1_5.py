@@ -7,6 +7,7 @@ from proxide.io.parsing.backend import parse_structure, OutputSpec
 from proxide import CoordFormat
 from prolix.physics import system
 from jax_md import space
+from tests._proxide_assets import proxide_asset
 
 # NOTE: do NOT set jax_enable_x64, jax_debug_nans, or disable_jit at module
 # level — these are irreversible global state and contaminate all subsequent
@@ -30,7 +31,7 @@ def test_sweep_1_5_masked_eager_gradients():
     
     # 1. Parse a real protein
     pdb_path = "tests/data/test_ala.pdb"
-    ff_path = "proxide/src/proxide/assets/amber/protein.ff19SB.xml"
+    ff_path = str(proxide_asset("amber", "protein.ff19SB.xml"))
     spec = OutputSpec(parameterize_md=True, force_field=ff_path, coord_format=CoordFormat.Full)
     protein = parse_structure(pdb_path, spec)
     

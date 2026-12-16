@@ -29,6 +29,8 @@ log = logging.getLogger(__name__)
 
 
 def main():
+    from pathlib import Path
+    import proxide
     from proxide.io.parsing.backend import parse_structure
     from proxide import OutputSpec, CoordFormat
     from prolix.padding import pad_protein
@@ -39,7 +41,7 @@ def main():
     spec = OutputSpec(
         coord_format=CoordFormat.Full,
         parameterize_md=True,
-        force_field="proxide/src/proxide/assets/protein.ff19SB.xml",
+        force_field=str(Path(proxide.__file__).resolve().parent / "assets" / "protein.ff19SB.xml"),
         add_hydrogens=False,
         remove_solvent=True,
         remove_hetatm=True,

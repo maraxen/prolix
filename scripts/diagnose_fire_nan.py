@@ -6,11 +6,12 @@ import jax
 import jax.numpy as jnp
 from pathlib import Path
 import dataclasses
+import proxide
 
 jax.config.update("jax_enable_x64", True)
 
 DATA_DIR = Path("prolix/data/pdb")
-FF_PATH = Path("proxide/src/proxide/assets/protein.ff19SB.xml")
+FF_PATH = Path(proxide.__file__).resolve().parent / "assets" / "protein.ff19SB.xml"
 from proxide import parse_structure, OutputSpec, CoordFormat
 from prolix.padding import bucket_proteins, collate_batch
 

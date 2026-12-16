@@ -5,6 +5,7 @@ import argparse
 import json
 import logging
 import os
+from pathlib import Path
 import time
 import traceback
 from typing import Any, Dict, List, Optional, Tuple
@@ -78,10 +79,7 @@ def run_diagnostic(pdb_path: str, output_dir: str):
         # --- PHASE 1: Loading ---
         diag.log_phase("init", {"memory_before": get_memory_stats()})
         
-        ff_path = "proxide/src/proxide/assets/protein.ff19SB.xml"
-        if not os.path.exists(ff_path):
-             # Fallback if running from different dir
-             ff_path = os.path.join(os.getcwd(), "proxide/src/proxide/assets/protein.ff19SB.xml")
+        ff_path = str(Path(proxide.__file__).resolve().parent / "assets" / "protein.ff19SB.xml")
         
         spec = OutputSpec(
             coord_format=CoordFormat.Full,

@@ -78,11 +78,12 @@ def water_conformers(water_geometry):
     n_conf = 5
     base = water_geometry
     conformers = []
+    rng = np.random.default_rng(0)
 
-    for i in range(n_conf):
+    for _i in range(n_conf):
         # Add small random noise to each conformer
         noise = jnp.array(
-            np.random.randn(3, 3) * 0.05,
+            rng.standard_normal((3, 3)) * 0.05,
             dtype=jnp.float32,
         )
         conformers.append(base + noise)

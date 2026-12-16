@@ -12,6 +12,7 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 import pytest
+import proxide
 from pathlib import Path
 from jax_md import space, partition, quantity
 
@@ -24,7 +25,7 @@ jax.config.update("jax_enable_x64", True)
 
 # Paths
 DATA_DIR = Path("data/pdb")
-FF_PATH = Path("../proxide/src/proxide/assets/protein.ff19SB.xml")
+FF_PATH = Path(proxide.__file__).resolve().parent / "assets" / "protein.ff19SB.xml"
 
 # Regression parameters from conftest.py
 REGRESSION_PME = {
