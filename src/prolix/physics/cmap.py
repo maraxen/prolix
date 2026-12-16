@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
-from jaxtyping import Float
+from jaxtyping import Array, Float
 
 if TYPE_CHECKING:
   from prolix.types import (
@@ -55,7 +55,7 @@ WT = jnp.array(
     [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, -1, 0, 0, -1, 1],
     [0, 0, 0, 0, 0, 0, -1, 1, 0, 0, 2, -2, 0, 0, -1, 1],
   ],
-  dtype=jnp.float64 if jax.config.jax_enable_x64 else jnp.float32,
+  dtype=jnp.float64 if jax.config.read("jax_enable_x64") else jnp.float32,
 )
 
 

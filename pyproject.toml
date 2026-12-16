@@ -131,8 +131,8 @@ addopts = "--json-report --json-report-file=tmp/pytest.json"
 
 [tool.ruff]
 line-length = 100
-fix = true
-indent-width = 2
+fix = false
+indent-width = 4
 force-exclude = true
 exclude = [
     ".venv",
@@ -143,9 +143,6 @@ exclude = [
     "*.ipynb",
     "tests",
     "scripts",
-    "inspect_eqx.py",
-    "main.py",
-    "test_bonded.py",
     "proxide",
     "benchmarks",
     "docs",
@@ -156,20 +153,25 @@ select = ["ALL"]
 ignore = [
     "ANN", "D", "SIM", "PERF", "A", "TRY", "EM",
     "FBT", "S104", "BLE", "SLF001", "PGH003",
-    "N803", "N806", "ARG001", "ERA001", "PLC0415",
+    "N801", "N802", "N803", "N806", "N815",
+    "ARG001", "ARG002", "ARG003", "ARG005",
+    "ERA001", "PLC0415",
     "G004", "PTH",
     "C901", "PLR0915", "PLR0912", "PLR2004",
     "FIX002", "TD002", "TD003",
     "E501", "E741", "E701",
-    "PD", "COM812", "ISC001", "ARG003",
+    "PD", "COM812", "ISC001",
     "F722", # jaxtyping strings
     "RUF002", # greek sigma in docstrings
+    "RUF003", # ambiguous unicode characters in comments
+    "RUF009", # function call in dataclass default
     "RET504", # unnecessary assignment before return
-    "F841", # unused variables
     "RUF059", # unused unpacked variables
     "F821", # undefined name (often jaxtyping dims)
     "RUF022", # sorting __all__
+    "TC001", # move application import into type-checking block
     "TC002", # move jaxtyping into type-checking block
+    "TC003", # move stdlib import into type-checking block
     "W293", # blank line whitespace
     "C414", # unnecessary list() in sorted()
 ]
@@ -194,9 +196,24 @@ convention = "google"
     "T201",    # print allowed in scripts
     "INP001",  # implicit namespace package
 ]
+# Praxia Debt #4138: targeted Bucket-D per-file ignores
+"src/prolix/batched_energy.py" = ["E402"]
+"src/prolix/physics/sharding.py" = ["E402"]
+"src/prolix/physics/simulate.py" = ["E402", "E702"]
+"src/prolix/simulate.py" = ["E402"]
+"src/prolix/physics/system.py" = ["E731"]
+"src/prolix/tiling/xtrax_adapter.py" = ["PLR0911"]
 
 [tool.ty.src]
-exclude = ["**/viewer.py", "submodules/**", "third_party/**", ".agents/**"]
+# Praxia Debt #4139: expand include to tests/ and scripts/ in future pass
+include = ["src", "setup.py"]
+exclude = [
+    "**/viewer.py",
+    "submodules/**",
+    "third_party/**",
+    ".agents/**",
+    "src/prolix/physics/sharding.py",  # Praxia Debt #4137
+]
 
 [tool.ty.environment]
 root = ["src"]

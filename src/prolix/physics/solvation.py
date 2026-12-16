@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import jax.numpy as jnp
 import numpy as np
@@ -15,6 +16,9 @@ from prolix.physics.ion_params import get_ion_params
 from prolix.physics.system import make_bundle_from_system
 from prolix.physics.topology_merger import MergedTopology, merge_solvated_topology
 from prolix.physics.water_models import WaterModelType, get_water_params
+
+if TYPE_CHECKING:
+    from proxide.core.containers import Protein
 
 Array = util.Array
 
@@ -493,6 +497,8 @@ def solvate_protein(
 ) -> MergedTopology:
     """High-level solvation pipeline for Protein objects."""
     # 1. Solvate positions
+    if protein.atom_mask is None:
+        raise ValueError("protein.atom_mask must not be None")
     mask = (protein.atom_mask > 0.5).flatten()
     pos_full = protein.coordinates.reshape(-1, 3)
     pos_real = pos_full[mask]

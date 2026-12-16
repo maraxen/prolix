@@ -93,8 +93,8 @@ def erfc_rff_features(
 
 def erfc_rff_coulomb_energy(
     positions: Float[Array, "N 3"],
-    charges: Float[Array, N],
-    atom_mask: Float[Array, N],
+    charges: Float[Array, "N"],  # noqa: UP037
+    atom_mask: Float[Array, "N"],  # noqa: UP037
     omega: Float[Array, "D2 3"],
     alpha: float,
 ) -> Float[Array, ""]:
@@ -141,8 +141,8 @@ def erfc_rff_coulomb_energy(
 @custom_vjp
 def erfc_rff_coulomb_energy_diff(
     positions: Float[Array, "N 3"],
-    charges: Float[Array, N],
-    atom_mask: Float[Array, N],
+    charges: Float[Array, "N"],  # noqa: UP037
+    atom_mask: Float[Array, "N"],  # noqa: UP037
     omega: Float[Array, "D2 3"],
     alpha: float,
 ) -> Float[Array, ""]:
@@ -226,8 +226,8 @@ erfc_rff_coulomb_energy_diff.defvjp(_erfc_rff_fwd, _erfc_rff_bwd)
 
 def efa_exclusion_correction(
     positions: Float[Array, "N 3"],
-    charges: Float[Array, N],
-    atom_mask: Float[Array, N],
+    charges: Float[Array, "N"],  # noqa: UP037
+    atom_mask: Float[Array, "N"],  # noqa: UP037
     displacement_fn,
     idx_12_13: Int[Array, "n_12_13 2"],
     idx_14: Int[Array, "n_14 2"],
@@ -291,8 +291,8 @@ def efa_exclusion_correction(
 
 def efa_short_range_erfc_energy(
     positions: Float[Array, "N 3"],
-    charges: Float[Array, N],
-    atom_mask: Float[Array, N],
+    charges: Float[Array, "N"],  # noqa: UP037
+    atom_mask: Float[Array, "N"],  # noqa: UP037
     displacement_fn,
     cutoff: float,
     alpha: float,

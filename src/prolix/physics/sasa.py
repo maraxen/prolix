@@ -6,6 +6,8 @@ import jax
 import jax.numpy as jnp
 
 if TYPE_CHECKING:
+  from jaxtyping import Array
+
   from prolix.typing import Coordinates, Energy, Radii
 
 

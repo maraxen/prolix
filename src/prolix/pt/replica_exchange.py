@@ -385,7 +385,7 @@ def run_replica_exchange(
   # Vmap apply
   # apply_fn(state, kT=...)
   def step_wrapper(s, t):
-    return apply_fn(s, kT=t)  # type: ignore[unknown-argument]
+    return apply_fn(s, kT=t)  # ty: ignore[unknown-argument]
 
   v_step_fn = jax.vmap(step_wrapper, in_axes=(0, 0))
 
@@ -415,11 +415,11 @@ def run_replica_exchange(
       )
     else:
       langevin_state = simulate.NVTLangevinState(
-        position=curr_state.positions,
-        momentum=mom,
-        force=curr_state.forces,
-        mass=curr_state.mass,
-        rng=step_rngs,
+        position=curr_state.positions,  # ty: ignore[unknown-argument]
+        momentum=mom,  # ty: ignore[unknown-argument]
+        force=curr_state.forces,  # ty: ignore[unknown-argument]
+        mass=curr_state.mass,  # ty: ignore[unknown-argument]
+        rng=step_rngs,  # ty: ignore[unknown-argument]
       )
 
     def inner_step(i, s):

@@ -727,29 +727,29 @@ class ProlixPlatform(_PlatformBase):
                 str_val = str(val)
             self._default_properties[canonical] = str_val
 
-    def getName(self) -> str:  # noqa: N802
+    def getName(self) -> str:
         """Return the platform name ('Prolix')."""
         return "Prolix"
 
-    def getSpeed(self) -> float:  # noqa: N802
+    def getSpeed(self) -> float:
         """Return the relative speed rating for platform selection (100.0)."""
         return 100.0
 
-    def supportsDoublePrecision(self) -> bool:  # noqa: N802
+    def supportsDoublePrecision(self) -> bool:
         """Return whether the platform supports double precision (True)."""
         return True
 
-    def supportsKernels(  # noqa: N802
-        self, kernelNames: Sequence[str] | None = None  # noqa: ARG002
+    def supportsKernels(
+        self, kernelNames: Sequence[str] | None = None
     ) -> bool:
         """Return whether the platform supports the specified OpenMM kernels."""
         return True
 
-    def getPropertyNames(self) -> tuple[str, ...]:  # noqa: N802
+    def getPropertyNames(self) -> tuple[str, ...]:
         """Return all supported property names in canonical PascalCase."""
         return tuple(self._default_properties.keys())
 
-    def getPropertyDefaultValue(self, name: str) -> str:  # noqa: N802
+    def getPropertyDefaultValue(self, name: str) -> str:
         """Get default value for a platform property (case-insensitive)."""
         norm = _normalize_key(name)
         if norm not in _KEY_MAP:
@@ -760,7 +760,7 @@ class ProlixPlatform(_PlatformBase):
         canonical = _CANONICAL_NAMES[field]
         return self._default_properties[canonical]
 
-    def setPropertyDefaultValue(self, name: str, value: str) -> None:  # noqa: N802
+    def setPropertyDefaultValue(self, name: str, value: str) -> None:
         """Set default value for a platform property (case-insensitive)."""
         norm = _normalize_key(name)
         if norm not in _KEY_MAP:
@@ -775,7 +775,7 @@ class ProlixPlatform(_PlatformBase):
         self._default_properties[canonical] = str(value)
         self._overridden_defaults[canonical] = str(value)
 
-    def getPropertyValue(self, context: Any, name: str) -> str:  # noqa: N802
+    def getPropertyValue(self, context: Any, name: str) -> str:
         """Get property value for a specific context, falling back to default."""
         norm = _normalize_key(name)
         if norm not in _KEY_MAP:
@@ -802,7 +802,7 @@ class ProlixPlatform(_PlatformBase):
 
         return self.getPropertyDefaultValue(name)
 
-    def setPropertyValue(self, context: Any, name: str, value: str) -> None:  # noqa: N802
+    def setPropertyValue(self, context: Any, name: str, value: str) -> None:
         """Set property value on a context, or default if context is None."""
         norm = _normalize_key(name)
         if norm not in _KEY_MAP:
@@ -849,15 +849,15 @@ class ProlixPlatform(_PlatformBase):
             orig_get_plat = cls._orig_methods["getPlatform"]
             orig_register = cls._orig_methods["registerPlatform"]
 
-            def getPlatformByName(name: str):  # noqa: N802
+            def getPlatformByName(name: str):
                 if name.lower() == "prolix":
                     return cls._instance
                 return orig_get_by_name(name)
 
-            def getNumPlatforms() -> int:  # noqa: N802
+            def getNumPlatforms() -> int:
                 return orig_get_num() + 1
 
-            def getPlatform(index_or_name: int | str):  # noqa: N802
+            def getPlatform(index_or_name: int | str):
                 if isinstance(index_or_name, str):
                     return getPlatformByName(index_or_name)
                 orig_num = orig_get_num()
@@ -865,7 +865,7 @@ class ProlixPlatform(_PlatformBase):
                     return cls._instance
                 return orig_get_plat(index_or_name)
 
-            def registerPlatform(plat):  # noqa: N802
+            def registerPlatform(plat):
                 if hasattr(plat, "getName") and plat.getName().lower() == "prolix":
                     cls._instance = plat
                     return

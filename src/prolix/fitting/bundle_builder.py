@@ -22,11 +22,11 @@ from prolix.fitting.topology import BondedTopology
 def build_fitting_bundle(
     positions_all: Float[Array, "N_conf n_atoms 3"] | Float[Array, "n_atoms 3"],
     forces_all: Float[Array, "N_conf n_atoms 3"] | Float[Array, "n_atoms 3"],
-    energies_all: Float[Array, N_conf] | Float[Array, ""],
+    energies_all: Float[Array, "N_conf"] | Float[Array, ""],  # noqa: UP037
     params: BondedParams,
     topology: BondedTopology,
     *,
-    atom_mask: Bool[Array, n_atoms] | None = None,
+    atom_mask: Bool[Array, "n_atoms"] | None = None,  # noqa: UP037
     box: Float[Array, "3 3"] | None = None,
     n_conf_real: int | None = None,
 ) -> FittingBundle:

@@ -108,7 +108,7 @@ def stack_molecules(
     torsion_mask_stacked = jnp.zeros((B, max_n_torsions), dtype=jnp.bool_)
 
     # Fill stacked arrays
-    for b, (params, topology) in enumerate(zip(params_list, topology_list)):
+    for b, (params, topology) in enumerate(zip(params_list, topology_list, strict=True)):
         # Bonds
         n_b = topology.n_bonds
         if n_b > 0:

@@ -1936,10 +1936,7 @@ def pallas_build_morton_tile_pairs_gpu(
             is_triclinic=eff_tri, interpret=False,
             q_center=q_center, q_half_ext=q_half_ext, q_has=q_has,
         )
-        pair_ti, pair_tj, row_start, row_len, n_valid, pair_chunk_mask_q = cast(
-            "tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]",
-            disc_out,
-        )
+        pair_ti, pair_tj, row_start, row_len, n_valid, pair_chunk_mask_q = disc_out
         stamp_out = _stamp_excl_bitmasks_gpu(
             B, n_act_blocks, max_pairs, n_act_pad, inv_perm, row_start, row_len, pair_tj, dedup_excl,
             pair_chunk_mask=pair_chunk_mask_q, interpret=False,
@@ -1954,10 +1951,7 @@ def pallas_build_morton_tile_pairs_gpu(
             is_triclinic=eff_tri, interpret=True,
             q_center=q_center, q_half_ext=q_half_ext, q_has=q_has,
         )
-        pair_ti, pair_tj, _row_start, _row_len, n_valid, pair_chunk_mask_q = cast(
-            "tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]",
-            disc_out,
-        )
+        pair_ti, pair_tj, _row_start, _row_len, n_valid, pair_chunk_mask_q = disc_out
         ef_bits, e14_bits = _stamp_excl_bitmasks_jax(
             n_act_blocks, max_pairs, inv_perm, pair_ti, pair_tj, n_valid, dedup_excl
         )
@@ -5096,9 +5090,7 @@ def _pallas_bonded_and_tile_pairs_energy_bwd(  # noqa: PLR0913
         interpret=interpret,
         electrostatic_splitting=electrostatic_splitting,
     )
-    dq, dsig, deps, dlam, d_box_tp = cast(
-        "tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]", grad_5
-    )
+    dq, dsig, deps, dlam, d_box_tp = grad_5
     box6_b = _box_to_6_batch(box, B, work_dt, is_triclinic=is_triclinic)
     d_box6_bnd = _pure_jax_bonded_box_grad(
         B,

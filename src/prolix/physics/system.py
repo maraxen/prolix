@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import Any
+from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 import equinox as eqx
 import jax
@@ -10,31 +10,6 @@ import numpy as np
 from jax_md import space
 from jaxtyping import Array
 
-try:
-  from prolix.pallas_kernels import (
-    pallas_angles_harmonic,
-    pallas_bonded_all_fused,
-    pallas_bonds_2body,
-    pallas_cmap_torsions,
-    pallas_exceptions_14,
-    pallas_gb_ace_nl,
-    pallas_nonbonded_nl,
-    pallas_torsions_4body,
-    resolve_pallas_mode,
-  )
-except ImportError:
-  pallas_angles_harmonic = None  # type: ignore[assignment]
-  pallas_bonded_all_fused = None  # type: ignore[assignment]
-  pallas_bonds_2body = None  # type: ignore[assignment]
-  pallas_cmap_torsions = None  # type: ignore[assignment]
-  pallas_exceptions_14 = None  # type: ignore[assignment]
-  pallas_gb_ace_nl = None  # type: ignore[assignment]
-  pallas_nonbonded_nl = None  # type: ignore[assignment]
-  pallas_torsions_4body = None  # type: ignore[assignment]
-
-  def resolve_pallas_mode(*, use_pallas: bool | None = None, interpret: bool | None = None) -> tuple[bool, bool]:
-    del use_pallas, interpret
-    return False, False
 from prolix.physics import bonded, cmap, explicit_corrections, generalized_born, neighbor_list, pme
 from prolix.physics.bonded import compute_dihedral_angles
 from prolix.physics.neighbor_list import map_exclusions_to_dense_padded, pair_list_to_dense_padded
@@ -61,27 +36,120 @@ from prolix.types.bundles import (
 )
 from prolix.typing import DifferentiableParams, PhysicsSystem
 
+if TYPE_CHECKING:
+  from proxide.core.containers import Protein
 
+  from prolix.pallas_kernels import (
+    pallas_angles_harmonic,
+    pallas_bonded_all_fused,
+    pallas_bonds_2body,
+    pallas_cmap_torsions,
+    pallas_exceptions_14,
+    pallas_gb_ace_nl,
+    pallas_nonbonded_nl,
+    pallas_torsions_4body,
+    resolve_pallas_mode,
+  )
+else:
+  try:
+    from prolix.pallas_kernels import (
+      pallas_angles_harmonic,
+      pallas_bonded_all_fused,
+      pallas_bonds_2body,
+      pallas_cmap_torsions,
+      pallas_exceptions_14,
+      pallas_gb_ace_nl,
+      pallas_nonbonded_nl,
+      pallas_torsions_4body,
+      resolve_pallas_mode,
+    )
+  except ImportError:
+    pallas_angles_harmonic = None
+    pallas_bonded_all_fused = None
+    pallas_bonds_2body = None
+    pallas_cmap_torsions = None
+    pallas_exceptions_14 = None
+    pallas_gb_ace_nl = None
+    pallas_nonbonded_nl = None
+    pallas_torsions_4body = None
+
+    def resolve_pallas_mode(
+      use_pallas: bool | None = None,
+      env_var: str = "PROLIX_USE_PALLAS",
+    ) -> tuple[bool, bool]:
+      del use_pallas, env_var
+      return False, False
+
+
+@overload
 def make_energy_fn(
   displacement_fn: space.DisplacementFn,
-  system: PhysicsSystem | dict,
+  system: PhysicsSystem | Protein | Mapping[str, Any],
+  cutoff_distance: float = 9.0,
+  return_decomposed: Literal[False] = False,
+  implicit_solvent: bool = False,
+  exclusion_spec: Any = None,
+  use_pallas: bool | None = None,
+  gb_use_neighbor_list: bool = False,
+  **kwargs: Any,
+) -> Callable[..., Any]: ...
+
+
+@overload
+def make_energy_fn(
+  displacement_fn: space.DisplacementFn,
+  system: PhysicsSystem | Protein | Mapping[str, Any],
+  cutoff_distance: float = 9.0,
+  return_decomposed: Literal[True] = True,
+  implicit_solvent: bool = False,
+  exclusion_spec: Any = None,
+  use_pallas: bool | None = None,
+  gb_use_neighbor_list: bool = False,
+  **kwargs: Any,
+) -> dict[str, Any]: ...
+
+
+@overload
+def make_energy_fn(
+  displacement_fn: space.DisplacementFn,
+  system: PhysicsSystem | Protein | Mapping[str, Any],
   cutoff_distance: float = 9.0,
   return_decomposed: bool = False,
   implicit_solvent: bool = False,
   exclusion_spec: Any = None,
   use_pallas: bool | None = None,
   gb_use_neighbor_list: bool = False,
-  **kwargs
-) -> Callable | dict:
+  **kwargs: Any,
+) -> Callable[..., Any] | dict[str, Any]: ...
+
+
+def make_energy_fn(
+  displacement_fn: space.DisplacementFn,
+  system: PhysicsSystem | Protein | Mapping[str, Any],
+  cutoff_distance: float = 9.0,
+  return_decomposed: bool = False,
+  implicit_solvent: bool = False,
+  exclusion_spec: Any = None,
+  use_pallas: bool | None = None,
+  gb_use_neighbor_list: bool = False,
+  **kwargs: Any,
+) -> Callable[..., Any] | dict[str, Any]:
   """Standard factory for non-pure energy functions."""
 
-  if isinstance(system, dict):
-      n_atoms = int(jnp.asarray(system["charges"]).shape[0])
+  if isinstance(system, Mapping):
+      sys_map = cast("Mapping[str, Any]", system)
+      n_atoms = int(jnp.asarray(sys_map["charges"]).shape[0])
       if n_atoms == 0:
           raise ValueError("make_energy_fn: system['charges'] is empty — cannot infer n_atoms")
       positions = kwargs.get("positions", jnp.zeros((n_atoms, 3)))
       box = kwargs.get("box")
-      system = PhysicsSystem.from_dict(system, positions, box_size=box, cutoff_distance=cutoff_distance)
+      sys_obj: PhysicsSystem | Protein = PhysicsSystem.from_dict(
+          sys_map, positions, box_size=box, cutoff_distance=cutoff_distance
+      )
+  else:
+      sys_obj = system
+
+  system = sys_obj
 
   box, use_pbc = kwargs.get("box"), kwargs.get("use_pbc", False)
   pallas_box = jnp.asarray(box) if (use_pbc and box is not None) else None
@@ -124,29 +192,39 @@ def make_energy_fn(
       imp_prm = getattr(system, "improper_dihedral_params", None)
 
   _dihedral_energy_fn = None
-  if dih_idx is not None and dih_idx.size > 0:
+  if dih_idx is not None and dih_idx.size > 0 and dih_prm is not None:
       _dihedral_energy_fn = bonded.make_dihedral_energy_fn(displacement_fn, dih_idx)
 
   _improper_energy_fn = None
   _imp_is_harmonic = False
-  if imp_idx is not None and imp_idx.size > 0:
-      if imp_prm is not None and imp_prm.shape[-1] == 2:
+  if imp_idx is not None and imp_idx.size > 0 and imp_prm is not None:
+      if imp_prm.shape[-1] == 2:
           _imp_is_harmonic = True
           _improper_energy_fn = bonded.make_harmonic_improper_energy_fn(displacement_fn, imp_idx)
       else:
           _improper_energy_fn = bonded.make_dihedral_energy_fn(displacement_fn, imp_idx)
 
-  dihedral_energy_fn_bound = lambda r, n=None: (
-      pallas_torsions_4body(r, dih_idx, dih_prm, box=pallas_box, b0_is_ji=False, is_harmonic=False)
-      if (resolve_pallas_mode(use_pallas)[0] and pallas_torsions_4body is not None)
-      else _dihedral_energy_fn(r, dih_prm)
-  ) if _dihedral_energy_fn is not None else 0.0
+  if _dihedral_energy_fn is not None and dih_prm is not None:
+      _dih_fn_nn = _dihedral_energy_fn
+      _dih_prm_nn = dih_prm
+      dihedral_energy_fn_bound = lambda r, n=None: (
+          pallas_torsions_4body(r, dih_idx, _dih_prm_nn, box=pallas_box, b0_is_ji=False, is_harmonic=False)
+          if (resolve_pallas_mode(use_pallas)[0] and pallas_torsions_4body is not None)
+          else _dih_fn_nn(r, _dih_prm_nn)
+      )
+  else:
+      dihedral_energy_fn_bound = lambda r, n=None: 0.0
 
-  improper_energy_fn_bound = lambda r, n=None: (
-      pallas_torsions_4body(r, imp_idx, imp_prm, box=pallas_box, b0_is_ji=False, is_harmonic=_imp_is_harmonic)
-      if (resolve_pallas_mode(use_pallas)[0] and pallas_torsions_4body is not None)
-      else _improper_energy_fn(r, imp_prm)
-  ) if _improper_energy_fn is not None else 0.0
+  if _improper_energy_fn is not None and imp_prm is not None:
+      _imp_fn_nn = _improper_energy_fn
+      _imp_prm_nn = imp_prm
+      improper_energy_fn_bound = lambda r, n=None: (
+          pallas_torsions_4body(r, imp_idx, _imp_prm_nn, box=pallas_box, b0_is_ji=False, is_harmonic=_imp_is_harmonic)
+          if (resolve_pallas_mode(use_pallas)[0] and pallas_torsions_4body is not None)
+          else _imp_fn_nn(r, _imp_prm_nn)
+      )
+  else:
+      improper_energy_fn_bound = lambda r, n=None: 0.0
 
   ub_idx, ub_prm = _sba(getattr(system, "urey_bradley_bonds", None), getattr(system, "urey_bradley_params", None), 2, 2)
   _ub_energy_fn = bonded.make_bond_energy_fn(displacement_fn, ub_idx)
@@ -157,28 +235,32 @@ def make_energy_fn(
   )
 
   # CMAP
-  if hasattr(system, "cmap_torsions") and system.cmap_torsions is not None and getattr(system.cmap_torsions, "size", 0) > 0:
+  _cmap_torsions = getattr(system, "cmap_torsions", None)
+  if _cmap_torsions is not None and getattr(_cmap_torsions, "size", 0) > 0:
+      _cmap_torsions_nn = _cmap_torsions
       def _cmap_fn(r, n=None):
+          cmap_coeffs_val = getattr(system, "cmap_coeffs", None)
           cmap_src = (
-              system.cmap_coeffs
-              if getattr(system, "cmap_coeffs", None) is not None and getattr(system.cmap_coeffs, "size", 0) > 0
-              else system.cmap_energy_grids
+              cmap_coeffs_val
+              if cmap_coeffs_val is not None and getattr(cmap_coeffs_val, "size", 0) > 0
+              else getattr(system, "cmap_energy_grids", None)
           )
+          cmap_idx_val = getattr(system, "cmap_indices", None)
           if resolve_pallas_mode(use_pallas)[0] and pallas_cmap_torsions is not None:
               return pallas_cmap_torsions(
                   r,
-                  system.cmap_torsions,
-                  system.cmap_indices,
+                  _cmap_torsions_nn,
+                  cmap_idx_val,
                   getattr(system, "cmap_mask", None),
                   cmap_src,
                   box=pallas_box,
                   first_is_psi=False,
               )
-          phi_idx = system.cmap_torsions[:, 0:4]
-          psi_idx = system.cmap_torsions[:, 4:8] if system.cmap_torsions.shape[-1] == 8 else system.cmap_torsions[:, 1:5]
+          phi_idx = _cmap_torsions_nn[:, 0:4]
+          psi_idx = _cmap_torsions_nn[:, 4:8] if _cmap_torsions_nn.shape[-1] == 8 else _cmap_torsions_nn[:, 1:5]
           phi = compute_dihedral_angles(r, phi_idx, displacement_fn)
           psi = compute_dihedral_angles(r, psi_idx, displacement_fn)
-          e_per = cmap.compute_cmap_energies(phi, psi, system.cmap_indices, cmap_src)
+          e_per = cmap.compute_cmap_energies(phi, psi, cmap_idx_val, cmap_src)
           c_mask = getattr(system, "cmap_mask", None)
           if c_mask is not None:
               return jnp.sum(jnp.where(c_mask, e_per, 0.0))
@@ -187,29 +269,37 @@ def make_energy_fn(
   else:
       cmap_energy_fn_bound = lambda r, n=None: 0.0
 
-  charges, sigmas, epsilons = system.charges, jnp.maximum(system.sigmas, 1e-6), system.epsilons
+  charges_raw = sys_obj.charges
+  sigmas_raw = sys_obj.sigmas
+  epsilons_raw = sys_obj.epsilons
+  if charges_raw is None or sigmas_raw is None or epsilons_raw is None:
+      raise ValueError("make_energy_fn: system must have charges, sigmas, and epsilons")
+  charges = jnp.asarray(charges_raw)
+  sigmas = jnp.maximum(jnp.asarray(sigmas_raw), 1e-6)
+  epsilons = jnp.asarray(epsilons_raw)
 
   # Radii handling
-  radii = getattr(system, "radii", None)
-  scaled_radii = getattr(system, "scaled_radii", None)
+  radii_raw = getattr(sys_obj, "radii", None)
+  scaled_radii_raw = getattr(sys_obj, "scaled_radii", None)
 
-  if radii is None or radii.size == 0:
+  if radii_raw is None or radii_raw.size == 0:
       from proxide import assign_mbondi2_radii, assign_obc2_scaling_factors
       # Ensure we have atom names available
-      atom_names = getattr(system, "atom_names", None)
+      atom_names = getattr(sys_obj, "atom_names", None)
       if atom_names is not None:
-           radii = jnp.array(assign_mbondi2_radii(list(atom_names), system.bonds))
-           scaled_radii = jnp.array(assign_obc2_scaling_factors(list(atom_names)))
+           radii_raw = jnp.array(assign_mbondi2_radii(list(atom_names), sys_obj.bonds))
+           scaled_radii_raw = jnp.array(assign_obc2_scaling_factors(list(atom_names)))
 
-  if radii is None: radii = jnp.ones_like(charges)
+  radii: Array = jnp.asarray(radii_raw) if radii_raw is not None else jnp.ones_like(charges)
+  scaled_radii: Array | None = jnp.asarray(scaled_radii_raw) if scaled_radii_raw is not None else None
   default_pme_alpha = 0.34 if use_pbc else 0.0
   pme_alpha = kwargs.get("pme_alpha", default_pme_alpha)
   cutoff = kwargs.get("cutoff", cutoff_distance)
   COULOMB_CONSTANT = 332.0637
 
   # Sparse Non-bonded Setup
-  excl_idx = getattr(system, "excl_indices", None)
-  n_atoms = system.charges.shape[0]
+  excl_idx = getattr(sys_obj, "excl_indices", None)
+  n_atoms = charges.shape[0]
 
   # Build exception pair energy fn from ExclusionSpec or PhysicsSystem.exception_*
   _exception_energy_fn = None
@@ -218,18 +308,19 @@ def make_energy_fn(
   _exc_epsilons = None
   _exc_qprods = None
   _exc_mask = None
+  sys_exc_pairs = getattr(sys_obj, "exception_pairs", None)
   if exclusion_spec is not None and exclusion_spec.exception_pairs.shape[0] > 0:
       _exc_pairs = exclusion_spec.exception_pairs
       _exc_sigmas = exclusion_spec.exception_sigmas
       _exc_epsilons = exclusion_spec.exception_epsilons
       _exc_qprods = exclusion_spec.exception_chargeprods
-  elif getattr(system, "exception_pairs", None) is not None and getattr(system.exception_pairs, "size", 0) > 0:
-      _exc_pairs = system.exception_pairs
-      _exc_sigmas = system.exception_sigmas
-      _exc_epsilons = system.exception_epsilons
-      _exc_qprods = system.exception_chargeprods
-      _exc_mask = getattr(system, "exception_mask", None)
-  if _exc_pairs is not None:
+  elif sys_exc_pairs is not None and getattr(sys_exc_pairs, "size", 0) > 0:
+      _exc_pairs = sys_exc_pairs
+      _exc_sigmas = getattr(sys_obj, "exception_sigmas", None)
+      _exc_epsilons = getattr(sys_obj, "exception_epsilons", None)
+      _exc_qprods = getattr(sys_obj, "exception_chargeprods", None)
+      _exc_mask = getattr(sys_obj, "exception_mask", None)
+  if _exc_pairs is not None and _exc_sigmas is not None and _exc_epsilons is not None and _exc_qprods is not None:
       _exception_energy_fn = bonded.make_exception_pair_energy_fn(
           displacement_fn,
           _exc_pairs,
@@ -238,19 +329,23 @@ def make_energy_fn(
           _exc_qprods,
           mask=_exc_mask,
       )
-  exception_energy_fn_bound = lambda r, n=None: (
-      pallas_exceptions_14(
-          r,
-          _exc_pairs,
-          _exc_sigmas,
-          _exc_epsilons,
-          _exc_qprods,
-          _exc_mask,
-          box=pallas_box,
+  if _exception_energy_fn is not None:
+      _exc_fn_nn = _exception_energy_fn
+      exception_energy_fn_bound = lambda r, n=None: (
+          pallas_exceptions_14(
+              r,
+              _exc_pairs,
+              _exc_sigmas,
+              _exc_epsilons,
+              _exc_qprods,
+              _exc_mask,
+              box=pallas_box,
+          )
+          if (resolve_pallas_mode(use_pallas)[0] and pallas_exceptions_14 is not None)
+          else _exc_fn_nn(r)
       )
-      if (resolve_pallas_mode(use_pallas)[0] and pallas_exceptions_14 is not None)
-      else _exception_energy_fn(r)
-  ) if _exception_energy_fn is not None else 0.0
+  else:
+      exception_energy_fn_bound = lambda r, n=None: 0.0
 
   if exclusion_spec is not None and (excl_idx is None or excl_idx.size == 0):
       excl_idx, excl_sv, excl_se = neighbor_list.map_exclusions_to_dense_padded(exclusion_spec, max_exclusions=32)
@@ -266,6 +361,7 @@ def make_energy_fn(
 
   # SPME Setup
   _spme = None
+  box_arr: Array | None = None
   if use_pbc and box is not None:
     box_arr = jnp.asarray(box)
     box_diag = jnp.diag(box_arr) if box_arr.ndim == 2 else box_arr
@@ -289,9 +385,9 @@ def make_energy_fn(
     else:
         e_lj = chunked_lj_energy(r, sigmas, epsilons, excl_idx, excl_sv, displacement_fn, cutoff, 128)
 
-    if use_pbc and box is not None and not implicit_solvent and bool(getattr(system, "use_dispersion_correction", True)):
-        mask = getattr(system, "atom_mask", jnp.ones(r.shape[0], bool))
-        e_lj += explicit_corrections.lj_dispersion_tail_energy(jnp.asarray(box), sigmas, epsilons, cutoff, mask)
+    if use_pbc and box_arr is not None and not implicit_solvent and bool(getattr(sys_obj, "use_dispersion_correction", True)):
+        mask = getattr(sys_obj, "atom_mask", jnp.ones(r.shape[0], bool))
+        e_lj += explicit_corrections.lj_dispersion_tail_energy(box_arr, sigmas, epsilons, cutoff, mask)
     return e_lj
 
   def electrostatics_energy_fn_bound(r, neighbor=None):
@@ -319,24 +415,25 @@ def make_energy_fn(
     else:
         e_direct = chunked_coulomb_energy(r, charges, excl_idx, excl_se, displacement_fn, pme_alpha, COULOMB_CONSTANT, cutoff, 128)
 
-    if _spme:
-      mask = getattr(system, "atom_mask", jnp.ones(r.shape[0], bool))
-      e_direct += _spme(r, charges, mask) + pme.spme_background_energy(charges, mask, pme_alpha, jnp.asarray(box))
+    if _spme is not None and box_arr is not None:
+      mask = getattr(sys_obj, "atom_mask", jnp.ones(r.shape[0], bool))
+      e_direct += _spme(r, charges, mask) + pme.spme_background_energy(charges, mask, pme_alpha, box_arr)
     return e_direct
 
   def total_energy(r, neighbor=None, **kwargs_run):
     if resolve_pallas_mode(use_pallas)[0] and pallas_bonded_all_fused is not None:
+        sys_cmap_torsions = getattr(sys_obj, "cmap_torsions", None)
         has_cmap = (
-            hasattr(system, "cmap_torsions")
-            and system.cmap_torsions is not None
-            and getattr(system.cmap_torsions, "size", 0) > 0
+            sys_cmap_torsions is not None
+            and getattr(sys_cmap_torsions, "size", 0) > 0
         )
+        sys_cmap_coeffs = getattr(sys_obj, "cmap_coeffs", None)
         cmap_src_tot = (
             (
-                system.cmap_coeffs
-                if getattr(system, "cmap_coeffs", None) is not None
-                and getattr(system.cmap_coeffs, "size", 0) > 0
-                else system.cmap_energy_grids
+                sys_cmap_coeffs
+                if sys_cmap_coeffs is not None
+                and getattr(sys_cmap_coeffs, "size", 0) > 0
+                else getattr(sys_obj, "cmap_energy_grids", None)
             )
             if has_cmap
             else None
@@ -359,10 +456,10 @@ def make_energy_fn(
             exception_epsilons=_exc_epsilons,
             exception_chargeprods=_exc_qprods,
             exception_mask=_exc_mask,
-            cmap_torsions=system.cmap_torsions if has_cmap else None,
-            cmap_map_indices=system.cmap_indices if has_cmap else None,
+            cmap_torsions=sys_cmap_torsions if has_cmap else None,
+            cmap_map_indices=getattr(sys_obj, "cmap_indices", None) if has_cmap else None,
             cmap_coeffs=cmap_src_tot,
-            cmap_mask=getattr(system, "cmap_mask", None) if has_cmap else None,
+            cmap_mask=getattr(sys_obj, "cmap_mask", None) if has_cmap else None,
             cmap_first_is_psi=False,
             box=pallas_box,
             dist_eps=0.0,
@@ -380,7 +477,7 @@ def make_energy_fn(
         )
     if resolve_pallas_mode(use_pallas)[0] and neighbor is not None and pallas_nonbonded_nl is not None:
         nb_idx = getattr(neighbor, "idx", neighbor)
-        mask = getattr(system, "atom_mask", None)
+        mask = getattr(sys_obj, "atom_mask", None)
         if mask is None:
             mask = jnp.ones(r.shape[-2], dtype=jnp.bool_)
         e_nb_dir = pallas_nonbonded_nl(
@@ -402,9 +499,9 @@ def make_energy_fn(
         )
         e_tail = (
             explicit_corrections.lj_dispersion_tail_energy(
-                jnp.asarray(box), sigmas, epsilons, cutoff, mask
+                box_arr, sigmas, epsilons, cutoff, mask
             )
-            if (use_pbc and box is not None and not implicit_solvent and bool(getattr(system, "use_dispersion_correction", True)))
+            if (use_pbc and box_arr is not None and not implicit_solvent and bool(getattr(sys_obj, "use_dispersion_correction", True)))
             else 0.0
         )
         if implicit_solvent:
@@ -429,8 +526,8 @@ def make_energy_fn(
             return e_bonded + e_nb_dir + e_tail + e_solv
         e_recip = (
             _spme(r, charges, mask)
-            + pme.spme_background_energy(charges, mask, pme_alpha, jnp.asarray(box))
-        ) if _spme is not None else 0.0
+            + pme.spme_background_energy(charges, mask, pme_alpha, box_arr)
+        ) if (_spme is not None and box_arr is not None) else 0.0
         return e_bonded + e_nb_dir + e_tail + e_recip
 
     elec = electrostatics_energy_fn_bound(r, neighbor)
@@ -446,8 +543,9 @@ def make_energy_fn(
   if return_decomposed:
       # Nonpolar energy fn
       def _nonpolar_fn(r, born_radii=None):
-          if implicit_solvent and hasattr(system, "radii") and system.radii is not None:
-              return jnp.sum(generalized_born.compute_ace_nonpolar_energy(system.radii, born_radii))
+          sys_radii = getattr(system, "radii", None)
+          if implicit_solvent and sys_radii is not None and born_radii is not None:
+              return jnp.sum(generalized_born.compute_ace_nonpolar_energy(sys_radii, born_radii))
           return 0.0
 
       res = {
@@ -563,14 +661,14 @@ def make_energy_fn_pure(
 
     # Bonded + 1-4 exception terms
     exc_pairs = getattr(physics_system, "exception_pairs", None)
+    exc_sig = jnp.maximum(params.exception_sigmas, 1e-6) if params.exception_sigmas is not None else None
     has_exc = (
         exc_pairs is not None
         and getattr(exc_pairs, "size", 0) > 0
-        and params.exception_sigmas is not None
+        and exc_sig is not None
         and params.exception_epsilons is not None
         and params.exception_chargeprods is not None
     )
-    exc_sig = jnp.maximum(params.exception_sigmas, 1e-6) if has_exc else None
     exc_mask = getattr(physics_system, "exception_mask", None) if has_exc else None
 
     cmap_src = getattr(params, "cmap_coeffs", None)
@@ -580,9 +678,10 @@ def make_energy_fn_pure(
         cmap_src = getattr(physics_system, "cmap_coeffs", None)
     if cmap_src is None or cmap_src.size == 0:
         cmap_src = getattr(physics_system, "cmap_energy_grids", None)
+    cmap_torsions_p = getattr(physics_system, "cmap_torsions", None)
     has_cmap_pure = (
-        getattr(physics_system, "cmap_torsions", None) is not None
-        and getattr(physics_system.cmap_torsions, "size", 0) > 0
+        cmap_torsions_p is not None
+        and getattr(cmap_torsions_p, "size", 0) > 0
         and cmap_src is not None
     )
 
@@ -601,11 +700,11 @@ def make_energy_fn_pure(
             improper_params=params.improper_params if imp_idx.size > 0 else None,
             impropers_are_harmonic=(params.improper_params.shape[-1] == 2) if imp_idx.size > 0 else False,
             exception_pairs=exc_pairs if has_exc else None,
-            exception_sigmas=exc_sig,
+            exception_sigmas=exc_sig if has_exc else None,
             exception_epsilons=params.exception_epsilons if has_exc else None,
             exception_chargeprods=params.exception_chargeprods if has_exc else None,
             exception_mask=exc_mask,
-            cmap_torsions=physics_system.cmap_torsions if has_cmap_pure else None,
+            cmap_torsions=cmap_torsions_p if has_cmap_pure else None,
             cmap_map_indices=physics_system.cmap_indices if has_cmap_pure else None,
             cmap_coeffs=cmap_src if has_cmap_pure else None,
             cmap_mask=getattr(physics_system, "cmap_mask", None) if has_cmap_pure else None,
@@ -617,15 +716,23 @@ def make_energy_fn_pure(
         )
     else:
         e_exc = jnp.array(0.0, dtype=r.dtype)
-        if has_exc:
+        exc_eps = params.exception_epsilons
+        exc_qprod = params.exception_chargeprods
+        if (
+            exc_pairs is not None
+            and getattr(exc_pairs, "size", 0) > 0
+            and exc_sig is not None
+            and exc_eps is not None
+            and exc_qprod is not None
+        ):
             exc_i = jnp.clip(exc_pairs[:, 0].astype(jnp.int32), 0, max(r.shape[0] - 1, 0))
             exc_j = jnp.clip(exc_pairs[:, 1].astype(jnp.int32), 0, max(r.shape[0] - 1, 0))
             exc_dr = jax.vmap(displacement_fn)(r[exc_i], r[exc_j])
             exc_dist = jnp.sqrt(jnp.sum(exc_dr ** 2, axis=-1) + jnp.array(1e-12, dtype=r.dtype))
             exc_inv = exc_sig / exc_dist
             exc_inv6 = exc_inv ** 6
-            exc_lj = 4.0 * params.exception_epsilons * (exc_inv6 ** 2 - exc_inv6)
-            exc_coul = COULOMB_CONSTANT * params.exception_chargeprods / exc_dist
+            exc_lj = 4.0 * exc_eps * (exc_inv6 ** 2 - exc_inv6)
+            exc_coul = COULOMB_CONSTANT * exc_qprod / exc_dist
             eff_exc_mask = (
                 jnp.ones(exc_pairs.shape[0], dtype=r.dtype)
                 if exc_mask is None
@@ -634,9 +741,13 @@ def make_energy_fn_pure(
             e_exc = jnp.sum((exc_lj + exc_coul) * eff_exc_mask)
 
         e_cmap = 0.0
-        if has_cmap_pure:
-            phi_idx = physics_system.cmap_torsions[:, 0:4]
-            psi_idx = physics_system.cmap_torsions[:, 4:8] if physics_system.cmap_torsions.shape[-1] == 8 else physics_system.cmap_torsions[:, 1:5]
+        if (
+            cmap_torsions_p is not None
+            and getattr(cmap_torsions_p, "size", 0) > 0
+            and cmap_src is not None
+        ):
+            phi_idx = cmap_torsions_p[:, 0:4]
+            psi_idx = cmap_torsions_p[:, 4:8] if cmap_torsions_p.shape[-1] == 8 else cmap_torsions_p[:, 1:5]
             phi = compute_dihedral_angles(r, phi_idx, displacement_fn)
             psi = compute_dihedral_angles(r, psi_idx, displacement_fn)
             cmap_coeffs_val = (
@@ -698,7 +809,7 @@ def make_energy_fn_pure(
             pme.spme_energy_with_forces(
                 r, charges_p, mask, box_arr, grid_dims, float(pme_alpha), 4, _pallas_pme
             )
-            + pme.spme_background_energy(charges_p, mask, pme_alpha_p, box_arr)
+            + pme.spme_background_energy(charges_p, mask, cast("Any", pme_alpha_p), box_arr)
         )
 
     e_solv = jnp.array(0.0, dtype=r.dtype)
@@ -957,9 +1068,8 @@ def _dense_excl_to_pair_list(
     excl_indices,
     excl_scales_vdw,
     excl_scales_elec,
-) -> tuple[object | None, object | None, object | None, int]:
+) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, int]:
     """Convert PhysicsSystem dense ``(N, M)`` excl layout to bundle ``(E, 2)`` pairs."""
-    import numpy as np
 
     if excl_indices is None or getattr(excl_indices, "size", 0) == 0:
         return None, None, None, 0
@@ -1034,7 +1144,7 @@ def _flatten_multi_term_torsions(
 
 def make_bundle_from_system(
     system,
-    boundary_condition: str = "periodic",
+    boundary_condition: Literal["free", "periodic"] = "periodic",
     exclusion_spec: Any = None,
     target_bucket_counts: dict[str, int] | None = None,
     use_size_buckets: bool = True,
@@ -1175,7 +1285,7 @@ def make_bundle_from_system(
         excl_dense_scales_elec = jnp.pad(
             dense_se, ((0, pad_rows), (0, 0)), constant_values=1.0
         )
-    elif ne > 0:
+    elif ne > 0 and excl is not None and excl_sv is not None and excl_se is not None:
 
         dense_idx, dense_sv, dense_se = pair_list_to_dense_padded(
             excl, excl_sv, excl_se, jnp.ones(ne, dtype=bool), a,

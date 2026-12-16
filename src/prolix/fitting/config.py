@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import equinox as eqx
 import jax
@@ -307,7 +307,9 @@ class FittingPlan:
         (loss, aux), grads = eqx.filter_value_and_grad(loss_wrapped, has_aux=True)(state.params)
 
         # Apply optimizer
-        updates, new_opt_state = self.optimizer.update(grads, state.opt_state, state.params)
+        updates, new_opt_state = self.optimizer.update(
+            grads, state.opt_state, cast("optax.Params", state.params)
+        )
         new_params = eqx.apply_updates(state.params, updates)
 
         # Compute grad norm for metrics
@@ -327,7 +329,7 @@ class FittingPlan:
             energy_mse=jnp.zeros((), dtype=jnp.float32),
             force_mse=jnp.zeros((), dtype=jnp.float32),
             reg=jnp.zeros((), dtype=jnp.float32),
-            grad_norm=grad_norm,
+            grad_norm=jnp.asarray(grad_norm),
         )
 
         return new_state, metrics

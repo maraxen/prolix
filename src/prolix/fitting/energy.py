@@ -41,7 +41,7 @@ def bonded_energy(
     Returns:
         Scalar energy in kcal/mol.
     """
-    energy = 0.0
+    energy = jnp.asarray(0.0)
 
     # ===== BOND ENERGY =====
     if topology.n_bonds > 0:

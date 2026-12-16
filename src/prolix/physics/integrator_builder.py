@@ -195,18 +195,18 @@ def make_integrator_batched(
   )
 
   batched_axes = IntegratorState(
-      positions=0,
-      momentum=0,
-      force=0,
-      mass=None,
-      rng=0,
-      cap_count=0,
-      warn_counts=0,
+      positions=0,  # ty: ignore[invalid-argument-type]
+      momentum=0,  # ty: ignore[invalid-argument-type]
+      force=0,  # ty: ignore[invalid-argument-type]
+      mass=None,  # ty: ignore[invalid-argument-type]
+      rng=0,  # ty: ignore[invalid-argument-type]
+      cap_count=0,  # ty: ignore[invalid-argument-type]
+      warn_counts=0,  # ty: ignore[invalid-argument-type]
       potential_energy=None,
-      did_overflow=0,
+      did_overflow=0,  # ty: ignore[invalid-argument-type]
       last_update_positions=None,
       box=None,
-      step_count=0,
+      step_count=0,  # ty: ignore[invalid-argument-type]
   )
 
   def init_fn_batched(

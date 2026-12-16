@@ -85,7 +85,7 @@ from prolix.typing import Array, IntegratorParams, IntegratorState
 def _csvr_compute_lambda_jit_safe(
     key: PRNGKeyArray,
     ke_current: ArrayType,
-    n_dof: int | ArrayType,
+    n_dof: float | ArrayType,
     kT: float | ArrayType,
     dt: float | ArrayType,
     tau: float | ArrayType | None = None,
@@ -210,22 +210,8 @@ class O_Step(Step):
     kT = params.kT
 
     # Check if we should use free-DOF OU step
-    use_free_dof = (
-        self.project_rigid
-        and params.constraint_dofs is not None
-        and hasattr(params.constraint_dofs, "free_dof_mask")
-        and params.constraint_dofs.free_dof_mask is not None
-    )
-
-    # Check if we should use constrained OU step
-    use_constrained = (
-        not use_free_dof
-        and self.project_rigid
-        and params.constraint_dofs is not None
-        and params.water_indices is not None
-    )
-
-    if use_free_dof:
+    free_dof_mask = getattr(params.constraint_dofs, "free_dof_mask", None)
+    if self.project_rigid and free_dof_mask is not None:
       momentum_new, key_out = _langevin_step_o_free_dof(
           state.momentum,
           state.mass,
@@ -233,9 +219,13 @@ class O_Step(Step):
           dt,
           kT,
           state.rng,
-          params.constraint_dofs.free_dof_mask,
+          free_dof_mask,
       )
-    elif use_constrained:
+    elif (
+        self.project_rigid
+        and params.constraint_dofs is not None
+        and params.water_indices is not None
+    ):
       momentum_new, key_out = _langevin_step_o_constrained(
           state.momentum,
           state.positions,
@@ -596,19 +586,18 @@ class NHC_Step(Step):
   def apply(
       self,
       state: IntegratorState,
-      constraint_dofs: ConstraintDOFMask | None = None,
-      **params,
+      params: IntegratorParams,
   ) -> IntegratorState:
     """NHC integration not implemented in v1.0.
 
     Args:
         state: IntegratorState.
-        constraint_dofs: Unused.
-        **params: Unused.
+        params: IntegratorParams.
 
     Raises:
         NotImplementedError: NHC thermostat deferred to v1.1.
     """
+    del state, params
     raise NotImplementedError(
         "NHC (Nosé-Hoover Chain) thermostat integration is deferred to v1.1. "
         "Use O_Step (Langevin) or CSVR_Step for temperature control in v1.0. "
@@ -619,7 +608,7 @@ class NHC_Step(Step):
 # Step registry: map step names to step class constructors
 # v1.0 contains O_Step, V_Step, A_Step, SETTLE_Velocity_Step, CSVR_Step.
 # LFMiddle uses O_Step/V_Step/A_Step with fraction=0.5 plus force_step marker.
-step_registry: dict[str, type[Step]] = {
+step_registry: dict[str, type[Step] | None] = {
     "o_step": O_Step,
     "o_step_half": O_Step,
     "v_step": V_Step,
@@ -660,8 +649,12 @@ def make_step(name: str, **kwargs) -> Step:
     return Force_Step(**kwargs)
 
   if name not in step_registry:
-    raise KeyError(f"Unknown step '{name}'. Available: {list(step_registry.keys()) + ['mc_barostat_step', 'virtual_site_reconstruction_step']}")
-  return step_registry[name](**kwargs)
+    available = [*step_registry.keys(), "mc_barostat_step", "virtual_site_reconstruction_step"]
+    raise KeyError(f"Unknown step '{name}'. Available: {available}")
+  step_cls = step_registry[name]
+  if step_cls is None:
+    raise KeyError(f"Step '{name}' has no constructor in step_registry.")
+  return step_cls(**kwargs)
 
 
 @dataclass(frozen=True)
@@ -716,8 +709,6 @@ def _initialize_step_sequences() -> None:
   Raises:
       KeyError: If any step name in a sequence is not in step_registry.
   """
-  global step_sequences
-
   sequences = {
       "baoab_langevin": StepSequence(
           name="baoab_langevin",
@@ -788,7 +779,8 @@ def _initialize_step_sequences() -> None:
             f"Available steps: {list(step_registry.keys())}"
         )
 
-  step_sequences = sequences
+  step_sequences.clear()
+  step_sequences.update(sequences)
 
 
 def make_sequence(name: str, **kwargs) -> StepSequence:

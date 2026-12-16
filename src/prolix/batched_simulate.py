@@ -124,7 +124,7 @@ def remove_rotation_kabsch(
     R = reference * w  # (N, 3)
     H = P.T @ R  # (3, 3)
 
-    U, _, Vt = jnp.linalg.svd(H)
+    U, _, Vt = jnp.linalg.svd(H)  # ty: ignore[not-iterable, invalid-argument-type]  # Debt #4137
 
     # Correct for reflection
     d = jnp.linalg.det(U @ Vt)
@@ -326,7 +326,7 @@ def make_langevin_step(
         constr_pairs = padded_sys.constraint_pairs
         constr_lengths = padded_sys.constraint_lengths
         constr_mask = padded_sys.constraint_mask
-        has_constraints = jnp.any(constr_mask)
+        has_constraints = jnp.any(constr_mask) if constr_mask is not None else jnp.bool_(False)
         # Mass reshaped to (N, 1) for RATTLE functions
         mass_2d = m[:, None]
         
@@ -736,14 +736,10 @@ def safe_map(fn: Callable[[T], Any], batch: T, chunk_size: int | None = 1) -> An
     if num_chunks == 1:
         return jax.vmap(fn)(batch)
 
-    def map_fn(chunk_leaves):
-        chunk_batch = jax.tree_util.tree_unflatten(treedef, chunk_leaves)
-        return jax.vmap(fn)(chunk_batch)
-
     def _prepare(l):
         if not hasattr(l, "shape") or len(l.shape) == 0 or l.shape[0] != B:
-            l = jnp.broadcast_to(l, (B,) + l.shape)
-        return l.reshape((num_chunks, chunk_size) + l.shape[1:])
+            l = jnp.broadcast_to(l, (B, *l.shape))
+        return l.reshape((num_chunks, chunk_size, *l.shape[1:]))
     chunked_leaves = [ _prepare(l) for l in leaves ]
 
     # We use lax.scan over the leading dimension (num_chunks) to avoid unrolling memory
@@ -757,7 +753,7 @@ def safe_map(fn: Callable[[T], Any], batch: T, chunk_size: int | None = 1) -> An
     _, results = lax.scan(scan_fn, None, chunked_leaves)
 
     def unchunk(x):
-        return x.reshape((B,) + x.shape[2:])
+        return x.reshape((B, *x.shape[2:]))
 
     return jax.tree_util.tree_map(unchunk, results)
 
@@ -820,7 +816,7 @@ def batched_minimize(
     if len(fire_stage_steps) != 4:
         raise ValueError(f"fire_stage_steps must have 4 values, got {len(fire_stage_steps)}")
 
-    def minimize_single(sys: PaddedSystem) -> tuple[Array, Array]:
+    def minimize_single(sys: PaddedSystem) -> tuple[Array, Array, Array]:
         if sys.box_size is not None:
             displacement_fn, shift_fn = pbc.create_periodic_space(jnp.asarray(sys.box_size))
         else:
@@ -830,7 +826,9 @@ def batched_minimize(
         atom_mask = sys.atom_mask
         pad_mask_3d = sys.atom_mask[:, None]  # (N, 1)
 
-        def energy_fn(r, k_restraint=jnp.float32(0.0), selection_mask=None):
+        def energy_fn(r, k_restraint=None, selection_mask=None):
+            if k_restraint is None:
+                k_restraint = jnp.float32(0.0)
             if selection_mask is None: selection_mask = atom_mask
             sys_with_r = sys.replace(positions=r)
             e = single_padded_energy(sys_with_r, displacement_fn, soft_core_lambda=jnp.float32(1.0), implicit_solvent=not explicit_solvent)
@@ -921,7 +919,7 @@ def batched_minimize(
 
             # Per-step displacement cap (0.1Å), NO force capping
             # Carry: (step, state, best_r, best_rms)
-            def _make_fire_body(apply_fn, r_start):
+            def _make_fire_body(apply_fn, r_start, stage_num):
                 def fire_body_fn(carry):
                     i, state, best_r, best_rms = carry
                     r_before = state.position
@@ -942,7 +940,7 @@ def batched_minimize(
 
                     def _log_fire(rms_val, step_val, best_val):
                         import logging
-                        logging.getLogger("batched_simulate").info("      [FIRE stage %d step %d] rms_grad = %.6f  (best = %.6f)", stage_idx, int(step_val), float(rms_val), float(best_val))
+                        logging.getLogger("batched_simulate").info("      [FIRE stage %d step %d] rms_grad = %.6f  (best = %.6f)", stage_num, int(step_val), float(rms_val), float(best_val))
 
                     jax.lax.cond(i % 2000 == 0, lambda: jax.debug.callback(_log_fire, rms, i, new_best_rms), lambda: None)
 
@@ -966,11 +964,11 @@ def batched_minimize(
 
             # Init FIRE with zero velocity (reinit between stages)
             fire_state = fire_init_fn(r_current, mass=sys.masses)
-            body_fn = _make_fire_body(fire_apply_fn, r_current)
+            body_fn = _make_fire_body(fire_apply_fn, r_current, stage_idx)
             # while_loop instead of fori_loop: no reverse-mode AD needed,
             # so avoid scan's O(N) intermediate storage.
             _, fire_final, best_r_stage, best_rms_stage = lax.while_loop(
-                lambda carry: carry[0] < n_fire_steps,
+                lambda carry, _n=n_fire_steps: carry[0] < _n,
                 body_fn,
                 (jnp.int32(0), fire_state, r_current, jnp.float32(1e10)),
             )
@@ -1220,7 +1218,7 @@ def batched_equilibrate(
     B = positions.shape[0]
     keys = jax.random.split(rng, B)
     
-    results = safe_map(equilibrate_single, (system_index, positions, keys), chunk_size=chunk_size)
+    results = safe_map(equilibrate_single, (system_index, positions, keys), chunk_size=chunk_size)  # ty: ignore[invalid-argument-type]  # Debt #4137
     return results
 
 def batched_produce(
@@ -1302,8 +1300,8 @@ def safe_map_no_output(
 
     def _prepare(l):
         if not hasattr(l, "shape") or len(l.shape) == 0 or l.shape[0] != B:
-            l = jnp.broadcast_to(l, (B,) + l.shape)
-        return l.reshape((num_chunks, chunk_size) + l.shape[1:])
+            l = jnp.broadcast_to(l, (B, *l.shape))
+        return l.reshape((num_chunks, chunk_size, *l.shape[1:]))
     chunked_leaves = [ _prepare(l) for l in leaves ]
 
 
@@ -1318,7 +1316,7 @@ def safe_map_no_output(
     _, results = lax.scan(scan_fn, None, chunked_leaves)
 
     def unchunk(x):
-        return x.reshape((B,) + x.shape[2:])
+        return x.reshape((B, *x.shape[2:]))
 
     return jax.tree_util.tree_map(unchunk, results)
 
@@ -1386,7 +1384,7 @@ def batched_produce_streaming(
     B = state.positions.shape[0]
 
     def produce_single_streaming(
-        args: tuple[int, _LangevinState, Any],
+        args: tuple[int | Array, _LangevinState, Any],
     ) -> _LangevinState:
         sys_idx, s, local_batch_idx = args
         batch_idx = local_batch_idx + device_offset
@@ -1404,10 +1402,11 @@ def batched_produce_streaming(
 
         if write_batch_size > 1:
             # --- Batched IO path: accumulate frames, flush in batches ---
-            assert remaining_saves % write_batch_size == 0, (
-                f"write_batch_size={write_batch_size} must divide "
-                f"remaining_saves={remaining_saves}"
-            )
+            if remaining_saves % write_batch_size != 0:
+                raise ValueError(
+                    f"write_batch_size={write_batch_size} must divide "
+                    f"remaining_saves={remaining_saves}"
+                )
             n_batches = remaining_saves // write_batch_size
 
             def batch_step(carry, batch_save_idx):
@@ -1551,14 +1550,14 @@ def build_neighbor_list_jaxmd(
     displacement_fn, _ = space.free()
     neighbor_fn = partition.neighbor_list(
         displacement_fn,
-        box=1000.0,  # Large virtual box for free-space (implicit solvent)
+        box=1000.0,  # ty: ignore[invalid-argument-type]  # Debt #4137
         r_cutoff=cutoff,
         disable_cell_list=True,  # Brute-force O(N^2) build — fine for proteins
         format=partition.Dense,
         capacity_multiplier=capacity_multiplier,
         dr_threshold=dr_threshold,
     )
-    nbrs = neighbor_fn.allocate(positions)
+    nbrs = neighbor_fn.allocate(positions)  # ty: ignore[unresolved-attribute]  # Debt #4137
     return nbrs, neighbor_fn
 
 
@@ -1589,7 +1588,7 @@ def build_batched_neighbor_list_jaxmd(
     displacement_fn, _ = space.free()
     neighbor_fn = partition.neighbor_list(
         displacement_fn,
-        box=1000.0,
+        box=1000.0,  # ty: ignore[invalid-argument-type]  # Debt #4137
         r_cutoff=cutoff,
         disable_cell_list=True,
         format=partition.Dense,
@@ -1601,7 +1600,7 @@ def build_batched_neighbor_list_jaxmd(
     nbrs_list = []
     max_k = 0
     for i in range(B):
-        nbrs = neighbor_fn.allocate(batch_positions[i])
+        nbrs = neighbor_fn.allocate(batch_positions[i])  # ty: ignore[unresolved-attribute]  # Debt #4137
         nbrs_list.append(nbrs)
         max_k = max(max_k, nbrs.idx.shape[1])
 
@@ -1609,7 +1608,7 @@ def build_batched_neighbor_list_jaxmd(
     # then trim all to exactly max_k for uniform shapes
     padded_nbrs_list = []
     for i in range(B):
-        nbrs = neighbor_fn.allocate(batch_positions[i], extra_capacity=max_k)
+        nbrs = neighbor_fn.allocate(batch_positions[i], extra_capacity=max_k)  # ty: ignore[unresolved-attribute]  # Debt #4137
         padded_idx = nbrs.idx[:, :max_k]
         padded_nbrs = dataclasses.replace(nbrs, idx=padded_idx, max_occupancy=max_k)
         padded_nbrs_list.append(padded_nbrs)
@@ -1695,7 +1694,8 @@ def make_langevin_step_nl_dynamic(
         # The updated NL will be used by the NEXT step.
         # Buffer-aware conditional update: only call update() if max displacement
         # exceeds half the threshold.
-        d_pos = r - state.last_update_positions
+        last_upd = state.last_update_positions if state.last_update_positions is not None else r
+        d_pos = r - last_upd
         max_dr_sq = jnp.max(jnp.sum(d_pos**2, axis=-1))
         
         # JAX-MD update logic: rebuild if max_dr > dr_threshold / 2
@@ -1713,7 +1713,7 @@ def make_langevin_step_nl_dynamic(
         new_nbrs = jax.lax.cond(should_update, _perform_update, _skip_update, (r, nbrs))
         
         # Update last_update_positions if we updated
-        new_last_update_positions = jnp.where(should_update, r, state.last_update_positions)
+        new_last_update_positions = jnp.where(should_update, r, last_upd)
 
         # Accumulate overflow flag
         did_overflow = state.did_overflow | new_nbrs.did_buffer_overflow
@@ -1741,7 +1741,7 @@ def build_neighbor_list(
     n_padded: int,
     cutoff: float = 8.0,
     pad_k: int = 32,
-) -> Array:
+) -> tuple[Array, int]:
     """Build a static neighbor list for a single system on the host.
 
     Args:
@@ -2128,7 +2128,7 @@ def make_langevin_step_explicit(
         constr_pairs = padded_sys.constraint_pairs
         constr_lengths = padded_sys.constraint_lengths
         constr_mask = padded_sys.constraint_mask
-        has_constraints = jnp.any(constr_mask) if constr_mask is not None else False
+        has_constraints = jnp.any(constr_mask) if constr_mask is not None else jnp.bool_(False) if constr_mask is not None else False
         mass_2d = m[:, None]
         mask = padded_sys.atom_mask[:, None]
 
@@ -2176,13 +2176,15 @@ def make_langevin_step_explicit(
             r,
         )
 
+        box_arr = jnp.asarray(box) if box is not None else None
+
         # 2. Water (SETTLE)
         if water_indices is not None:
-            r = settle_positions(r, r_old, water_indices, box=box)
-        
+            r = settle_positions(r, r_old, water_indices, box=box_arr)
+
         # 3. PBC wrap (keep molecules whole)
-        if box is not None:
-             r = fix_water_geometry_padded(r, water_indices, box)
+        if box_arr is not None and water_indices is not None:
+            r = fix_water_geometry_padded(r, water_indices, box_arr)
 
         # --- Momentum correction for SHAKE/Settling ---
         p = p + mass_2d * (r - r_pre_shake) / dt

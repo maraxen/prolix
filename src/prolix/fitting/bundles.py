@@ -49,8 +49,8 @@ class ConformerBundle(eqx.Module):
 
     positions: Float[Array, "N_conf n_atoms 3"]
     forces_ref: Float[Array, "N_conf n_atoms 3"]
-    energies_ref: Float[Array, N_conf]
-    atom_mask: Bool[Array, n_atoms]
+    energies_ref: Float[Array, "N_conf"]  # noqa: UP037
+    atom_mask: Bool[Array, "n_atoms"]  # noqa: UP037
     n_conf: int = eqx.field(static=True)
     n_atoms: int = eqx.field(static=True)
 
@@ -110,8 +110,8 @@ class BatchedConformerBundle(eqx.Module):
     forces_ref: Float[Array, "B max_n_conf max_n_atoms 3"]
     energies_ref: Float[Array, "B max_n_conf"]
     atom_mask: Bool[Array, "B max_n_atoms"]
-    n_conf_real: Int[Array, B]
-    n_atoms_real: Int[Array, B]
+    n_conf_real: Int[Array, "B"]  # noqa: UP037
+    n_atoms_real: Int[Array, "B"]  # noqa: UP037
     n_mols: int = eqx.field(static=True)
     max_n_atoms: int = eqx.field(static=True)
     max_n_conf: int = eqx.field(static=True)

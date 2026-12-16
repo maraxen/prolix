@@ -48,8 +48,8 @@ class NHCState(IntegratorState):
     Adds M-length chain degree-of-freedom vectors for extended-system
     thermostat control.
     """
-    nhc_xi:  Float[Array, M]   # chain positions
-    nhc_vxi: Float[Array, M]   # chain velocities
+    nhc_xi:  Float[Array, "M"]   # noqa: UP037  # chain positions
+    nhc_vxi: Float[Array, "M"]   # noqa: UP037  # chain velocities
 
 
 @dataclass(frozen=True)

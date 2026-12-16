@@ -75,6 +75,8 @@ def load_system_bundle(pdb_path: str, ff_name: str = DEFAULT_FF) -> Any:
   spec = OutputSpec(parameterize_md=True, force_field=ff_path, coord_format=CoordFormat.Full)
   protein = parse_structure(pdb_path, spec)
 
+  if protein.atom_names is None:
+    raise InputError(f"proxide did not populate atom_names for {pdb_path}")
   masses = np.asarray(proxide.assign_masses(list(protein.atom_names)), dtype=np.float64)
 
   def _arr(name: str) -> Any:

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import jax
+import jax.core
 import jax.numpy as jnp
 import numpy as np
 from jax_md import space
@@ -14,7 +15,7 @@ from jax_md import space
 from prolix.constants import COULOMB_CONSTANT
 from prolix.padding import PaddedSystem
 
-try:
+if TYPE_CHECKING:
     from prolix.pallas_kernels import (
         pallas_angles_harmonic,
         pallas_bonded_all_fused,
@@ -28,21 +29,39 @@ try:
         pallas_torsions_4body,
         resolve_pallas_mode,
     )
-except ImportError:
-    pallas_angles_harmonic = None  # type: ignore[assignment]
-    pallas_bonded_all_fused = None  # type: ignore[assignment]
-    pallas_bonded_and_nonbonded_nl_fused = None  # type: ignore[assignment]
-    pallas_bonds_2body = None  # type: ignore[assignment]
-    pallas_cmap_torsions = None  # type: ignore[assignment]
-    pallas_exceptions_14 = None  # type: ignore[assignment]
-    pallas_gb_ace_nl = None  # type: ignore[assignment]
-    pallas_nonbonded_nl = None  # type: ignore[assignment]
-    pallas_pme_exclusion_pairs = None  # type: ignore[assignment]
-    pallas_torsions_4body = None  # type: ignore[assignment]
+else:
+    try:
+        from prolix.pallas_kernels import (
+            pallas_angles_harmonic,
+            pallas_bonded_all_fused,
+            pallas_bonded_and_nonbonded_nl_fused,
+            pallas_bonds_2body,
+            pallas_cmap_torsions,
+            pallas_exceptions_14,
+            pallas_gb_ace_nl,
+            pallas_nonbonded_nl,
+            pallas_pme_exclusion_pairs,
+            pallas_torsions_4body,
+            resolve_pallas_mode,
+        )
+    except ImportError:
+        pallas_angles_harmonic = None
+        pallas_bonded_all_fused = None
+        pallas_bonded_and_nonbonded_nl_fused = None
+        pallas_bonds_2body = None
+        pallas_cmap_torsions = None
+        pallas_exceptions_14 = None
+        pallas_gb_ace_nl = None
+        pallas_nonbonded_nl = None
+        pallas_pme_exclusion_pairs = None
+        pallas_torsions_4body = None
 
-    def resolve_pallas_mode(*, use_pallas: bool | None = None, interpret: bool | None = None) -> tuple[bool, bool]:
-        del use_pallas, interpret
-        return False, False
+        def resolve_pallas_mode(
+            use_pallas: bool | None = None,
+            env_var: str = "PROLIX_USE_PALLAS",
+        ) -> tuple[bool, bool]:
+            del use_pallas, env_var
+            return False, False
 
 _ORIG_PALLAS_BONDED_ALL_FUSED = pallas_bonded_all_fused
 _ORIG_PALLAS_NONBONDED_NL = pallas_nonbonded_nl
@@ -72,15 +91,17 @@ from prolix.physics.neighbor_list import (
     get_neighbor_exclusion_scales,
 )
 from prolix.physics.optimization import chunked_coulomb_energy_nl, chunked_lj_energy_nl
-
-try:
-    from prolix.physics.pallas_generalized_born import pallas_gbsa_dense
-except ImportError:
-    pallas_gbsa_dense = None  # type: ignore[assignment]
 from prolix.physics.pme import make_spme_energy_fn, spme_background_energy
 
 if TYPE_CHECKING:
     from jax_md.util import Array
+
+    from prolix.physics.pallas_generalized_born import pallas_gbsa_dense
+else:
+    try:
+        from prolix.physics.pallas_generalized_born import pallas_gbsa_dense
+    except ImportError:
+        pallas_gbsa_dense = None
 
 # ==============================================================================
 # POSITION RESTRAINTS (for FIRE minimization)
@@ -163,14 +184,14 @@ def _exception_energy_masked(
     mask: Array | None,
     displacement_fn: space.DisplacementFn,
     *,
-    soft_core_lambda: Array | None = None,
+    soft_core_lambda: Array | float | None = None,
     softcore_alpha: float = 0.5,
     softcore_exponent: int = 2,
     lambda_elec: Array | float | None = None,
     soft_coulomb: bool = False,
 ) -> Array:
     """Explicit 1-4 exception LJ + bare Coulomb energy with optional Beutler softcore."""
-    if pairs is None or pairs.shape[0] == 0:
+    if pairs is None or sigmas is None or epsilons is None or chargeprods is None or pairs.shape[0] == 0:
         return jnp.array(0.0, dtype=r.dtype)
     n = r.shape[0]
     i_safe = jnp.clip(pairs[:, 0].astype(jnp.int32), 0, max(n - 1, 0))
@@ -517,7 +538,7 @@ def _pme_exclusion_correction_from_pairs(
 
 
 def _box_for_displacement_fn(
-    sys_box: Array | None,
+    sys_box: Array | np.ndarray | None,
     displacement_fn: space.DisplacementFn,
 ) -> Array | None:
     """Return periodic box array iff displacement_fn has a periodic closure."""
@@ -569,7 +590,9 @@ def _pme_reciprocal_and_corrections(
             correct, see test_nl_kernel_exclusion_parity.py).
     """
 
-    box_arr = jnp.asarray(sys.box_size)
+    if sys.box_size is None:
+        return e_elec, e_lj
+
     try:
         box_np = np.asarray(sys.box_size, dtype=np.float64)
         diag_np = np.diag(box_np) if box_np.ndim == 2 else box_np
@@ -604,6 +627,7 @@ def _pme_reciprocal_and_corrections(
             pallas_enabled, interpret = resolve_pallas_mode(use_pallas=use_pallas)
             if (
                 sys.excl_pair_indices is not None
+                and sys.excl_pair_scales_elec is not None
                 and sys.excl_pair_indices.shape[0] > 0
             ):
                 if pallas_enabled and pallas_pme_exclusion_pairs is not None:
@@ -666,7 +690,7 @@ def _pme_reciprocal_and_corrections(
             safe_sigmas = jnp.where(sys.atom_mask, sys.sigmas, jnp.float32(1.0))
             safe_epsilons = jnp.where(sys.atom_mask, sys.epsilons, jnp.float32(0.0))
             e_lj = e_lj + explicit_corrections.lj_dispersion_tail_energy(
-                box_arr,
+                jnp.asarray(sys.box_size),
                 safe_sigmas,
                 safe_epsilons,
                 float(sys.nonbonded_cutoff),
@@ -696,7 +720,7 @@ def _resolve_active_atoms(
             if nr > 0:
                 v_blk = ((nr + 31) // 32) * 32
                 return max(min(32, int(n_atoms)), min(v_blk, int(n_atoms)))
-        except Exception:
+        except (TypeError, ValueError, jax.errors.ConcretizationTypeError):
             pass
     if atom_mask is not None and not isinstance(atom_mask, jax.core.Tracer):
         try:
@@ -707,7 +731,7 @@ def _resolve_active_atoms(
             if nz.size > 0:
                 v_blk = ((int(nz[-1]) + 1 + 31) // 32) * 32
                 return max(min(32, int(n_atoms)), min(v_blk, int(n_atoms)))
-        except Exception:
+        except (TypeError, ValueError, jax.errors.ConcretizationTypeError):
             pass
     return int(n_atoms)
 
@@ -716,7 +740,7 @@ def single_padded_energy(
     sys: PaddedSystem,
     displacement_fn: space.DisplacementFn,
     implicit_solvent: bool = True,
-    soft_core_lambda: Array = jnp.array(1.0),
+    soft_core_lambda: Array | float | None = None,
     neighbor: Any = None,
     lj_switch_width: float = 0.0,
     use_dispersion_correction: bool = True,
@@ -790,6 +814,10 @@ def single_padded_energy(
             exclusion data itself were independently ruled out and remain
             ruled out; see the decision doc for the full trail.)
     """
+    if soft_core_lambda is None:
+        soft_core_lambda = jnp.array(1.0)
+    else:
+        soft_core_lambda = jnp.asarray(soft_core_lambda)
     r = sys.positions
     pallas_enabled, interpret = resolve_pallas_mode(use_pallas=use_pallas)
     box_pbc = _box_for_displacement_fn(sys.box_size, displacement_fn)
@@ -1025,9 +1053,11 @@ def single_padded_energy(
                 return_forces=True,
             )
             f_tot_gb = f_bonded + f_gbsa
-            if getattr(sys, "r_ref", None) is not None and getattr(sys, "k_restraint", None) is not None:
+            r_ref = getattr(sys, "r_ref", None)
+            k_restraint = getattr(sys, "k_restraint", None)
+            if r_ref is not None and k_restraint is not None:
                 f_tot_gb = f_tot_gb - (
-                    sys.k_restraint * (r - sys.r_ref) * sys.atom_mask[:, None]
+                    k_restraint * (r - r_ref) * sys.atom_mask[:, None]
                 ).astype(f_tot_gb.dtype)
             return f_tot_gb.astype(r.dtype)
         return -jax.grad(
@@ -1056,56 +1086,59 @@ def single_padded_energy(
             imp_is_harm = sys.improper_params is not None and (
                 sys.improper_params.shape[-1] == 2 or not bool(getattr(sys, "improper_is_periodic", True))
             )
-            e_bond = pallas_bonded_and_nonbonded_nl_fused(
-                r,
-                sys.charges,
-                sys.sigmas,
-                sys.epsilons,
-                sys.atom_mask,
-                nb_raw,
-                sys.excl_indices,
-                sys.excl_scales_vdw,
-                sys.excl_scales_elec,
-                bonds=sys.bonds,
-                bond_params=sys.bond_params,
-                bond_mask=sys.bond_mask,
-                urey_bradley_bonds=sys.urey_bradley_bonds,
-                urey_bradley_params=sys.urey_bradley_params,
-                urey_bradley_mask=sys.urey_bradley_mask,
-                angles=sys.angles,
-                angle_params=sys.angle_params,
-                angle_mask=sys.angle_mask,
-                dihedrals=sys.dihedrals,
-                dihedral_params=sys.dihedral_params,
-                dihedral_mask=sys.dihedral_mask,
-                impropers=sys.impropers,
-                improper_params=sys.improper_params,
-                improper_mask=sys.improper_mask,
-                improper_is_harmonic=imp_is_harm,
-                exception_pairs=getattr(sys, "exception_pairs", None),
-                exception_sigmas=getattr(sys, "exception_sigmas", None),
-                exception_epsilons=getattr(sys, "exception_epsilons", None),
-                exception_chargeprods=getattr(sys, "exception_chargeprods", None),
-                exception_mask=getattr(sys, "exception_mask", None),
-                cmap_torsions=sys.cmap_torsions,
-                cmap_indices=sys.cmap_indices,
-                cmap_mask=sys.cmap_mask,
-                cmap_coeffs=sys.cmap_coeffs,
-                cmap_first_is_psi=True,
-                box=box_pbc,
-                pme_alpha=float(sys.pme_alpha) if is_pme else 0.0,
-                cutoff=float(sys.nonbonded_cutoff),
-                lj_switch_width=eff_switch,
-                soft_core_lambda=soft_core_lambda,
-                softcore_alpha=sc_alpha,
-                softcore_exponent=sc_exp,
-                include_pme_excl_erf=is_pme,
-                excl_mode=excl_mode,
-                dist_eps=1e-10,
-                b0_is_ji=True,
-                interpret=interpret,
-                max_k_tiles=nb_mkt,
-                first_pure_water_block=first_pure_water_block,
+            e_bond = cast(
+                "Array",
+                pallas_bonded_and_nonbonded_nl_fused(
+                    r,
+                    sys.charges,
+                    sys.sigmas,
+                    sys.epsilons,
+                    sys.atom_mask,
+                    nb_raw,
+                    sys.excl_indices,
+                    sys.excl_scales_vdw,
+                    sys.excl_scales_elec,
+                    bonds=sys.bonds,
+                    bond_params=sys.bond_params,
+                    bond_mask=sys.bond_mask,
+                    urey_bradley_bonds=sys.urey_bradley_bonds,
+                    urey_bradley_params=sys.urey_bradley_params,
+                    urey_bradley_mask=sys.urey_bradley_mask,
+                    angles=sys.angles,
+                    angle_params=sys.angle_params,
+                    angle_mask=sys.angle_mask,
+                    dihedrals=sys.dihedrals,
+                    dihedral_params=sys.dihedral_params,
+                    dihedral_mask=sys.dihedral_mask,
+                    impropers=sys.impropers,
+                    improper_params=sys.improper_params,
+                    improper_mask=sys.improper_mask,
+                    improper_is_harmonic=imp_is_harm,
+                    exception_pairs=getattr(sys, "exception_pairs", None),
+                    exception_sigmas=getattr(sys, "exception_sigmas", None),
+                    exception_epsilons=getattr(sys, "exception_epsilons", None),
+                    exception_chargeprods=getattr(sys, "exception_chargeprods", None),
+                    exception_mask=getattr(sys, "exception_mask", None),
+                    cmap_torsions=sys.cmap_torsions,
+                    cmap_indices=sys.cmap_indices,
+                    cmap_mask=sys.cmap_mask,
+                    cmap_coeffs=sys.cmap_coeffs,
+                    cmap_first_is_psi=True,
+                    box=box_pbc,
+                    pme_alpha=float(sys.pme_alpha) if is_pme else 0.0,
+                    cutoff=float(sys.nonbonded_cutoff),
+                    lj_switch_width=eff_switch,
+                    soft_core_lambda=soft_core_lambda,
+                    softcore_alpha=sc_alpha,
+                    softcore_exponent=sc_exp,
+                    include_pme_excl_erf=is_pme,
+                    excl_mode=excl_mode,
+                    dist_eps=1e-10,
+                    b0_is_ji=True,
+                    interpret=interpret,
+                    max_k_tiles=nb_mkt,
+                    first_pure_water_block=first_pure_water_block,
+                ),
             )
             e_ub = jnp.asarray(0.0, dtype=r.dtype)
             e_angle = jnp.asarray(0.0, dtype=r.dtype)
@@ -1244,13 +1277,14 @@ def single_padded_energy(
                     excl_mode=excl_mode,
                     interpret=interpret,
                 )
-                excl_scale_elec = (
-                    sys.dense_excl_scale_elec
-                    if sys.dense_excl_scale_elec is not None
-                    else jax.lax.stop_gradient(
+                if sys.dense_excl_scale_elec is not None:
+                    excl_scale_elec = sys.dense_excl_scale_elec
+                elif sys.excl_indices is not None and sys.excl_scales_elec is not None:
+                    excl_scale_elec = jax.lax.stop_gradient(
                         _build_dense_exclusion_scales(sys.excl_indices, sys.excl_scales_elec, N)
                     )
-                )
+                else:
+                    excl_scale_elec = jnp.ones((N, N), dtype=r.dtype)
                 e_elec = _coulomb_energy_masked(
                     r,
                     sys.charges,
@@ -1318,16 +1352,20 @@ def single_padded_energy(
         # necessary.
         if sys.dense_excl_scale_vdw is not None:
             excl_scale_vdw = sys.dense_excl_scale_vdw
-        else:
+        elif sys.excl_indices is not None and sys.excl_scales_vdw is not None:
             excl_scale_vdw = jax.lax.stop_gradient(_build_dense_exclusion_scales(
                 sys.excl_indices, sys.excl_scales_vdw, N,
             ))
+        else:
+            excl_scale_vdw = jnp.ones((N, N), dtype=r.dtype)
         if sys.dense_excl_scale_elec is not None:
             excl_scale_elec = sys.dense_excl_scale_elec
-        else:
+        elif sys.excl_indices is not None and sys.excl_scales_elec is not None:
             excl_scale_elec = jax.lax.stop_gradient(_build_dense_exclusion_scales(
                 sys.excl_indices, sys.excl_scales_elec, N,
             ))
+        else:
+            excl_scale_elec = jnp.ones((N, N), dtype=r.dtype)
 
         elec_method = str(getattr(sys, "electrostatic_method", "pme")).lower()
         with jax.named_scope("dense_lj_direct"):
@@ -1420,25 +1458,28 @@ def single_padded_energy(
 
     if implicit_solvent:
         if _use_pallas_gbsa_energy:
-            e_solv = pallas_gbsa_dense(
-                r,
-                sys.charges,
-                sys.radii,
-                sys.scaled_radii,
-                sys.atom_mask,
-                sigmas=sys.sigmas,
-                epsilons=sys.epsilons,
-                excl_indices=sys.excl_indices,
-                excl_scales_vdw=sys.excl_scales_vdw,
-                excl_scales_elec=sys.excl_scales_elec,
-                solvent_dielectric=float(getattr(sys, "solvent_dielectric", 78.5)),
-                solute_dielectric=float(getattr(sys, "solute_dielectric", 1.0)),
-                dielectric_offset=float(getattr(sys, "dielectric_offset", 0.09)),
-                surface_tension=float(getattr(sys, "surface_tension", 0.0054)),
-                include_ace=True,
-                include_lj_coulomb=True,
-                interpret=interpret,
-                return_forces=False,
+            e_solv = cast(
+                "Array",
+                pallas_gbsa_dense(
+                    r,
+                    sys.charges,
+                    sys.radii,
+                    sys.scaled_radii,
+                    sys.atom_mask,
+                    sigmas=sys.sigmas,
+                    epsilons=sys.epsilons,
+                    excl_indices=sys.excl_indices,
+                    excl_scales_vdw=sys.excl_scales_vdw,
+                    excl_scales_elec=sys.excl_scales_elec,
+                    solvent_dielectric=float(getattr(sys, "solvent_dielectric", 78.5)),
+                    solute_dielectric=float(getattr(sys, "solute_dielectric", 1.0)),
+                    dielectric_offset=float(getattr(sys, "dielectric_offset", 0.09)),
+                    surface_tension=float(getattr(sys, "surface_tension", 0.0054)),
+                    include_ace=True,
+                    include_lj_coulomb=True,
+                    interpret=interpret,
+                    return_forces=False,
+                ),
             )
         else:
             safe_charges = jnp.where(sys.atom_mask, sys.charges, jnp.zeros_like(sys.charges))
@@ -1480,7 +1521,7 @@ def single_padded_energy(
         e_solv = 0.0
 
     e_cosolv_rep = jnp.float32(0.0)
-    if getattr(sys, "cosolvent_group_id", None) is not None and getattr(sys, "cosolvent_mol_id", None) is not None:
+    if sys.cosolvent_group_id is not None and sys.cosolvent_mol_id is not None:
         e_cosolv_rep = cosolvent_repulsive_energy(
             r,
             sys.cosolvent_group_id,
@@ -1503,7 +1544,7 @@ def single_padded_force(
     displacement_fn: space.DisplacementFn,
     implicit_solvent: bool = True,
     explicit_solvent: bool = False,
-    soft_core_lambda: Array = jnp.array(1.0),
+    soft_core_lambda: Array | float | None = None,
     use_flash: bool = True,
     flash_tile_size: int = 256,
     flash_remat: bool = True,
@@ -1532,6 +1573,10 @@ def single_padded_force(
     Returns:
         Forces (N, 3) in kcal/mol/Å. F = -dE/dr.
     """
+    if soft_core_lambda is None:
+        soft_core_lambda = jnp.array(1.0)
+    else:
+        soft_core_lambda = jnp.asarray(soft_core_lambda)
     r = sys.positions
     N = len(sys.atom_mask)
     pallas_enabled, interpret = resolve_pallas_mode(use_pallas=use_pallas)
@@ -1687,7 +1732,7 @@ def single_padded_force(
             f_nonbonded = flash_explicit_forces(
                 sys,
                 T=flash_tile_size,
-                soft_core_lambda=soft_core_lambda,
+                soft_core_lambda=cast("Any", soft_core_lambda),
                 remat=flash_remat,
                 use_pallas=use_pallas,
             )
@@ -1695,7 +1740,7 @@ def single_padded_force(
             f_nonbonded = flash_nonbonded_forces(
                 sys,
                 T=flash_tile_size,
-                soft_core_lambda=soft_core_lambda,
+                soft_core_lambda=cast("Any", soft_core_lambda),
             )
         total_force = (bonded_force + f_nonbonded) * sys.atom_mask[:, None]
     else:
@@ -1703,7 +1748,7 @@ def single_padded_force(
 
         if sys.dense_excl_scale_vdw is not None:
             excl_scale_vdw = sys.dense_excl_scale_vdw
-        elif sys.excl_indices is not None:
+        elif sys.excl_indices is not None and sys.excl_scales_vdw is not None:
             excl_scale_vdw = jax.lax.stop_gradient(_build_dense_exclusion_scales(
                 sys.excl_indices, sys.excl_scales_vdw, N,
             ))
@@ -1711,7 +1756,7 @@ def single_padded_force(
             excl_scale_vdw = None
         if sys.dense_excl_scale_elec is not None:
             excl_scale_elec = sys.dense_excl_scale_elec
-        elif sys.excl_indices is not None:
+        elif sys.excl_indices is not None and sys.excl_scales_elec is not None:
             excl_scale_elec = jax.lax.stop_gradient(_build_dense_exclusion_scales(
                 sys.excl_indices, sys.excl_scales_elec, N,
             ))
@@ -1775,12 +1820,14 @@ def single_padded_force(
 
         total_force = bonded_force + f_lj + f_coulomb + f_solv
 
-    if getattr(sys, "cosolvent_group_id", None) is not None and getattr(sys, "cosolvent_mol_id", None) is not None:
+    if sys.cosolvent_group_id is not None and sys.cosolvent_mol_id is not None:
+        cg_id = sys.cosolvent_group_id
+        cm_id = sys.cosolvent_mol_id
         f_cosolv_rep = -jax.grad(
             lambda pos: cosolvent_repulsive_energy(
                 pos,
-                sys.cosolvent_group_id,
-                sys.cosolvent_mol_id,
+                cg_id,
+                cm_id,
                 displacement_fn,
                 eps_kcal=float(getattr(sys, "cosolvent_repulsive_eps", 0.01)),
                 r0_angstrom=float(getattr(sys, "cosolvent_repulsive_r0", 10.0)),
@@ -1814,7 +1861,7 @@ def make_batched_energy_fn(
 
 def _make_lj_energy_nl_cvjp(
     neighbor_idx,
-    soft_core_lambda=jnp.float32(1.0),
+    soft_core_lambda=None,
     excl_scales_vdw=None,
     softcore_alpha: float = 0.5,
     softcore_exponent: int = 2,
@@ -1832,6 +1879,8 @@ def _make_lj_energy_nl_cvjp(
     This eliminates the expensive gather→scatter-add pattern that standard
     JAX autodiff generates for r[safe_idx] operations.
     """
+    if soft_core_lambda is None:
+        soft_core_lambda = jnp.float32(1.0)
     N_sentinel = neighbor_idx.shape[0]  # = N (padded atom count)
 
     def _compute_intermediates(r, sigmas, epsilons):
@@ -1965,7 +2014,7 @@ def single_padded_energy_nl_cvjp(
     neighbor_idx: Array,
     displacement_fn: space.DisplacementFn,
     implicit_solvent: bool = True,
-    soft_core_lambda: Array = jnp.array(1.0),
+    soft_core_lambda: Array | float | None = None,
     use_pallas: bool | None = None,
     excl_mode: str = "table",
 ) -> Array:
@@ -1977,6 +2026,10 @@ def single_padded_energy_nl_cvjp(
 
     Together this minimizes both compute and memory in the gradient pass.
     """
+    if soft_core_lambda is None:
+        soft_core_lambda = jnp.array(1.0)
+    else:
+        soft_core_lambda = jnp.asarray(soft_core_lambda)
     r = sys.positions
     pallas_enabled, interpret = resolve_pallas_mode(use_pallas=use_pallas)
     box_pbc = _box_for_displacement_fn(sys.box_size, displacement_fn)
@@ -2012,54 +2065,57 @@ def single_padded_energy_nl_cvjp(
         imp_is_harm = sys.improper_params is not None and (
             sys.improper_params.shape[-1] == 2 or not bool(getattr(sys, "improper_is_periodic", True))
         )
-        e_bond = pallas_bonded_and_nonbonded_nl_fused(
-            r,
-            sys.charges,
-            sys.sigmas,
-            sys.epsilons,
-            sys.atom_mask,
-            nb_idx,
-            sys.excl_indices,
-            sys.excl_scales_vdw,
-            sys.excl_scales_elec,
-            bonds=sys.bonds,
-            bond_params=sys.bond_params,
-            bond_mask=sys.bond_mask,
-            urey_bradley_bonds=sys.urey_bradley_bonds,
-            urey_bradley_params=sys.urey_bradley_params,
-            urey_bradley_mask=sys.urey_bradley_mask,
-            angles=sys.angles,
-            angle_params=sys.angle_params,
-            angle_mask=sys.angle_mask,
-            dihedrals=sys.dihedrals,
-            dihedral_params=sys.dihedral_params,
-            dihedral_mask=sys.dihedral_mask,
-            impropers=sys.impropers,
-            improper_params=sys.improper_params,
-            improper_mask=sys.improper_mask,
-            improper_is_harmonic=imp_is_harm,
-            exception_pairs=getattr(sys, "exception_pairs", None),
-            exception_sigmas=getattr(sys, "exception_sigmas", None),
-            exception_epsilons=getattr(sys, "exception_epsilons", None),
-            exception_chargeprods=getattr(sys, "exception_chargeprods", None),
-            exception_mask=getattr(sys, "exception_mask", None),
-            cmap_torsions=sys.cmap_torsions,
-            cmap_indices=sys.cmap_indices,
-            cmap_mask=sys.cmap_mask,
-            cmap_coeffs=sys.cmap_coeffs,
-            cmap_first_is_psi=True,
-            box=None,
-            pme_alpha=0.0,
-            cutoff=1e9,
-            lj_switch_width=0.0,
-            soft_core_lambda=soft_core_lambda,
-            softcore_alpha=sc_alpha,
-            softcore_exponent=sc_exp,
-            include_pme_excl_erf=False,
-            excl_mode=excl_mode,
-            dist_eps=1e-10,
-            b0_is_ji=True,
-            interpret=interpret,
+        e_bond = cast(
+            "Array",
+            pallas_bonded_and_nonbonded_nl_fused(
+                r,
+                sys.charges,
+                sys.sigmas,
+                sys.epsilons,
+                sys.atom_mask,
+                nb_idx,
+                sys.excl_indices,
+                sys.excl_scales_vdw,
+                sys.excl_scales_elec,
+                bonds=sys.bonds,
+                bond_params=sys.bond_params,
+                bond_mask=sys.bond_mask,
+                urey_bradley_bonds=sys.urey_bradley_bonds,
+                urey_bradley_params=sys.urey_bradley_params,
+                urey_bradley_mask=sys.urey_bradley_mask,
+                angles=sys.angles,
+                angle_params=sys.angle_params,
+                angle_mask=sys.angle_mask,
+                dihedrals=sys.dihedrals,
+                dihedral_params=sys.dihedral_params,
+                dihedral_mask=sys.dihedral_mask,
+                impropers=sys.impropers,
+                improper_params=sys.improper_params,
+                improper_mask=sys.improper_mask,
+                improper_is_harmonic=imp_is_harm,
+                exception_pairs=getattr(sys, "exception_pairs", None),
+                exception_sigmas=getattr(sys, "exception_sigmas", None),
+                exception_epsilons=getattr(sys, "exception_epsilons", None),
+                exception_chargeprods=getattr(sys, "exception_chargeprods", None),
+                exception_mask=getattr(sys, "exception_mask", None),
+                cmap_torsions=sys.cmap_torsions,
+                cmap_indices=sys.cmap_indices,
+                cmap_mask=sys.cmap_mask,
+                cmap_coeffs=sys.cmap_coeffs,
+                cmap_first_is_psi=True,
+                box=None,
+                pme_alpha=0.0,
+                cutoff=1e9,
+                lj_switch_width=0.0,
+                soft_core_lambda=soft_core_lambda,
+                softcore_alpha=sc_alpha,
+                softcore_exponent=sc_exp,
+                include_pme_excl_erf=False,
+                excl_mode=excl_mode,
+                dist_eps=1e-10,
+                b0_is_ji=True,
+                interpret=interpret,
+            ),
         )
         e_ub = jnp.asarray(0.0, dtype=r.dtype)
         e_angle = jnp.asarray(0.0, dtype=r.dtype)
@@ -2180,9 +2236,17 @@ def single_padded_energy_nl_cvjp(
         e_elec = jnp.asarray(0.0, dtype=r.dtype)
     else:
         # Compute (N, K) exclusion scales for neighbor list
-        excl_scales_vdw_nl, excl_scales_elec_nl = get_neighbor_exclusion_scales(
-            sys.excl_indices, sys.excl_scales_vdw, sys.excl_scales_elec, nb_clean,
-        )
+        if (
+            sys.excl_indices is not None
+            and sys.excl_scales_vdw is not None
+            and sys.excl_scales_elec is not None
+        ):
+            excl_scales_vdw_nl, excl_scales_elec_nl = get_neighbor_exclusion_scales(
+                sys.excl_indices, sys.excl_scales_vdw, sys.excl_scales_elec, nb_clean,
+            )
+        else:
+            excl_scales_vdw_nl = jnp.ones_like(nb_clean, dtype=r.dtype)
+            excl_scales_elec_nl = jnp.ones_like(nb_clean, dtype=r.dtype)
 
         # LJ with custom VJP (analytical forces, no scatter-add)
         lj_fn = _make_lj_energy_nl_cvjp(
@@ -2253,7 +2317,7 @@ def single_padded_energy_nl_cvjp(
         e_solv = 0.0
 
     e_cosolv_rep = jnp.float32(0.0)
-    if getattr(sys, "cosolvent_group_id", None) is not None and getattr(sys, "cosolvent_mol_id", None) is not None:
+    if sys.cosolvent_group_id is not None and sys.cosolvent_mol_id is not None:
         e_cosolv_rep = cosolvent_repulsive_energy(
             r,
             sys.cosolvent_group_id,
@@ -2306,7 +2370,7 @@ def single_padded_energy_nl(
     neighbor_idx: Array,
     displacement_fn: space.DisplacementFn,
     implicit_solvent: bool = True,
-    soft_core_lambda: Array = jnp.array(1.0),
+    soft_core_lambda: Array | float | None = None,
     use_pallas: bool | None = None,
     excl_mode: str = "table",
 ) -> Array:
@@ -2325,6 +2389,10 @@ def single_padded_energy_nl(
     Returns:
         Total potential energy (scalar).
     """
+    if soft_core_lambda is None:
+        soft_core_lambda = jnp.array(1.0)
+    else:
+        soft_core_lambda = jnp.asarray(soft_core_lambda)
     r = sys.positions
     pallas_enabled, interpret = resolve_pallas_mode(use_pallas=use_pallas)
     box_pbc = _box_for_displacement_fn(sys.box_size, displacement_fn)
@@ -2360,54 +2428,57 @@ def single_padded_energy_nl(
         imp_is_harm = sys.improper_params is not None and (
             sys.improper_params.shape[-1] == 2 or not bool(getattr(sys, "improper_is_periodic", True))
         )
-        e_bond = pallas_bonded_and_nonbonded_nl_fused(
-            r,
-            sys.charges,
-            sys.sigmas,
-            sys.epsilons,
-            sys.atom_mask,
-            nb_idx,
-            sys.excl_indices,
-            sys.excl_scales_vdw,
-            sys.excl_scales_elec,
-            bonds=sys.bonds,
-            bond_params=sys.bond_params,
-            bond_mask=sys.bond_mask,
-            urey_bradley_bonds=sys.urey_bradley_bonds,
-            urey_bradley_params=sys.urey_bradley_params,
-            urey_bradley_mask=sys.urey_bradley_mask,
-            angles=sys.angles,
-            angle_params=sys.angle_params,
-            angle_mask=sys.angle_mask,
-            dihedrals=sys.dihedrals,
-            dihedral_params=sys.dihedral_params,
-            dihedral_mask=sys.dihedral_mask,
-            impropers=sys.impropers,
-            improper_params=sys.improper_params,
-            improper_mask=sys.improper_mask,
-            improper_is_harmonic=imp_is_harm,
-            exception_pairs=getattr(sys, "exception_pairs", None),
-            exception_sigmas=getattr(sys, "exception_sigmas", None),
-            exception_epsilons=getattr(sys, "exception_epsilons", None),
-            exception_chargeprods=getattr(sys, "exception_chargeprods", None),
-            exception_mask=getattr(sys, "exception_mask", None),
-            cmap_torsions=sys.cmap_torsions,
-            cmap_indices=sys.cmap_indices,
-            cmap_mask=sys.cmap_mask,
-            cmap_coeffs=sys.cmap_coeffs,
-            cmap_first_is_psi=True,
-            box=None,
-            pme_alpha=0.0,
-            cutoff=1e9,
-            lj_switch_width=0.0,
-            soft_core_lambda=soft_core_lambda,
-            softcore_alpha=sc_alpha,
-            softcore_exponent=sc_exp,
-            include_pme_excl_erf=False,
-            excl_mode=excl_mode,
-            dist_eps=1e-10,
-            b0_is_ji=True,
-            interpret=interpret,
+        e_bond = cast(
+            "Array",
+            pallas_bonded_and_nonbonded_nl_fused(
+                r,
+                sys.charges,
+                sys.sigmas,
+                sys.epsilons,
+                sys.atom_mask,
+                nb_idx,
+                sys.excl_indices,
+                sys.excl_scales_vdw,
+                sys.excl_scales_elec,
+                bonds=sys.bonds,
+                bond_params=sys.bond_params,
+                bond_mask=sys.bond_mask,
+                urey_bradley_bonds=sys.urey_bradley_bonds,
+                urey_bradley_params=sys.urey_bradley_params,
+                urey_bradley_mask=sys.urey_bradley_mask,
+                angles=sys.angles,
+                angle_params=sys.angle_params,
+                angle_mask=sys.angle_mask,
+                dihedrals=sys.dihedrals,
+                dihedral_params=sys.dihedral_params,
+                dihedral_mask=sys.dihedral_mask,
+                impropers=sys.impropers,
+                improper_params=sys.improper_params,
+                improper_mask=sys.improper_mask,
+                improper_is_harmonic=imp_is_harm,
+                exception_pairs=getattr(sys, "exception_pairs", None),
+                exception_sigmas=getattr(sys, "exception_sigmas", None),
+                exception_epsilons=getattr(sys, "exception_epsilons", None),
+                exception_chargeprods=getattr(sys, "exception_chargeprods", None),
+                exception_mask=getattr(sys, "exception_mask", None),
+                cmap_torsions=sys.cmap_torsions,
+                cmap_indices=sys.cmap_indices,
+                cmap_mask=sys.cmap_mask,
+                cmap_coeffs=sys.cmap_coeffs,
+                cmap_first_is_psi=True,
+                box=None,
+                pme_alpha=0.0,
+                cutoff=1e9,
+                lj_switch_width=0.0,
+                soft_core_lambda=soft_core_lambda,
+                softcore_alpha=sc_alpha,
+                softcore_exponent=sc_exp,
+                include_pme_excl_erf=False,
+                excl_mode=excl_mode,
+                dist_eps=1e-10,
+                b0_is_ji=True,
+                interpret=interpret,
+            ),
         )
         e_ub = jnp.asarray(0.0, dtype=r.dtype)
         e_angle = jnp.asarray(0.0, dtype=r.dtype)
@@ -2528,9 +2599,17 @@ def single_padded_energy_nl(
         e_elec = jnp.asarray(0.0, dtype=r.dtype)
     else:
         # Non-bonded: O(N*K) via neighbor list
-        excl_scales_vdw_nl, excl_scales_elec_nl = get_neighbor_exclusion_scales(
-            sys.excl_indices, sys.excl_scales_vdw, sys.excl_scales_elec, nb_clean,
-        )
+        if (
+            sys.excl_indices is not None
+            and sys.excl_scales_vdw is not None
+            and sys.excl_scales_elec is not None
+        ):
+            excl_scales_vdw_nl, excl_scales_elec_nl = get_neighbor_exclusion_scales(
+                sys.excl_indices, sys.excl_scales_vdw, sys.excl_scales_elec, nb_clean,
+            )
+        else:
+            excl_scales_vdw_nl = jnp.ones_like(nb_clean, dtype=r.dtype)
+            excl_scales_elec_nl = jnp.ones_like(nb_clean, dtype=r.dtype)
 
         e_lj = _lj_energy_neighbor_list(
             r, sys.sigmas, sys.epsilons, nb_clean,
@@ -2596,7 +2675,7 @@ def single_padded_energy_nl(
         e_solv = 0.0
 
     e_cosolv_rep = jnp.float32(0.0)
-    if getattr(sys, "cosolvent_group_id", None) is not None and getattr(sys, "cosolvent_mol_id", None) is not None:
+    if sys.cosolvent_group_id is not None and sys.cosolvent_mol_id is not None:
         e_cosolv_rep = cosolvent_repulsive_energy(
             r,
             sys.cosolvent_group_id,

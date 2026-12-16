@@ -133,7 +133,7 @@ def concentration_to_copies(
     v_box = float(np.asarray(box_volume_angstrom3))
     v_prot = float(np.asarray(protein_volume_angstrom3))
     v_solvent = max(v_box - v_prot, 0.0)
-    copies = int(round(float(concentration_molar) * v_solvent * AVOGADRO_ANGSTROM3_FACTOR))
+    copies = round(float(concentration_molar) * v_solvent * AVOGADRO_ANGSTROM3_FACTOR)
     return max(copies, 0)
 
 
@@ -366,7 +366,7 @@ def place_cosolvents_halton(
     candidate_cursor = 0
     mol_counter = 0
 
-    for spec, n_copies, group_id in zip(species_specs, copies_list, species_group_ids):
+    for spec, n_copies, group_id in zip(species_specs, copies_list, species_group_ids, strict=True):
         if n_copies == 0:
             continue
 
@@ -524,7 +524,7 @@ def compute_ionic_neutralization_counts(
         box_volume_angstrom3=box_volume_angstrom3,
         protein_volume_angstrom3=protein_volume_angstrom3,
     )
-    q_int = int(round(float(net_charge_e)))
+    q_int = round(float(net_charge_e))
     if q_int < 0:
         n_pos = n_salt + abs(q_int)
         n_neg = n_salt

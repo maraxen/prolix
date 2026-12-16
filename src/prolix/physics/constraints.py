@@ -378,7 +378,9 @@ class ShakeRattleConstraint(ConstraintAlgorithm):
       dt: float,
       shift_fn: Callable | None = None,
       box: Array | None = None,
+      **kwargs,
   ) -> Array:
+    del pos_start, dt, kwargs
     disp_fn = None
     if box is not None:
       def disp_fn(ra, rb):
@@ -431,11 +433,12 @@ class CompositeConstraint(ConstraintAlgorithm):
       dt: float,
       shift_fn: Callable | None = None,
       box: Array | None = None,
+      **kwargs,
   ) -> Array:
     mom = momenta
     for constraint in self.constraints:
       mom = constraint.apply_velocities(
-          pos_start, pos_constrained, mom, mass, dt, shift_fn=shift_fn, box=box
+          pos_start, pos_constrained, mom, mass, dt, shift_fn=shift_fn, box=box, **kwargs
       )
     return mom
 
@@ -481,6 +484,8 @@ def make_constraint(
 
   # Add SHAKE/RATTLE for solute constraints
   if constraint_pairs is not None and len(constraint_pairs) > 0:
+    if constraint_lengths is None:
+      raise ValueError("constraint_lengths must be provided when constraint_pairs is non-empty")
     parts.append(
         ShakeRattleConstraint(
             pairs=constraint_pairs,

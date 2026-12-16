@@ -785,9 +785,7 @@ def physics_system_from_bundle(
             }
         )
 
-    return cast(
-        "PhysicsSystem",
-        PhysicsSystem(
+    return PhysicsSystem(
             positions=positions,
             charges=_slice1(bundle.charges),
             sigmas=_slice1(bundle.sigmas),
@@ -859,8 +857,7 @@ def physics_system_from_bundle(
                 else None
             ),
             **extra_kwargs,
-        ),
-    )
+        )
 
 
 def energy_fn_from_bundle(

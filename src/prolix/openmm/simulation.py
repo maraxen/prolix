@@ -154,11 +154,11 @@ class _SimStepProxy:
         object.__setattr__(self, "_step", int(step))
 
     @property
-    def currentStep(self) -> int:  # noqa: N802
+    def currentStep(self) -> int:
         return int(object.__getattribute__(self, "_step"))
 
     @currentStep.setter
-    def currentStep(self, step: int) -> None:  # noqa: N802
+    def currentStep(self, step: int) -> None:
         sim = object.__getattribute__(self, "_sim")
         sim.currentStep = int(step)
         object.__setattr__(self, "_step", int(step))
@@ -283,11 +283,11 @@ class ProlixSimulation(app.Simulation):
             self._usesPBC = top_any.getUnitCellDimensions() is not None
 
     @property
-    def currentStep(self) -> int:  # noqa: N802
+    def currentStep(self) -> int:
         return self.context.getStepCount()
 
     @currentStep.setter
-    def currentStep(self, step: int) -> None:  # noqa: N802
+    def currentStep(self, step: int) -> None:
         self.context.setStepCount(step)
 
     def step(self, steps: int) -> None:
@@ -925,7 +925,7 @@ class ProlixSimulation(app.Simulation):
                 if len(unwrapped) > 0:
                     sim_any._generate_reports(unwrapped, False)
 
-    def minimizeEnergy(  # noqa: N802
+    def minimizeEnergy(
         self,
         tolerance: Any = 10.0 * unit.kilojoules_per_mole / unit.nanometer,
         maxIterations: int = 0,
@@ -950,7 +950,7 @@ class ProlixSimulation(app.Simulation):
         else:
             raise ValueError(f"Unknown minimizer backend: {backend!r}")
 
-    def getPositionsJax(  # noqa: N802
+    def getPositionsJax(
         self,
         *,
         in_nm: bool = True,
@@ -961,7 +961,7 @@ class ProlixSimulation(app.Simulation):
             in_nm=in_nm, enforcePeriodicBox=enforcePeriodicBox
         )
 
-    def setPositionsJax(  # noqa: N802
+    def setPositionsJax(
         self,
         positions: Any,
         *,
@@ -970,7 +970,7 @@ class ProlixSimulation(app.Simulation):
         """Set particle positions from a `jax.Array` or DLPack (`__dlpack__`) tensor without host copy."""
         self.context.setPositionsJax(positions, in_nm=in_nm)
 
-    def getVelocitiesJax(  # noqa: N802
+    def getVelocitiesJax(
         self,
         *,
         in_nm_per_ps: bool = True,
@@ -978,7 +978,7 @@ class ProlixSimulation(app.Simulation):
         """Return zero-copy device `jax.Array` of particle velocities `(N, 3)` in `nm/ps` (default) or `Å/τ_AKMA`."""
         return self.context.getVelocitiesJax(in_nm_per_ps=in_nm_per_ps)
 
-    def setVelocitiesJax(  # noqa: N802
+    def setVelocitiesJax(
         self,
         velocities: Any,
         *,
@@ -987,7 +987,7 @@ class ProlixSimulation(app.Simulation):
         """Set particle velocities from a `jax.Array` or DLPack (`__dlpack__`) tensor without host copy."""
         self.context.setVelocitiesJax(velocities, in_nm_per_ps=in_nm_per_ps)
 
-    def getForcesJax(  # noqa: N802
+    def getForcesJax(
         self,
         *,
         in_kj_per_mol_nm: bool = True,
@@ -999,7 +999,7 @@ class ProlixSimulation(app.Simulation):
         )
 
     def _minimize_lbfgs(
-        self, tol_akma: float, max_iter: int, reporter: Any = None  # noqa: ARG002
+        self, tol_akma: float, max_iter: int, reporter: Any = None
     ) -> None:
         """Energy minimization using GPU jaxopt.LBFGS."""
         if _jaxopt is None:
@@ -1102,7 +1102,7 @@ class ProlixSimulation(app.Simulation):
         ctx._velocities = jnp.zeros_like(ctx._velocities)
 
     def _minimize_fire(
-        self, tol_akma: float, max_iter: int, reporter: Any = None  # noqa: ARG002
+        self, tol_akma: float, max_iter: int, reporter: Any = None
     ) -> None:
         """Energy minimization using FIRE descent."""
         ctx = self.context
@@ -2232,7 +2232,7 @@ class ProlixBatchSimulation:
         systems: Sequence[openmm.System | str],
         integrators: openmm.Integrator | str | Sequence[openmm.Integrator | str],
         topologies: Topology | Sequence[Topology | None] | None = None,
-        platform: openmm.Platform | None = None,  # noqa: ARG002
+        platform: openmm.Platform | None = None,
         platformProperties: dict[str, str] | None = None,
         config: ProlixOpenMMConfig | None = None,
         positions: Sequence[Any] | None = None,
@@ -2754,13 +2754,13 @@ class ProlixBatchSimulation:
                 for i, p_i in enumerate(self._per_replica_plans):
                     p_i.bundles = [plan_bundles[i]]
 
-    def getParameters(self) -> list[dict[str, float]]:  # noqa: N802
+    def getParameters(self) -> list[dict[str, float]]:
         """Return per-replica OpenMM global parameter dictionaries."""
         if self._contexts is not None:
             return [dict(ctx._parameters) for ctx in self._contexts]
         return [dict(p) for p in self._parameters_per_replica]
 
-    def setParameter(  # noqa: N802
+    def setParameter(
         self,
         name: str,
         values: float | Sequence[float] | np.ndarray | jnp.ndarray,
@@ -2839,7 +2839,7 @@ class ProlixBatchSimulation:
             ctx._morton_forces_dirty = True
         return self._contexts
 
-    def setPositions(  # noqa: N802
+    def setPositions(
         self,
         positions: Sequence[Any] | None = None,
         positions_list: Sequence[Any] | None = None,
@@ -2892,7 +2892,7 @@ class ProlixBatchSimulation:
             else:
                 self._rebuild_plan()
 
-    def setVelocities(  # noqa: N802
+    def setVelocities(
         self,
         velocities: Sequence[Any] | None = None,
         velocities_list: Sequence[Any] | None = None,
@@ -2926,7 +2926,7 @@ class ProlixBatchSimulation:
                 self._contexts[i].setVelocities(vel_i)
         self._velocities_initialized = True
 
-    def setVelocitiesToTemperature(  # noqa: N802
+    def setVelocitiesToTemperature(
         self,
         temperature: Any,
         randomSeed: int | Sequence[int] | None = None,
@@ -3289,7 +3289,7 @@ class ProlixBatchSimulation:
                 for i, p_i in enumerate(self._per_replica_plans):
                     p_i.bundles = [plan_bundles[i]]
 
-    def minimizeEnergy(  # noqa: N802
+    def minimizeEnergy(
         self,
         tolerance: Any = 10.0 * unit.kilojoules_per_mole / unit.nanometer,
         maxIterations: int = 0,
@@ -3561,7 +3561,7 @@ class ProlixBatchSimulation:
         self._refresh_plan_bundles_after_state_update()
 
     # --- Batch State & Checkpoint Serialization ---
-    def saveStates(  # noqa: N802
+    def saveStates(
         self,
         files: str | os.PathLike[str] | Any | Sequence[Any],
     ) -> None:
@@ -3621,7 +3621,7 @@ class ProlixBatchSimulation:
                     f"saveStates: unsupported target of type {type(f_target).__name__}."
                 )
 
-    def loadStates(  # noqa: N802
+    def loadStates(
         self,
         files: str | os.PathLike[str] | Any | Sequence[Any],
     ) -> None:
@@ -3847,7 +3847,7 @@ class ProlixBatchSimulation:
         self._boxes_match = self._compute_boxes_match()
         self._refresh_plan_bundles_after_state_update()
 
-    def createCheckpoint(self) -> bytes:  # noqa: N802
+    def createCheckpoint(self) -> bytes:
         """Create a binary checkpoint containing exact positions, velocities, boxes, parameters, and RNG seeds."""
         self._sync_from_contexts_if_present()
         ckpt_dict: dict[str, Any] = {
@@ -3871,7 +3871,7 @@ class ProlixBatchSimulation:
         }
         return pickle.dumps(ckpt_dict, protocol=pickle.HIGHEST_PROTOCOL)
 
-    def saveCheckpoint(self, file: str | os.PathLike[str] | Any) -> None:  # noqa: N802
+    def saveCheckpoint(self, file: str | os.PathLike[str] | Any) -> None:
         """Write binary batch checkpoint to `file` (path or binary file-like object)."""
         data = self.createCheckpoint()
         if isinstance(file, (str, os.PathLike)):
@@ -3883,7 +3883,7 @@ class ProlixBatchSimulation:
                 f"saveCheckpoint: expected file path or writable binary stream, got {type(file).__name__}."
             )
 
-    def loadCheckpoint(  # noqa: N802
+    def loadCheckpoint(
         self,
         checkpoint: bytes | bytearray | str | os.PathLike[str] | dict[str, Any] | Any,
     ) -> None:
@@ -4301,7 +4301,7 @@ class ProlixBatchSimulation:
             out.append(d_i)
         return out
 
-    def getStates(  # noqa: N802
+    def getStates(
         self,
         getPositions: bool = False,
         getVelocities: bool = False,
@@ -4880,7 +4880,7 @@ class ProlixBatchSimulation:
         )
         return pos_i - diffs[mol_id]
 
-    def getPositionsJax(  # noqa: N802
+    def getPositionsJax(
         self,
         *,
         in_nm: bool = True,
@@ -4907,7 +4907,7 @@ class ProlixBatchSimulation:
             rows.append(p_i)
         return jnp.stack(rows, axis=0)
 
-    def setPositionsJax(  # noqa: N802
+    def setPositionsJax(
         self,
         positions: Any,
         *,
@@ -4973,7 +4973,7 @@ class ProlixBatchSimulation:
             else:
                 self._rebuild_plan()
 
-    def getVelocitiesJax(  # noqa: N802
+    def getVelocitiesJax(
         self,
         *,
         in_nm_per_ps: bool = True,
@@ -4995,7 +4995,7 @@ class ProlixBatchSimulation:
             rows.append(v_i)
         return jnp.stack(rows, axis=0)
 
-    def setVelocitiesJax(  # noqa: N802
+    def setVelocitiesJax(
         self,
         velocities: Any,
         *,
@@ -5042,7 +5042,7 @@ class ProlixBatchSimulation:
                 self._contexts[i].setVelocitiesJax(v_dev_i, in_nm_per_ps=in_nm_per_ps)
         self._velocities_initialized = True
 
-    def getForcesJax(  # noqa: N802
+    def getForcesJax(
         self,
         *,
         in_kj_per_mol_nm: bool = True,

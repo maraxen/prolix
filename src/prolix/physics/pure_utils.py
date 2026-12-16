@@ -1,5 +1,6 @@
 
 from collections.abc import Callable
+from typing import Any
 
 import jax
 
@@ -23,6 +24,26 @@ def wrap_energy_fn_pure(
     def pure_energy_fn(params: EnergyParams, positions: jax.Array, box: jax.Array | None) -> jax.Array:
         # Pass params as kwargs to the energy_fn, assuming energy_fn can consume them.
         # This structure allows energy_fn to be pure by not capturing external state.
-        return energy_fn(positions, box, **params.params)
+        raw_params = params.params
+        if isinstance(raw_params, dict):
+            kwargs: dict[str, Any] = {str(k): v for k, v in raw_params.items()}
+            return energy_fn(positions, box, **kwargs)
+        return energy_fn(
+            positions,
+            box,
+            charges=raw_params.charges,
+            sigmas=raw_params.sigmas,
+            epsilons=raw_params.epsilons,
+            bond_params=raw_params.bond_params,
+            angle_params=raw_params.angle_params,
+            dihedral_params=raw_params.dihedral_params,
+            improper_params=raw_params.improper_params,
+            urey_bradley_params=raw_params.urey_bradley_params,
+            pme_alpha=raw_params.pme_alpha,
+            box_size=raw_params.box_size,
+            exception_sigmas=raw_params.exception_sigmas,
+            exception_epsilons=raw_params.exception_epsilons,
+            exception_chargeprods=raw_params.exception_chargeprods,
+        )
 
     return pure_energy_fn

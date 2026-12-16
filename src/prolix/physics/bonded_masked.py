@@ -34,8 +34,16 @@ __all__ = [
 # MASKED BONDED TERMS
 # ==============================================================================
 
-def _bond_energy_masked(r: Array, indices: Array, params: Array, mask: Array, displacement_fn: space.DisplacementFn) -> Array:
+def _bond_energy_masked(
+    r: Array,
+    indices: Array | None,
+    params: Array | None,
+    mask: Array | None,
+    displacement_fn: space.DisplacementFn,
+) -> Array:
     """Computes harmonic bond energy with per-bond masking."""
+    if indices is None or params is None or mask is None or len(indices) == 0:
+        return jnp.array(0.0, dtype=r.dtype)
     # Cast to int32 to prevent float64 indexing errors under JAX_ENABLE_X64
     r_i = r[indices[:, 0].astype(jnp.int32)]
     r_j = r[indices[:, 1].astype(jnp.int32)]
@@ -175,16 +183,22 @@ def _improper_energy_masked(
 
 def _cmap_energy_masked(
     r: Array,
-    indices: Array,
-    map_indices: Array,
-    mask: Array,
+    indices: Array | None,
+    map_indices: Array | None,
+    mask: Array | None,
     coeffs: Array | None,
     displacement_fn: space.DisplacementFn,
     *,
     first_is_psi: bool = True,
 ) -> Array:
     """Computes CMAP energy with per-torsion masking."""
-    if indices is None or coeffs is None or len(indices) == 0:
+    if (
+        indices is None
+        or map_indices is None
+        or mask is None
+        or coeffs is None
+        or len(indices) == 0
+    ):
         return jnp.array(0.0, dtype=r.dtype)
 
     indices = indices.astype(jnp.int32)

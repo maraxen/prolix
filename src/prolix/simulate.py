@@ -34,10 +34,12 @@ if TYPE_CHECKING:
   )
   from proxide.core.containers import Protein
 
+ArrayRecordWriter: Any
+
 try:
   from array_record.python.array_record_module import ArrayRecordWriter
 except ImportError:
-  ArrayRecordWriter = None  # type: ignore
+  ArrayRecordWriter = None
 
 
 from prolix.physics import simulate as physics_simulate
@@ -66,8 +68,8 @@ BOLTZMANN_KCAL = 0.0019872041       # kB in kcal/(mol·K)
 class SimulationSpec:
   """Configuration for a production simulation run.
 
-  TODO: Prolix requires pre-equilibrated water boxes for stability. 
-  This engine is currently not intended for solvent equilibration. 
+  TODO: Prolix requires pre-equilibrated water boxes for stability.
+  This engine is currently not intended for solvent equilibration.
   Future versions will automate pre-equilibration setup.
   """
 
@@ -245,8 +247,8 @@ def run_simulation(
 ) -> SimulationState:
   r"""Run a full production simulation with periodic trajectory saving.
 
-  TODO: Prolix requires pre-equilibrated water boxes for stability. 
-  This engine is currently not intended for solvent equilibration. 
+  TODO: Prolix requires pre-equilibrated water boxes for stability.
+  This engine is currently not intended for solvent equilibration.
   Future versions will automate pre-equilibration setup.
 
   Process:
@@ -315,6 +317,8 @@ def run_simulation(
           "Extracting valid atoms from mask, but this may mismatch parameter counts."
         )
         mask = protein_system.atom_mask
+        if mask is None:
+          raise ValueError("Protein with Atom37 coordinates requires atom_mask")
         flat_coords = coords.reshape(-1, 3)
         flat_mask = mask.reshape(-1) if mask.ndim > 1 else mask
         initial_positions = jnp.array(flat_coords[flat_mask > 0.5])
@@ -455,7 +459,8 @@ def run_simulation(
     msg = "Either system or (topology, state) must be provided"
     raise ValueError(msg)
 
-  assert protein_system is not None
+  if protein_system is None:
+    raise ValueError("Either system or (topology, state) must be provided")
 
   # Import jax_md components here to avoid circular imports
   from jax_md import quantity as jax_md_quantity
@@ -570,7 +575,7 @@ def run_simulation(
     if elements is not None and len(elements) == n_atoms:
       mass_list = masses_from_elements(list(elements))
       masses = jnp.array(mass_list, dtype=jnp.float32)
-      logger.info("Derived masses from %d element symbols (range: %.1f–%.1f Da)",
+      logger.info("Derived masses from %d element symbols (range: %.1f-%.1f Da)",
                    n_atoms, float(jnp.min(masses)), float(jnp.max(masses)))
     else:
       logger.warning("No masses or elements found, defaulting to carbon mass (%.1f Da)", DEFAULT_MASS)
@@ -689,7 +694,7 @@ def run_simulation(
   # IMPORTANT: Stage 4 uses the standard energy_fn, not soft-core with λ=1,
   # because soft-core with λ=1 recovers the singularity at r=0.
 
-  stages = [
+  stages: list[dict[str, Any]] = [
     {"name": "Stage 0 (Restrained)", "lambda": 0.1, "force_cap": 10.0,   "steps": 500,  "restrain": True},
     {"name": "Stage 1 (λ=0.1)",     "lambda": 0.1, "force_cap": 10.0,   "steps": 500,  "restrain": False},
     {"name": "Stage 2 (λ=0.5)",     "lambda": 0.5, "force_cap": 100.0,  "steps": 500,  "restrain": False},
@@ -730,21 +735,21 @@ def run_simulation(
       stage_step_fn = _nan_safe_apply
 
     # Initialize FIRE from current positions
-    if neighbor_fn is not None:
-      nbr = neighbor_fn.update(current_positions)
+    if neighbor_fn is not None and neighbor is not None:
+      nbr = neighbor_fn.update(current_positions, neighbor)
       stage_state = stage_init_fn(current_positions, mass=masses, neighbor=nbr)
     else:
       stage_state = stage_init_fn(current_positions, mass=masses)
 
     # Run FIRE loop
-    if neighbor_fn is not None:
+    if neighbor_fn is not None and neighbor is not None:
       interval = max(1, int(spec.fire_neighbor_update_interval))
       for i in range(int(n_steps)):
         if i % interval == 0:
-          nbr = neighbor_fn.update(stage_state.positions)
+          nbr = neighbor_fn.update(stage_state.positions, nbr)
           if nbr.did_buffer_overflow:
             nbr = neighbor_fn.allocate(stage_state.positions)
-            nbr = neighbor_fn.update(stage_state.positions)
+            nbr = neighbor_fn.update(stage_state.positions, nbr)
         stage_state = stage_step_fn(stage_state, neighbor=nbr)
       final_state = stage_state
       neighbor = nbr
@@ -761,8 +766,8 @@ def run_simulation(
     current_positions = final_state.positions
 
     # Log stage results
-    if neighbor_fn is not None:
-      _nbr_log = neighbor_fn.update(current_positions)
+    if neighbor_fn is not None and neighbor is not None:
+      _nbr_log = neighbor_fn.update(current_positions, neighbor)
       stage_e = float(stage_energy_fn(current_positions, neighbor=_nbr_log))
     else:
       stage_e = float(stage_energy_fn(current_positions))
@@ -778,8 +783,8 @@ def run_simulation(
 
   # Evaluate final energy with standard (non-soft-core) energy function
   fire_energy_fn = _make_fire_energy()  # standard, no soft-core
-  if neighbor_fn is not None:
-    neighbor = neighbor_fn.update(positions_minimized)
+  if neighbor_fn is not None and neighbor is not None:
+    neighbor = neighbor_fn.update(positions_minimized, neighbor)
     e_minimized = fire_energy_fn(positions_minimized, neighbor=neighbor)
   else:
     e_minimized = fire_energy_fn(positions_minimized)
@@ -866,7 +871,7 @@ def run_simulation(
   # Phase 1: 100 steps at dt/20 (0.1 fs if production is 2 fs)
   # Phase 2: 500 steps at dt/2 (1.0 fs)
   # Phase 3: Production dt (2.0 fs) — starts the main loop
-  warmup_phases = [
+  warmup_phases: list[dict[str, Any]] = [
     {"name": "warmup dt/20", "dt_scale": 1.0/20.0, "steps": 100},
     {"name": "warmup dt/2",  "dt_scale": 0.5,       "steps": 500},
   ]
@@ -1053,9 +1058,9 @@ def run_simulation(
       new_state, neighbor = new_carrier
 
       # Check for neighbor list overflow - reallocate and update for next epoch
-      if neighbor.did_buffer_overflow:
+      if neighbor.did_buffer_overflow and neighbor_fn is not None:
         logger.warning("Neighbor list overflow detected, reallocating for next epoch...")
-        neighbor = neighbor_fn.allocate(new_state.positions)  # type: ignore[possibly-missing-attribute]
+        neighbor = neighbor_fn.allocate(new_state.positions)
         # CRITICAL: Update the newly allocated neighbor list with actual neighbors
         neighbor = neighbor.update(new_state.positions)
       state = new_state

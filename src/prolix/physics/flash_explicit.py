@@ -12,7 +12,7 @@ scaling and 1-2/1-3 complete exclusions for water).
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
@@ -184,6 +184,7 @@ def chunked_explicit_nonbonded_energy(
         Scalar total nonbonded energy (kcal/mol).
     """
     pallas_enabled, interpret = resolve_pallas_mode(use_pallas=use_pallas)
+    box_arr = jnp.asarray(sys.box_size) if sys.box_size is not None else None
     sc_alpha = float(getattr(sys, "softcore_alpha", 0.5))
     sc_exp = int(getattr(sys, "softcore_exponent", 2))
     if pallas_enabled:
@@ -196,7 +197,7 @@ def chunked_explicit_nonbonded_energy(
             sys.excl_indices,
             sys.excl_scales_vdw,
             sys.excl_scales_elec,
-            box=sys.box_size,
+            box=box_arr,
             pme_alpha=float(pme_alpha),
             soft_core_lambda=soft_core_lambda,
             softcore_alpha=sc_alpha,
@@ -215,8 +216,6 @@ def chunked_explicit_nonbonded_energy(
     # cotangent accumulation.
     work_dtype = positions.dtype
     lam = jnp.asarray(soft_core_lambda, dtype=work_dtype)
-    alpha_sc = jnp.asarray(sc_alpha, dtype=work_dtype)
-    soft_term = alpha_sc * (jnp.maximum(1.0 - lam, jnp.asarray(1e-8, dtype=work_dtype)) ** sc_exp)
 
     def tile_energy_outer(carry, j_idx):
         start = j_idx * T
@@ -229,8 +228,8 @@ def chunked_explicit_nonbonded_energy(
             m_j = jax.lax.dynamic_slice(atom_mask, (start_idx,), (T,))
 
             # Shared distances (N, T)
-            if sys.box_size is not None:
-                dr = pbc.minimum_image_displacement(pos[:, None, :], r_j[None, :, :], sys.box_size)
+            if box_arr is not None:
+                dr = pbc.minimum_image_displacement(pos[:, None, :], r_j[None, :, :], box_arr)
             else:
                 dr = pos[:, None, :] - r_j[None, :, :]
             dist_sq = jnp.sum(dr ** 2, axis=-1) + 1e-10
@@ -326,6 +325,7 @@ def _chunked_lj_only_energy(
       Scalar LJ energy.
   """
   pallas_enabled, interpret = resolve_pallas_mode(use_pallas=use_pallas)
+  box_arr = jnp.asarray(sys.box_size) if sys.box_size is not None else None
   sc_alpha = float(getattr(sys, "softcore_alpha", 0.5))
   sc_exp = int(getattr(sys, "softcore_exponent", 2))
   if pallas_enabled:
@@ -339,7 +339,7 @@ def _chunked_lj_only_energy(
           sys.excl_indices,
           sys.excl_scales_vdw,
           sys.excl_scales_elec,
-          box=sys.box_size,
+          box=box_arr,
           pme_alpha=0.0,
           soft_core_lambda=soft_core_lambda,
           softcore_alpha=sc_alpha,
@@ -363,8 +363,8 @@ def _chunked_lj_only_energy(
       e_j = jax.lax.dynamic_slice(epsilons, (start_idx,), (T,))
       m_j = jax.lax.dynamic_slice(atom_mask, (start_idx,), (T,))
 
-      if sys.box_size is not None:
-        dr = pbc.minimum_image_displacement(pos[:, None, :], r_j[None, :, :], sys.box_size)
+      if box_arr is not None:
+        dr = pbc.minimum_image_displacement(pos[:, None, :], r_j[None, :, :], box_arr)
       else:
         dr = pos[:, None, :] - r_j[None, :, :]
       dist_sq = jnp.sum(dr ** 2, axis=-1) + 1e-10
@@ -433,6 +433,7 @@ def _excl_correction_from_sys(
     n_atoms = pos.shape[0]
     work_dtype = pos.dtype
     pallas_enabled, interpret = resolve_pallas_mode(use_pallas=use_pallas)
+    box_arr = jnp.asarray(sys.box_size) if sys.box_size is not None else None
 
     excl_pair_indices = getattr(sys, "excl_pair_indices", None)
     excl_pair_scales = getattr(sys, "excl_pair_scales_elec", None)
@@ -449,7 +450,7 @@ def _excl_correction_from_sys(
                 safe_charges,
                 pme_alpha=float(pme_alpha_float),
                 n_atoms=n_atoms,
-                box=sys.box_size,
+                box=box_arr,
                 atom_mask=sys.atom_mask,
                 is_row_format=False,
                 interpret=interpret,
@@ -488,7 +489,7 @@ def _excl_correction_from_sys(
                 safe_charges,
                 pme_alpha=float(pme_alpha_float),
                 n_atoms=n_atoms,
-                box=sys.box_size,
+                box=box_arr,
                 atom_mask=sys.atom_mask,
                 is_row_format=True,
                 interpret=interpret,
@@ -502,8 +503,8 @@ def _excl_correction_from_sys(
 
         r_i = pos[:, None, :]
         r_j = pos[j_safe]
-        if sys.box_size is not None:
-            dr = pbc.minimum_image_displacement(r_i, r_j, sys.box_size)
+        if box_arr is not None:
+            dr = pbc.minimum_image_displacement(r_i, r_j, box_arr)
         else:
             dr = r_i - r_j
         dist = jnp.sqrt(jnp.sum(dr ** 2, axis=-1) + jnp.asarray(1e-12, dtype=work_dtype))
@@ -590,17 +591,17 @@ def _total_energy_from_positions(
         )
 
         # Exclusion correction for bonded pairs
-        box_efa = sys.box_size
-        if box_efa is None:
+        if sys.box_size is None:
             raise ValueError("EFA electrostatics require sys.box_size")
+        box_efa = jnp.asarray(sys.box_size)
         displacement_fn, _ = pbc.create_periodic_space(box_efa)
         e_excl = _excl_correction_from_sys(
             pos, safe_charges, sys, displacement_fn, pme_alpha_float, 0.83333333,
             use_pallas=use_pallas,
         )
 
-        # Short-range erfc(αr)/r for hybrid decomposition:  # noqa: RUF003
-        # 1/r = erfc(αr)/r [short-range] + erf(αr)/r [long-range RFF]  # noqa: RUF003
+        # Short-range erfc(αr)/r for hybrid decomposition:
+        # 1/r = erfc(αr)/r [short-range] + erf(αr)/r [long-range RFF]
         e_short_range = efa_short_range_erfc_energy(
             pos,
             safe_charges,
@@ -643,16 +644,16 @@ def _total_energy_from_positions(
         e_coul_efa = efa_lebedev_coulomb_energy(pos, safe_charges, sys.atom_mask, params)
 
         # Exclusion correction for bonded pairs (same as EFA)
-        box_lebedev = sys.box_size
-        if box_lebedev is None:
+        if sys.box_size is None:
             raise ValueError("EFA_LEBEDEV electrostatics require sys.box_size")
+        box_lebedev = jnp.asarray(sys.box_size)
         displacement_fn, _ = pbc.create_periodic_space(box_lebedev)
         e_excl = _excl_correction_from_sys(
             pos, safe_charges, sys, displacement_fn, pme_alpha_float, 0.83333333,
             use_pallas=use_pallas,
         )
 
-        # Short-range erfc(αr)/r for hybrid decomposition  # noqa: RUF003
+        # Short-range erfc(αr)/r for hybrid decomposition
         e_short_range = efa_short_range_erfc_energy(
             pos,
             safe_charges,
@@ -713,7 +714,7 @@ def _total_energy_from_positions(
     )
     # Add PME reciprocal and corrections
     if recip_energy_fn is not None and sys.box_size is not None:
-        box_pme = sys.box_size
+        box_pme = jnp.asarray(sys.box_size)
         e_total += recip_energy_fn(pos, safe_charges, sys.atom_mask)
         e_total += spme_background_energy(
             safe_charges, sys.atom_mask, sys.pme_alpha, box_pme
@@ -798,8 +799,9 @@ def flash_explicit_total_energy(
     terms needed for structural integrity during energy minimization.
     """
     pos = sys.positions
-    if sys.box_size is not None:
-        displacement_fn, _ = pbc.create_periodic_space(sys.box_size)
+    box_arr = jnp.asarray(sys.box_size) if sys.box_size is not None else None
+    if box_arr is not None:
+        displacement_fn, _ = pbc.create_periodic_space(box_arr)
     else:
         displacement_fn, _ = space.free()
 
@@ -812,35 +814,29 @@ def flash_explicit_total_energy(
     # asserted present by test_flash_energy_labels_appear_in_compiled_hlo. Keep it.
     with jax.named_scope("flash_bonded"):
         if pallas_enabled:
-            e_bond = cast(
-                "Array",
-                pallas_bonds_2body(
-                    pos, sys.bonds, sys.bond_params, sys.bond_mask,
-                    box=sys.box_size, dist_eps=1e-10, interpret=interpret,
-                ),
+            e_bond = pallas_bonds_2body(
+                pos, sys.bonds, sys.bond_params, sys.bond_mask,
+                box=box_arr, dist_eps=1e-10, interpret=interpret,
             )
-            e_ub = cast(
-                "Array",
-                pallas_bonds_2body(
-                    pos, sys.urey_bradley_bonds, sys.urey_bradley_params,
-                    sys.urey_bradley_mask, box=sys.box_size, dist_eps=1e-10, interpret=interpret,
-                ),
+            e_ub = pallas_bonds_2body(
+                pos, sys.urey_bradley_bonds, sys.urey_bradley_params,
+                sys.urey_bradley_mask, box=box_arr, dist_eps=1e-10, interpret=interpret,
             )
             e_angle = pallas_angles_harmonic(
                 pos, sys.angles, sys.angle_params, sys.angle_mask,
-                box=sys.box_size, dist_eps=1e-10, interpret=interpret,
+                box=box_arr, dist_eps=1e-10, interpret=interpret,
             )
             e_dih = pallas_torsions_4body(
                 pos, sys.dihedrals, sys.dihedral_params,
-                sys.dihedral_mask, box=sys.box_size, b0_is_ji=True, is_harmonic=False, interpret=interpret,
+                sys.dihedral_mask, box=box_arr, b0_is_ji=True, is_harmonic=False, interpret=interpret,
             )
             e_imp = pallas_torsions_4body(
                 pos, sys.impropers, sys.improper_params,
-                sys.improper_mask, box=sys.box_size, b0_is_ji=True, is_harmonic=False, interpret=interpret,
+                sys.improper_mask, box=box_arr, b0_is_ji=True, is_harmonic=False, interpret=interpret,
             )
             e_cmap = pallas_cmap_torsions(
                 pos, sys.cmap_torsions, sys.cmap_indices,
-                sys.cmap_mask, sys.cmap_coeffs, box=sys.box_size, first_is_psi=True, interpret=interpret,
+                sys.cmap_mask, sys.cmap_coeffs, box=box_arr, first_is_psi=True, interpret=interpret,
             )
         else:
             e_bond = _bond_energy_masked(

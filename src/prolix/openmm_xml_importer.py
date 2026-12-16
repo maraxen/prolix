@@ -107,8 +107,8 @@ class OpenMMSystemData:
     cmap_energy_grids: jnp.ndarray  # (N_maps, G, G) float32, kcal/mol
     cmap_coeffs: jnp.ndarray  # (M_bucket, G, G, 16) float32
     water_indices: jnp.ndarray  # (N_waters, 3) int32 [O, H1, H2]
-    water_r_OH: float  # noqa: N815
-    water_r_HH: float  # noqa: N815
+    water_r_OH: float
+    water_r_HH: float
     constraint_pairs: jnp.ndarray  # (N_constraints, 2) int32
     constraint_lengths: jnp.ndarray  # (N_constraints,) float32, A
     excl_indices: jnp.ndarray  # (N_excl, 2) int32 (both 1-2/1-3 and 1-4 pairs)

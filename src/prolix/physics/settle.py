@@ -1033,7 +1033,7 @@ def settle_velocities(
   positions_old: Array,
   positions_constrained: Array,
   water_indices: WaterIndicesArray,
-  dt: float,
+  dt: float | Array,
   mass_oxygen: float = 15.999,
   mass_hydrogen: float = 1.008,
   n_iters: int = 10,
@@ -3278,7 +3278,6 @@ def _lattice_shift_to_ref_ff(
   sh_z = two_prod_fma(neg_nz, cz)
   sh_y_z = two_prod_fma(neg_nz, cy)
   sh_x_z = two_prod_fma(neg_nz, cx)
-  dx_z = ff_add(dx, sh_x_z)
   dy_z = ff_add(dy, sh_y_z)
 
   sby = jnp.where(by > z, by, one)
@@ -10919,7 +10918,12 @@ def _langevin_step_a(
 
 
 def _langevin_step_o(
-  momentum: Array, mass: Array, gamma: float, dt: float, kT: float, rng: Array
+  momentum: Array,
+  mass: Array,
+  gamma: float | Array,
+  dt: float | Array,
+  kT: float | Array,
+  rng: Array,
 ) -> tuple[Array, Array]:
   """Stochastic velocity update (O step in BAOAB)."""
   c1 = jnp.exp(-gamma * dt)
@@ -10935,7 +10939,7 @@ def _ou_noise_one_water_rigid(
   key: Array,
   r_stack: Array,
   m_stack: Array,
-  kT: float,
+  kT: float | Array,
 ) -> tuple[Array, Array]:
   r"""Sample OU noise in the 6D rigid-body subspace for one TIP3P water.
 
@@ -10988,7 +10992,7 @@ def _init_momentum_one_water_rigid(
   key: Array,
   r_stack: Array,
   m_stack: Array,
-  kT: float,
+  kT: float | Array,
 ) -> tuple[Array, Array]:
   r"""Sample initial momentum in rigid-body subspace for one TIP3P water.
 
@@ -11005,9 +11009,9 @@ def _langevin_step_o_constrained(
   momentum: Array,
   position: Array,
   mass: Array,
-  gamma: float,
-  dt: float,
-  kT: float,
+  gamma: float | Array,
+  dt: float | Array,
+  kT: float | Array,
   rng: Array,
   water_indices: WaterIndicesArray,
   water_mask: Array | None = None,
@@ -11079,9 +11083,9 @@ def _langevin_step_o_constrained(
 def _langevin_step_o_free_dof(
     momentum: Array,
     mass: Array,
-    gamma: float,
-    dt: float,
-    kT: float,
+    gamma: float | Array,
+    dt: float | Array,
+    kT: float | Array,
     rng: Array,
     free_dof_mask: Array,
 ) -> tuple[Array, Array]:
