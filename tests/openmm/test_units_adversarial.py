@@ -332,12 +332,12 @@ class TestOpenMMExoticQuantitiesAdversarial:
 
     def test_exotic_pressure_units(self):
         units_and_expected = [
-            (1.0 * u.bar, 1.0 / 69477.0),
-            (1.0 * u.atmosphere, 1.01325 / 69477.0),
-            (1e5 * u.pascal, 1.0 / 69477.0),
-            (100.0 * u.kilopascal, 1.0 / 69477.0),
-            (0.1 * u.megapascal, 1.0 / 69477.0),
-            (760.0 * u.torr, 1.01325 / 69477.0),
+            (1.0 * u.bar, 1.0 / 69476.95457),
+            (1.0 * u.atmosphere, 1.01325 / 69476.95457),
+            (1e5 * u.pascal, 1.0 / 69476.95457),
+            (100.0 * u.kilopascal, 1.0 / 69476.95457),
+            (0.1 * u.megapascal, 1.0 / 69476.95457),
+            (760.0 * u.torr, 1.01325 / 69476.95457),
         ]
         for q, expected in units_and_expected:
             val = to_akma(q, "pressure")

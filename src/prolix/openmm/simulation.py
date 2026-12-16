@@ -30,6 +30,7 @@ from prolix.knob_surface import (
     KnobSurface,
     NonbondedControls,
     PallasControls,
+    ThermostatControls,
 )
 from prolix.openmm.config import ProlixOpenMMConfig, parse_platform_properties
 from prolix.openmm.context import (
@@ -580,11 +581,11 @@ class ProlixSimulation(app.Simulation):
                     ctx._converted_system.solute_dielectric,
                     ctx._nonbonded_engine,
                     ctx._converted_system.pme_grid_dims,
-                    use_pallas=ctx._config.use_pallas,
+                    use_pallas=bool(ctx._config.use_pallas),
                     pallas_interpret=ctx._config.pallas_interpret,
                     lj_switch_width=ctx._converted_system.lj_switch_width,
                     neighbor_idx=getattr(ctx, "_neighbor_idx", None),
-                    use_pallas_pme=ctx._config.use_pallas_pme,
+                    use_pallas_pme=bool(ctx._config.use_pallas_pme),
                     custom_nonbonded_chunk_size=ctx._config.custom_nonbonded_chunk_size,
                     tile_pair_nl=ctx._tile_pair_nl,
                     gbsa_tile_list=ctx._gbsa_tile_list,
@@ -1051,13 +1052,13 @@ class ProlixSimulation(app.Simulation):
                 solute_dielectric=ctx._converted_system.solute_dielectric,
                 nonbonded_engine=ctx._nonbonded_engine,
                 pme_grid_dims=ctx._converted_system.pme_grid_dims,
-                use_pallas=ctx._config.use_pallas,
+                use_pallas=bool(ctx._config.use_pallas),
                 pallas_interpret=ctx._config.pallas_interpret,
                 lj_switch_width=ctx._converted_system.lj_switch_width,
                 neighbor_idx=getattr(ctx, "_neighbor_idx", None),
                 tile_pair_nl=getattr(ctx, "_tile_pair_nl", None),
                 gbsa_tile_list=getattr(ctx, "_gbsa_tile_list", None),
-                use_pallas_pme=ctx._config.use_pallas_pme,
+                use_pallas_pme=bool(ctx._config.use_pallas_pme),
                 custom_nonbonded_chunk_size=ctx._config.custom_nonbonded_chunk_size,
                 is_triclinic=ctx._is_triclinic,
                 gb_use_neighbor_list=ctx._gb_use_neighbor_list,
@@ -1151,13 +1152,13 @@ class ProlixSimulation(app.Simulation):
                 solute_dielectric=ctx._converted_system.solute_dielectric,
                 nonbonded_engine=ctx._nonbonded_engine,
                 pme_grid_dims=ctx._converted_system.pme_grid_dims,
-                use_pallas=ctx._config.use_pallas,
+                use_pallas=bool(ctx._config.use_pallas),
                 pallas_interpret=ctx._config.pallas_interpret,
                 lj_switch_width=ctx._converted_system.lj_switch_width,
                 neighbor_idx=getattr(ctx, "_neighbor_idx", None),
                 tile_pair_nl=getattr(ctx, "_tile_pair_nl", None),
                 gbsa_tile_list=getattr(ctx, "_gbsa_tile_list", None),
-                use_pallas_pme=ctx._config.use_pallas_pme,
+                use_pallas_pme=bool(ctx._config.use_pallas_pme),
                 custom_nonbonded_chunk_size=ctx._config.custom_nonbonded_chunk_size,
                 is_triclinic=ctx._is_triclinic,
                 gb_use_neighbor_list=ctx._gb_use_neighbor_list,
@@ -2482,7 +2483,8 @@ class ProlixBatchSimulation:
         npt_or_rf_unsupported_on_plan = bool(
             (self._pressure_atm is not None or self._is_reaction_field)
             and (
-                self.config.lj_combining_rule != "lorentz_berthelot"
+                self.config.lj_combining_rule not in (None, "lorentz_berthelot")
+                or any(cs.lj_combining_rule != "lorentz_berthelot" for cs in self._converted_systems)
                 or self.config.nonbonded_engine in ("dense", "flash", "neighbor_list")
             )
         )
@@ -2595,6 +2597,15 @@ class ProlixBatchSimulation:
         eff_pallas_pme = bool(self.config.use_pallas_pme or eff_pallas)
         return eff_engine, eff_pallas, eff_pallas_pme
 
+    def _effective_cmm_frequency(self, replica_idx: int = 0) -> int:
+        """Resolve center-of-mass motion removal cadence for ``replica_idx``."""
+        if self.config.cmm_frequency is not None:
+            return int(self.config.cmm_frequency)
+        cs = self._converted_systems[replica_idx]
+        if self.config.remove_com_motion and cs.remove_com_motion:
+            return int(cs.com_motion_frequency)
+        return 0
+
     def _build_knob_surface(
         self,
         eff_engine: str,
@@ -2636,6 +2647,9 @@ class ProlixBatchSimulation:
             barostat_method="mc",
             barostat_interval=int(self._barostat_interval or 25),
         )
+        thermo_ctrl = ThermostatControls(
+            cmm_frequency=self._effective_cmm_frequency(replica_idx),
+        )
         pallas_ctrl = PallasControls(
             use_pallas=eff_pallas,
             use_pallas_pme=eff_pallas_pme,
@@ -2648,8 +2662,14 @@ class ProlixBatchSimulation:
             deterministic_forces=bool(self.config.deterministic_forces),
             execution_mode=str(self.config.execution_mode),
             use_size_buckets=bool(self.config.use_size_buckets),
+            nl_update_every=self.config.nl_update_every,
         )
-        return KnobSurface(nonbonded=nb_ctrl, barostat=baro_ctrl, pallas=pallas_ctrl)
+        return KnobSurface(
+            thermostat=thermo_ctrl,
+            nonbonded=nb_ctrl,
+            barostat=baro_ctrl,
+            pallas=pallas_ctrl,
+        )
 
     def _bundles_for_plan(self) -> list[MolecularBundle]:
         """Prepare `MolecularBundle` list for `EnsemblePlan` (`dihedral_params` `(..., 3)` with `stride=0` sharing)."""
@@ -2670,18 +2690,7 @@ class ProlixBatchSimulation:
         plan_cls = _ensemble_plan_mod.EnsemblePlan
         eff_engine, eff_pallas, eff_pallas_pme = self._effective_plan_engine_and_pallas()
         ks = self._build_knob_surface(eff_engine, eff_pallas, eff_pallas_pme)
-        cmm_freq = (
-            int(self.config.cmm_frequency)
-            if self.config.cmm_frequency is not None
-            else (
-                int(self._converted_systems[0].com_motion_frequency)
-                if (
-                    self.config.remove_com_motion
-                    and self._converted_systems[0].remove_com_motion
-                )
-                else 0
-            )
-        )
+        cmm_freq = self._effective_cmm_frequency(0)
         plan_bundles = self._bundles_for_plan()
         self.plan = plan_cls.from_bundles(
             plan_bundles,
@@ -3043,7 +3052,9 @@ class ProlixBatchSimulation:
                         precision=self.config.precision,
                         nb_k_splits=self.config.nb_k_splits,
                         tp_group=self.config.tp_group,
+                        cmm_frequency=self._effective_cmm_frequency(i),
                         deterministic_forces=self.config.deterministic_forces,
+                        gb_use_neighbor_list=self.config.gb_use_neighbor_list,
                         pressure_atm=self._pressure_atm,
                         barostat_interval=self._barostat_interval,
                         knob_surface=self._build_knob_surface(
@@ -3492,13 +3503,13 @@ class ProlixBatchSimulation:
                     solute_dielectric=_ctx._converted_system.solute_dielectric,
                     nonbonded_engine=_ctx._nonbonded_engine,
                     pme_grid_dims=_ctx._converted_system.pme_grid_dims,
-                    use_pallas=_ctx._config.use_pallas,
+                    use_pallas=bool(_ctx._config.use_pallas),
                     pallas_interpret=_ctx._config.pallas_interpret,
                     lj_switch_width=_ctx._converted_system.lj_switch_width,
                     neighbor_idx=getattr(_ctx, "_neighbor_idx", None),
                     tile_pair_nl=getattr(_ctx, "_tile_pair_nl", None),
                     gbsa_tile_list=getattr(_ctx, "_gbsa_tile_list", None),
-                    use_pallas_pme=_ctx._config.use_pallas_pme,
+                    use_pallas_pme=bool(_ctx._config.use_pallas_pme),
                     custom_nonbonded_chunk_size=_ctx._config.custom_nonbonded_chunk_size,
                     is_triclinic=_ctx._is_triclinic,
                     gb_use_neighbor_list=_ctx._gb_use_neighbor_list,
@@ -4548,10 +4559,10 @@ class ProlixBatchSimulation:
                             else "dense"
                         ),
                         pme_grid_dims=cs.pme_grid_dims,
-                        use_pallas=self.config.use_pallas,
+                        use_pallas=bool(self.config.use_pallas),
                         pallas_interpret=self.config.pallas_interpret,
                         lj_switch_width=cs.lj_switch_width,
-                        use_pallas_pme=self.config.use_pallas_pme,
+                        use_pallas_pme=bool(self.config.use_pallas_pme),
                         custom_nonbonded_chunk_size=self.config.custom_nonbonded_chunk_size,
                         is_triclinic=cs.is_triclinic,
                         mixed_precision=self.config.precision == "mixed",
@@ -5208,10 +5219,10 @@ class ProlixBatchSimulation:
                     else "dense"
                 ),
                 pme_grid_dims=cs.pme_grid_dims,
-                use_pallas=self.config.use_pallas,
+                use_pallas=bool(self.config.use_pallas),
                 pallas_interpret=self.config.pallas_interpret,
                 lj_switch_width=cs.lj_switch_width,
-                use_pallas_pme=self.config.use_pallas_pme,
+                use_pallas_pme=bool(self.config.use_pallas_pme),
                 custom_nonbonded_chunk_size=self.config.custom_nonbonded_chunk_size,
                 is_triclinic=cs.is_triclinic,
                 mixed_precision=self.config.precision == "mixed",

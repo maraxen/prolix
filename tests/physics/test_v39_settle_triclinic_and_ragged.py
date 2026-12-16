@@ -546,22 +546,61 @@ def test_triclinic_baoab_settle_rattle_holonomic_and_interstep(
     # Also verify _pallas_baoab_post_soa wrapper with Morton permutation & triclinic box
     N = int(pos.shape[0])
     N_pad = ((N + 31) // 32) * 32
-    soa_plan = build_baoab_soa_static_plan(
-        1, N, dtype, masses[None, :], wi[None, :, :], wm[None, :],
-        atom_mask_b=atom_mask[None, :], constraint_pairs_b=cp[None, :, :],
-        constraint_lengths_b=cl[None, :], constraint_mask_b=cm[None, :],
-    )
     inv_perm_b = jnp.arange(N, dtype=jnp.int32)[None, :]
     frc_pad = jnp.pad(frc, ((0, N_pad - N), (0, 0)))
-    mx_s, my_s, mz_s = _pallas_baoab_post_soa(
-        pos[:, 0], pos[:, 1], pos[:, 2],
-        mom[:, 0], mom[:, 1], mom[:, 2],
-        frc_pad[:, 0], frc_pad[:, 1], frc_pad[:, 2],
-        inv_perm_b, N_pad, jnp.asarray([dt_akma], dtype=dtype),
-        15.999, 1.008, True, soa_plan,
-        accumulator_mode=acc_mode, box=box_j[None, :, :], is_triclinic=True,
-    )
-    mom_soa = np.stack([np.asarray(mx_s), np.asarray(my_s), np.asarray(mz_s)], axis=-1).astype(np.float64)
+    if acc_mode == "fltflt":
+        soa_plan_f32 = build_baoab_soa_static_plan(
+            1, N, jnp.float32, masses[None, :], wi[None, :, :], wm[None, :],
+            atom_mask_b=atom_mask[None, :], constraint_pairs_b=cp[None, :, :],
+            constraint_lengths_b=cl[None, :], constraint_mask_b=cm[None, :],
+        )
+        with pytest.raises(ValueError, match="precision='single'.*fltflt"):
+            _pallas_baoab_post_soa(
+                pos[:, 0], pos[:, 1], pos[:, 2],
+                mom[:, 0], mom[:, 1], mom[:, 2],
+                frc_pad[:, 0], frc_pad[:, 1], frc_pad[:, 2],
+                inv_perm_b, N_pad, jnp.asarray([dt_akma], dtype=jnp.float32),
+                15.999, 1.008, True, soa_plan_f32,
+                accumulator_mode="fltflt", box=box_j[None, :, :], is_triclinic=True,
+            )
+        prev_x64 = bool(jax.config.read("jax_enable_x64"))
+        jax.config.update("jax_enable_x64", True)
+        try:
+            p_soa = jnp.asarray(p_check, dtype=jnp.float64)
+            m_soa = jnp.asarray(m_check, dtype=jnp.float64)
+            masses_soa = jnp.asarray(masses_np, dtype=jnp.float64)
+            cl_soa = jnp.asarray(cl_np, dtype=jnp.float64)
+            soa_plan = build_baoab_soa_static_plan(
+                1, N, jnp.float64, masses_soa[None, :], wi[None, :, :], wm[None, :],
+                atom_mask_b=atom_mask[None, :], constraint_pairs_b=cp[None, :, :],
+                constraint_lengths_b=cl_soa[None, :], constraint_mask_b=cm[None, :],
+            )
+            mx_s, my_s, mz_s = _pallas_baoab_post_soa(
+                p_soa[:, 0], p_soa[:, 1], p_soa[:, 2],
+                m_soa[:, 0], m_soa[:, 1], m_soa[:, 2],
+                frc_pad[:, 0], frc_pad[:, 1], frc_pad[:, 2],
+                inv_perm_b, N_pad, jnp.asarray([dt_akma], dtype=jnp.float32),
+                15.999, 1.008, True, soa_plan,
+                accumulator_mode="fltflt", box=box_j[None, :, :], is_triclinic=True,
+            )
+            mom_soa = np.stack([np.asarray(mx_s), np.asarray(my_s), np.asarray(mz_s)], axis=-1).astype(np.float64)
+        finally:
+            jax.config.update("jax_enable_x64", prev_x64)
+    else:
+        soa_plan = build_baoab_soa_static_plan(
+            1, N, dtype, masses[None, :], wi[None, :, :], wm[None, :],
+            atom_mask_b=atom_mask[None, :], constraint_pairs_b=cp[None, :, :],
+            constraint_lengths_b=cl[None, :], constraint_mask_b=cm[None, :],
+        )
+        mx_s, my_s, mz_s = _pallas_baoab_post_soa(
+            pos[:, 0], pos[:, 1], pos[:, 2],
+            mom[:, 0], mom[:, 1], mom[:, 2],
+            frc_pad[:, 0], frc_pad[:, 1], frc_pad[:, 2],
+            inv_perm_b, N_pad, jnp.asarray([dt_akma], dtype=dtype),
+            15.999, 1.008, True, soa_plan,
+            accumulator_mode=acc_mode, box=box_j[None, :, :], is_triclinic=True,
+        )
+        mom_soa = np.stack([np.asarray(mx_s), np.asarray(my_s), np.asarray(mz_s)], axis=-1).astype(np.float64)
     _check_holonomic_and_velocity_constraints(
         p_check, mom_soa, masses_np, box_np, wi_np, cp_np, cl_np, pos_tol=pos_tol, vel_tol=1e-5
     )

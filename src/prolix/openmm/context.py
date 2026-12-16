@@ -23,7 +23,6 @@ from prolix.export import in_export_context
 from prolix.openmm.config import (
     ProlixOpenMMConfig,
     ProlixPlatform,
-    _DefaultFloat,
     parse_platform_properties,
 )
 from prolix.openmm.converter import (
@@ -5058,8 +5057,8 @@ class ProlixContext:
         )
         self._lj_combining_rule = (
             str(self._config.lj_combining_rule)
-            if str(self._config.lj_combining_rule) != "lorentz_berthelot"
-            else str(self._converted_system.lj_combining_rule)
+            if self._config.lj_combining_rule is not None
+            else str(self._converted_system.lj_combining_rule or "lorentz_berthelot")
         )
         self._exceptions_use_pbc = bool(
             self._converted_system.exceptions_use_pbc or self._config.exceptions_use_pbc
@@ -6653,11 +6652,11 @@ class ProlixContext:
                 self._converted_system.pme_grid_dims,
                 integrator_scheme=eff_scheme,
                 thermostat_override=self._config.thermostat_override,
-                use_pallas=self._config.use_pallas,
+                use_pallas=self._use_pallas,
                 pallas_interpret=self._config.pallas_interpret,
                 lj_switch_width=self._converted_system.lj_switch_width,
                 neighbor_idx=self._neighbor_idx,
-                use_pallas_pme=self._config.use_pallas_pme,
+                use_pallas_pme=self._use_pallas_pme,
                 custom_nonbonded_chunk_size=self._config.custom_nonbonded_chunk_size,
                 tile_pair_nl=self._tile_pair_nl,
                 gbsa_tile_list=self._gbsa_tile_list,
@@ -6904,11 +6903,11 @@ class ProlixContext:
             self._converted_system.solute_dielectric,
             self._nonbonded_engine,
             self._converted_system.pme_grid_dims,
-            use_pallas=self._config.use_pallas,
+            use_pallas=self._use_pallas,
             pallas_interpret=self._config.pallas_interpret,
             lj_switch_width=self._converted_system.lj_switch_width,
             neighbor_idx=getattr(self, "_neighbor_idx", None),
-            use_pallas_pme=self._config.use_pallas_pme,
+            use_pallas_pme=self._use_pallas_pme,
             custom_nonbonded_chunk_size=self._config.custom_nonbonded_chunk_size,
             tile_pair_nl=self._tile_pair_nl,
             gbsa_tile_list=self._gbsa_tile_list,
@@ -6953,11 +6952,11 @@ class ProlixContext:
             self._converted_system.solute_dielectric,
             self._nonbonded_engine,
             self._converted_system.pme_grid_dims,
-            use_pallas=self._config.use_pallas,
+            use_pallas=self._use_pallas,
             pallas_interpret=self._config.pallas_interpret,
             lj_switch_width=self._converted_system.lj_switch_width,
             neighbor_idx=getattr(self, "_neighbor_idx", None),
-            use_pallas_pme=self._config.use_pallas_pme,
+            use_pallas_pme=self._use_pallas_pme,
             custom_nonbonded_chunk_size=self._config.custom_nonbonded_chunk_size,
             tile_pair_nl=self._tile_pair_nl,
             gbsa_tile_list=self._gbsa_tile_list,
@@ -7072,7 +7071,7 @@ class ProlixContext:
                     solute_dielectric=self._converted_system.solute_dielectric,
                     nonbonded_engine=self._nonbonded_engine,
                     pme_grid_dims=self._converted_system.pme_grid_dims,
-                    use_pallas=self._config.use_pallas,
+                    use_pallas=self._use_pallas,
                     pallas_interpret=self._config.pallas_interpret,
                     lj_switch_width=self._converted_system.lj_switch_width,
                     neighbor_idx=getattr(self, "_neighbor_idx", None),
@@ -7129,11 +7128,11 @@ class ProlixContext:
                 self._converted_system.solute_dielectric,
                 self._nonbonded_engine,
                 self._converted_system.pme_grid_dims,
-                use_pallas=self._config.use_pallas,
+                use_pallas=self._use_pallas,
                 pallas_interpret=self._config.pallas_interpret,
                 lj_switch_width=self._converted_system.lj_switch_width,
                 neighbor_idx=getattr(self, "_neighbor_idx", None),
-                use_pallas_pme=self._config.use_pallas_pme,
+                use_pallas_pme=self._use_pallas_pme,
                 custom_nonbonded_chunk_size=self._config.custom_nonbonded_chunk_size,
                 tile_pair_nl=self._tile_pair_nl,
                 gbsa_tile_list=self._gbsa_tile_list,
@@ -7520,11 +7519,11 @@ class ProlixContext:
             self._converted_system.solute_dielectric,
             self._nonbonded_engine,
             self._converted_system.pme_grid_dims,
-            use_pallas=self._config.use_pallas,
+            use_pallas=self._use_pallas,
             pallas_interpret=self._config.pallas_interpret,
             lj_switch_width=self._converted_system.lj_switch_width,
             neighbor_idx=getattr(self, "_neighbor_idx", None),
-            use_pallas_pme=self._config.use_pallas_pme,
+            use_pallas_pme=self._use_pallas_pme,
             custom_nonbonded_chunk_size=self._config.custom_nonbonded_chunk_size,
             tile_pair_nl=self._tile_pair_nl,
             gbsa_tile_list=self._gbsa_tile_list,
@@ -7648,7 +7647,7 @@ class ProlixContext:
             )
             if not explicit_omm_grid:
                 if (
-                    isinstance(self._config.pme_grid_spacing, _DefaultFloat)
+                    self._config.pme_grid_spacing is None
                     and 0.0 < cutoff_a < float("inf")
                 ):
                     _, omm_dims = compute_openmm_pme_params(
@@ -7666,9 +7665,14 @@ class ProlixContext:
                     else:
                         new_pme_dims = omm_dims
                 else:
+                    eff_grid_spacing = (
+                        float(self._config.pme_grid_spacing)
+                        if self._config.pme_grid_spacing is not None
+                        else 1.0
+                    )
                     new_pme_dims = compute_pme_grid_dims(
                         jnp.asarray(box_diag_np),
-                        grid_spacing=float(self._config.pme_grid_spacing),
+                        grid_spacing=eff_grid_spacing,
                     )
             if eff_nb_m == "lj_pme" and not explicit_lj_omm_grid and 0.0 < cutoff_a < float("inf"):
                 _, new_lj_pme_dims = resolve_ljpme_parameters(
@@ -7858,8 +7862,8 @@ class ProlixContext:
         )
         self._lj_combining_rule = (
             str(self._config.lj_combining_rule)
-            if str(self._config.lj_combining_rule) != "lorentz_berthelot"
-            else str(self._converted_system.lj_combining_rule)
+            if self._config.lj_combining_rule is not None
+            else str(self._converted_system.lj_combining_rule or "lorentz_berthelot")
         )
         self._exceptions_use_pbc = bool(
             self._converted_system.exceptions_use_pbc or self._config.exceptions_use_pbc
@@ -8970,11 +8974,11 @@ class ProlixContext:
                     self._converted_system.solute_dielectric,
                     self._nonbonded_engine,
                     self._converted_system.pme_grid_dims,
-                    use_pallas=self._config.use_pallas,
+                    use_pallas=self._use_pallas,
                     pallas_interpret=self._config.pallas_interpret,
                     lj_switch_width=self._converted_system.lj_switch_width,
                     neighbor_idx=getattr(self, "_neighbor_idx", None),
-                    use_pallas_pme=self._config.use_pallas_pme,
+                    use_pallas_pme=self._use_pallas_pme,
                     custom_nonbonded_chunk_size=self._config.custom_nonbonded_chunk_size,
                     tile_pair_nl=self._tile_pair_nl,
                     gbsa_tile_list=self._gbsa_tile_list,

@@ -172,6 +172,7 @@ EXPECTED_SUB_SURFACES: dict[type, set[str]] = {
         "max_steps_per_scan",
         "execution_mode",
         "minimizer_backend",
+        "nl_update_every",
     },
 }
 
@@ -195,7 +196,11 @@ def test_knob_surface_structure_and_flat_roundtrip() -> None:
     assert set(flat.keys()) == all_expected_leaves
     assert flat["temperature_k"] == 300.0
     assert flat["barostat_interval"] == 25
-    assert flat["cutoff_angstrom"] == 9.0
+    assert flat["cutoff_angstrom"] is None
+    assert flat["switch_width_angstrom"] == 0.0
+    assert flat["pme_alpha"] is None
+    assert flat["lj_combining_rule"] is None
+    assert flat["nl_update_every"] is None
     assert flat["use_pallas"] is None
     assert flat["use_pallas_pme"] is None
     assert flat["gb_use_neighbor_list"] is False

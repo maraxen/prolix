@@ -171,7 +171,7 @@ class TestParsePlatformPropertiesFuzzing:
     def test_invalid_booleans_rejected(self, invalid_bool):
         """Ambiguous or invalid booleans must raise ValueError."""
         with pytest.raises(ValueError, match="boolean"):
-            parse_platform_properties({"UsePallas": invalid_bool})
+            parse_platform_properties({"RemoveComMotion": invalid_bool})
 
     @pytest.mark.parametrize(
         "invalid_int",
@@ -212,7 +212,7 @@ class TestParsePlatformPropertiesFuzzing:
     def test_invalid_floats_rejected(self, invalid_float):
         """Malformed float strings must be rejected."""
         with pytest.raises(ValueError, match="Invalid float value"):
-            parse_platform_properties({"pme_grid_spacing": invalid_float})
+            parse_platform_properties({"nl_skin": invalid_float})
 
     @pytest.mark.parametrize(
         "weird_symbol_key",

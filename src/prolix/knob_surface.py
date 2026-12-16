@@ -48,10 +48,10 @@ class NonbondedControls:
     """Direct-space and reciprocal-space nonbonded interaction control knobs."""
 
     nonbonded_method: str = "pme"
-    cutoff_angstrom: float = 9.0
-    switch_width_angstrom: float = 1.0
+    cutoff_angstrom: float | None = None
+    switch_width_angstrom: float = 0.0
     ewald_error_tolerance: float = 5e-4
-    pme_alpha: float = 0.34
+    pme_alpha: float | None = None
     pme_grid_dims: tuple[int, int, int] | None = None
     pme_order: int = 4
     dispersion_correction: bool = True
@@ -60,7 +60,7 @@ class NonbondedControls:
     coulomb_constant: float = 332.06371329919216
     scale_14_lj: float = 0.5
     scale_14_elec: float = 0.8333333333333334
-    lj_combining_rule: str = "lorentz_berthelot"
+    lj_combining_rule: str | None = None
     exceptions_use_pbc: bool = False
     dispersion_follows_parameters: bool = True
     use_lj_pme: bool = False
@@ -161,6 +161,7 @@ class PallasControls:
     max_steps_per_scan: int = 1000
     execution_mode: str = "inference"
     minimizer_backend: str = "lbfgs"
+    nl_update_every: int | None = None
 
 
 SUB_SURFACE_TYPES: tuple[type, ...] = (

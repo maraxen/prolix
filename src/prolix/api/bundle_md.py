@@ -757,8 +757,13 @@ def physics_system_from_bundle(
     extra_kwargs: dict[str, Any] = {}
     if knob_surface is not None:
         lowered = lower_knob_surface(knob_surface)
-        nonbonded_cutoff = float(lowered.get("cutoff_angstrom", nonbonded_cutoff))
-        pme_alpha = float(lowered.get("pme_alpha", pme_alpha))
+        if lowered.get("cutoff_angstrom") is not None:
+            nonbonded_cutoff = float(lowered["cutoff_angstrom"])
+        ks_nb_attr = getattr(knob_surface, "nonbonded", knob_surface)
+        if getattr(ks_nb_attr, "pme_alpha", None) is not None or (
+            getattr(bundle, "pme_alpha", None) is None and is_periodic
+        ):
+            pme_alpha = float(lowered.get("pme_alpha", pme_alpha))
         extra_kwargs.update(
             {
                 "lj_switch_width": float(lowered.get("switch_width_angstrom", 0.0)),
@@ -1209,11 +1214,26 @@ def lower_knob_surface(
         if hasattr(nb_engine, "value")
         else (nb_engine or (pallas_nb_engine if pallas_nb_engine != "auto" else "dense"))
     )
-    raw_combining = str(getattr(nonbonded, "lj_combining_rule", "lorentz_berthelot")).strip().lower()
+    raw_comb_attr = getattr(nonbonded, "lj_combining_rule", None)
+    raw_combining = (
+        str(raw_comb_attr).strip().lower()
+        if raw_comb_attr is not None
+        else "lorentz_berthelot"
+    )
     if raw_combining not in ("lorentz_berthelot", "geometric"):
         raise ValueError(
             f"Invalid lj_combining_rule: {raw_combining!r}. Allowed: 'lorentz_berthelot', 'geometric'."
         )
+    raw_cutoff = getattr(nonbonded, "cutoff_angstrom", None)
+    eff_cutoff_alpha = 9.0 if raw_cutoff is None else float(raw_cutoff)
+    eff_ewald_tol = float(getattr(nonbonded, "ewald_error_tolerance", 5e-4))
+    raw_pme_alpha = getattr(nonbonded, "pme_alpha", None)
+    eff_pme_alpha = (
+        solve_ewald_alpha(eff_cutoff_alpha, eff_ewald_tol)
+        if raw_pme_alpha is None
+        else float(raw_pme_alpha)
+    )
+    raw_nl_update_every = getattr(pallas, "nl_update_every", None)
     use_lj_pme_val = bool(getattr(nonbonded, "use_lj_pme", False))
     raw_nb_method = str(getattr(nonbonded, "nonbonded_method", "pme"))
     raw_disp_corr = bool(getattr(nonbonded, "dispersion_correction", True))
@@ -1247,25 +1267,11 @@ def lower_knob_surface(
         # NonbondedControls & NonbondedConfig
         "nonbonded_method": eff_nb_method,
         "engine": resolved_engine,
-        "cutoff_angstrom": float(getattr(nonbonded, "cutoff_angstrom", 9.0)),
+        "cutoff_angstrom": None if raw_cutoff is None else float(raw_cutoff),
         "switch_width_angstrom": 0.0 if is_lj_pme_out else eff_switch_width,
-        "ewald_error_tolerance": float(getattr(nonbonded, "ewald_error_tolerance", 5e-4)),
-        "pme_alpha": (
-            solve_ewald_alpha(
-                float(getattr(nonbonded, "cutoff_angstrom", 9.0)),
-                float(getattr(nonbonded, "ewald_error_tolerance", 5e-4)),
-            )
-            if getattr(nonbonded, "pme_alpha", None) is None
-            or (
-                abs(float(getattr(nonbonded, "pme_alpha", 0.34)) - 0.34) < 1e-9
-                and abs(float(getattr(nonbonded, "ewald_error_tolerance", 5e-4)) - 5e-4) > 1e-12
-            )
-            else float(getattr(nonbonded, "pme_alpha", 0.34))
-        ),
-        "solved_ewald_alpha": solve_ewald_alpha(
-            float(getattr(nonbonded, "cutoff_angstrom", 9.0)),
-            float(getattr(nonbonded, "ewald_error_tolerance", 5e-4)),
-        ),
+        "ewald_error_tolerance": eff_ewald_tol,
+        "pme_alpha": eff_pme_alpha,
+        "solved_ewald_alpha": solve_ewald_alpha(eff_cutoff_alpha, eff_ewald_tol),
         "pme_grid_dims": getattr(nonbonded, "pme_grid_dims", None),
         "pme_order": int(pme_order),
         "dispersion_correction": False if is_lj_pme_out else raw_disp_corr,
@@ -1357,4 +1363,7 @@ def lower_knob_surface(
         "max_steps_per_scan": int(getattr(pallas, "max_steps_per_scan", 1000)),
         "execution_mode": str(getattr(pallas, "execution_mode", "inference")),
         "minimizer_backend": str(getattr(pallas, "minimizer_backend", "lbfgs")),
+        "nl_update_every": (
+            int(raw_nl_update_every) if raw_nl_update_every is not None else None
+        ),
     }

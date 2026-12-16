@@ -2936,18 +2936,58 @@ def _load_box_tuple_pallas(
   return (Lx, Ly, Lz)
 
 
+def validate_precision_accumulator_mode(
+  precision: str | None,
+  accumulator_mode: str | None,
+) -> None:
+  """Fail closed on contradictory ``(precision, accumulator_mode)`` combinations."""
+  if precision is None:
+    return
+  p = precision.strip().lower()
+  m = (accumulator_mode or "auto").strip().lower()
+  if m in ("", "auto"):
+    return
+  if p == "single" and m in ("fltflt", "float_float", "ds", "double_single"):
+    msg = (
+      "precision='single' with accumulator_mode='fltflt' is unsupported "
+      "(float32 SoA state truncates 24-bit lo compensation bits); use precision='mixed'."
+    )
+    raise ValueError(msg)
+  if p == "single" and m in ("f64", "float64", "double", "true", "1"):
+    msg = "precision='single' with accumulator_mode='f64' is unsupported; use precision='mixed'."
+    raise ValueError(msg)
+  if p == "double" and m in (
+    "f32",
+    "float32",
+    "single",
+    "false",
+    "0",
+    "fltflt",
+    "float_float",
+    "ds",
+    "double_single",
+  ):
+    msg = f"precision='double' cannot be paired with accumulator_mode={accumulator_mode!r}."
+    raise ValueError(msg)
+
+
 def _resolve_baoab_accumulator_mode(
   f64_accumulators: bool | str = False,
   accumulator_mode: str | None = None,
+  *,
+  precision: str | None = None,
 ) -> tuple[bool, bool]:
   """Resolve ``(use_f64_accumulators, use_fltflt_accumulators)`` from args/env."""
   mode_raw = accumulator_mode
   if mode_raw is None and isinstance(f64_accumulators, str):
     mode_raw = f64_accumulators
-  if mode_raw is None:
+  if mode_raw is None or (
+    isinstance(mode_raw, str) and mode_raw.strip().lower() in ("", "auto")
+  ):
     env_m = os.environ.get("PROLIX_BAOAB_ACCUMULATOR", "").strip().lower()
     if env_m:
       mode_raw = env_m
+  validate_precision_accumulator_mode(precision, mode_raw if isinstance(mode_raw, str) else None)
   if mode_raw is not None:
     m = mode_raw.strip().lower()
     if m in ("fltflt", "float_float", "ds", "double_single"):
@@ -2955,8 +2995,8 @@ def _resolve_baoab_accumulator_mode(
     if m in ("f64", "float64", "double", "true", "1"):
       return True, False
     if m in ("f32", "float32", "single", "false", "0", "auto"):
-      return False, False
-    msg = f"Invalid accumulator_mode={mode_raw!r}; expected 'f32'|'f64'|'fltflt'"
+      return bool(f64_accumulators) if m == "auto" and isinstance(f64_accumulators, bool) else False, False
+    msg = f"Invalid accumulator_mode={mode_raw!r}; expected 'f32'|'f64'|'fltflt'|'auto'"
     raise ValueError(msg)
   return bool(f64_accumulators), False
 
@@ -4749,6 +4789,16 @@ def _pallas_baoab_pre_force_fltflt_impl(  # noqa: PLR0913
       mx_in, my_in, mz_in = momentum
       fx_in, fy_in, fz_in = force
     orig_dtype = soa_plan["dtype"]
+    if (
+      orig_dtype != jnp.float64
+      and positions_lo is None
+      and momentum_lo is None
+      and not return_lo_accumulators
+    ):
+      raise ValueError(
+        "precision='single' (float32 SoA state) with accumulator_mode='fltflt' is "
+        "unsupported without lo carry buffers; use precision='mixed'."
+      )
     N = int(soa_plan["N"])
     W = int(soa_plan["W"])
     W_eff = int(soa_plan["W_eff"])
@@ -6041,6 +6091,16 @@ def _pallas_baoab_post_force_fltflt_impl(  # noqa: PLR0913
       mx_in, my_in, mz_in = momentum
       fx_in, fy_in, fz_in = force
     orig_dtype = soa_plan["dtype"]
+    if (
+      orig_dtype != jnp.float64
+      and positions_lo is None
+      and momentum_lo is None
+      and not return_lo_accumulators
+    ):
+      raise ValueError(
+        "precision='single' (float32 SoA state) with accumulator_mode='fltflt' is "
+        "unsupported without lo carry buffers; use precision='mixed'."
+      )
     N = int(soa_plan["N"])
     W = int(soa_plan["W"])
     W_eff = int(soa_plan["W_eff"])

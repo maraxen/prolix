@@ -100,9 +100,9 @@ FORCE_OMM_TO_AKMA: float = 1.0 / 41.84
 FORCE_AKMA_TO_OMM: float = 41.84
 
 # Pressure: bar <-> kcal/(mol·Å³)
-# Reference: 1 kcal/(mol·Å³) = 69477.0 bar; 1 atm = 1.01325 bar
-BAR_PER_AKMA_PRESSURE: float = 69477.0
-AKMA_PRESSURE_PER_BAR: float = 1.0 / 69477.0
+# Reference: 1 kcal/(mol·Å³) = 4184 J / (6.02214076e23 * 1e-30 m³) / 1e5 Pa/bar = 69476.95457 bar; 1 atm = 1.01325 bar
+BAR_PER_AKMA_PRESSURE: float = 69476.95457
+AKMA_PRESSURE_PER_BAR: float = 1.0 / BAR_PER_AKMA_PRESSURE
 ATM_TO_BAR: float = 1.01325
 ATM_PER_AKMA_PRESSURE: float = BAR_PER_AKMA_PRESSURE / ATM_TO_BAR
 AKMA_PRESSURE_PER_ATM: float = ATM_TO_BAR * AKMA_PRESSURE_PER_BAR

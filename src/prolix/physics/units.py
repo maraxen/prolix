@@ -23,13 +23,11 @@ AKMA_TIME_UNIT_FS: float = 48.88821291839
 # Pressure Constants
 # ============================================================================
 
-# Pressure conversion: 1 kcal/mol/Å³ = 6.9477e4 bar
+# Pressure conversion: 1 kcal/mol/Å³ = 69476.95457 bar (CODATA 2018 exact)
 # Derivation:
-#   1 kcal/mol = 6.9477e-21 J
-#   1 Å³ = 1e-30 m³
-#   1 kcal/mol/Å³ = 6.9477e-21 J / 1e-30 m³ = 6.9477e9 Pa = 6.9477e4 bar
+#   4184 J/mol / (6.02214076e23 /mol * 1e-30 m³) / 1e5 Pa/bar = 69476.95457 bar
 
-BAR_PER_AKMA_PRESSURE: float = 69477.0  # bar per (kcal/mol/Å³)
+BAR_PER_AKMA_PRESSURE: float = 69476.95457  # bar per (kcal/mol/Å³)
 AKMA_PRESSURE_PER_BAR: float = 1.0 / BAR_PER_AKMA_PRESSURE  # (kcal/mol/Å³) per bar
 
 
