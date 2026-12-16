@@ -1,6 +1,7 @@
 """Run 1UAO simulation in implicit solvent (GBSA) - fast demo."""
 
 import os
+from pathlib import Path
 
 from jax import random
 import jax.numpy as jnp
@@ -26,7 +27,7 @@ def main():
     # 1. Load PDB using Rust parser (with hydrogen addition)
     pdb_path = "data/pdb/1UAO.pdb"
     # Use protein.ff19SB for parameters
-    ff_path = "proxide/src/proxide/assets/protein.ff19SB.xml"
+    ff_path = str(Path(proxide.__file__).resolve().parent / "assets" / "protein.ff19SB.xml")
     
     if not os.path.exists(pdb_path):
         raise FileNotFoundError(f"Missing {pdb_path}")

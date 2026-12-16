@@ -4,10 +4,12 @@ Uses SETTLE for rigid water, enabling 2 fs timesteps.
 """
 
 import os
+from pathlib import Path
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+import proxide
 from jax import random
 import matplotlib.pyplot as plt
 from matplotlib import animation
@@ -28,7 +30,7 @@ jax.config.update("jax_enable_x64", True)
 def main():
     # 1. Load and parameterize using Rust parser
     pdb_path = "data/pdb/1UAO.pdb"
-    ff_path = "proxide/src/proxide/assets/protein.ff19SB.xml"
+    ff_path = str(Path(proxide.__file__).resolve().parent / "assets" / "protein.ff19SB.xml")
     
     if not os.path.exists(pdb_path):
         raise FileNotFoundError(f"Missing {pdb_path}")

@@ -4,10 +4,12 @@
 import argparse
 import logging
 import os
+from pathlib import Path
 import time
 import jax
 import jax.numpy as jnp
 import numpy as np
+import proxide
 from proxide.io.parsing.backend import parse_structure
 from proxide import OutputSpec, CoordFormat
 
@@ -34,9 +36,7 @@ def profile_run(pdb_path: str, accumulate_steps: int, use_neighbor_list: bool, s
     logger.info(f"Profiling {pdb_path} | Accumulate: {accumulate_steps} | NL: {use_neighbor_list}")
     
     # 1. Load System
-    ff_path = "proxide/src/proxide/assets/protein.ff19SB.xml"
-    if not os.path.exists(ff_path):
-         ff_path = os.path.join(os.getcwd(), "proxide/src/proxide/assets/protein.ff19SB.xml")
+    ff_path = str(Path(proxide.__file__).resolve().parent / "assets" / "protein.ff19SB.xml")
     
     spec = OutputSpec(
         coord_format=CoordFormat.Full,
