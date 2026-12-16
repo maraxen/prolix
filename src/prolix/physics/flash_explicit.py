@@ -690,9 +690,8 @@ def _total_energy_from_positions(
         mean_l = float(np.mean(np.asarray(sys.box_size)))
         grid_points = int(sys.pme_grid_points)
         grid_spacing = mean_l / float(max(grid_points, 1))
-        box_pme_init = jnp.asarray(sys.box_size)
         recip_energy_fn = make_spme_energy_fn(
-            box_size=box_pme_init,
+            box_size=sys.box_size,
             alpha=float(sys.pme_alpha),
             grid_spacing=grid_spacing,
             use_pallas_pme=use_pallas,

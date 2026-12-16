@@ -1011,7 +1011,7 @@ def energy_fn_from_bundle(
                 _gs = _mean_l / float(max(_gp, 1))
                 _eff_pme = use_pallas_pme if use_pallas_pme is not None else use_pallas
                 _base_pme_force_fn = make_spme_energy_fn(
-                    box_size=jnp.asarray(_base_sys.box_size),
+                    box_size=_base_sys.box_size,
                     alpha=float(_base_sys.pme_alpha),
                     grid_spacing=_gs,
                     use_pallas_pme=_eff_pme,

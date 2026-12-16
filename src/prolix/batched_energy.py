@@ -593,9 +593,8 @@ def _pme_reciprocal_and_corrections(
     if sys.box_size is None:
         return e_elec, e_lj
 
-    box_arr = jnp.asarray(sys.box_size)
     try:
-        box_np = np.asarray(box_arr, dtype=np.float64)
+        box_np = np.asarray(sys.box_size, dtype=np.float64)
         diag_np = np.diag(box_np) if box_np.ndim == 2 else box_np
         mean_l = float(np.mean(diag_np))
         grid_points = int(sys.pme_grid_points)
@@ -603,7 +602,7 @@ def _pme_reciprocal_and_corrections(
         eff_pallas_pme = use_pallas_pme if use_pallas_pme is not None else use_pallas
         try:
             pme_recip_fn = make_spme_energy_fn(
-                box_size=box_arr,
+                box_size=sys.box_size,
                 alpha=float(sys.pme_alpha),
                 grid_spacing=grid_spacing,
                 use_pallas_pme=eff_pallas_pme,
@@ -612,7 +611,7 @@ def _pme_reciprocal_and_corrections(
             e_elec = e_elec + pme_recip_fn(r, sys.charges, sys.atom_mask)
         except (TypeError, ValueError):
             pme_recip_fn_ref = make_spme_energy_fn(
-                box_size=box_arr,
+                box_size=sys.box_size,
                 alpha=float(sys.pme_alpha),
                 grid_spacing=grid_spacing,
                 use_pallas_pme=False,
@@ -620,7 +619,7 @@ def _pme_reciprocal_and_corrections(
             )
             e_elec = e_elec + pme_recip_fn_ref(r, sys.charges, sys.atom_mask)
         e_elec = e_elec + spme_background_energy(
-            sys.charges, sys.atom_mask, sys.pme_alpha, box_arr
+            sys.charges, sys.atom_mask, sys.pme_alpha, sys.box_size
         )
 
         if not implicit_solvent and not direct_space_includes_exclusion_correction:
@@ -691,7 +690,7 @@ def _pme_reciprocal_and_corrections(
             safe_sigmas = jnp.where(sys.atom_mask, sys.sigmas, jnp.float32(1.0))
             safe_epsilons = jnp.where(sys.atom_mask, sys.epsilons, jnp.float32(0.0))
             e_lj = e_lj + explicit_corrections.lj_dispersion_tail_energy(
-                box_arr,
+                jnp.asarray(sys.box_size),
                 safe_sigmas,
                 safe_epsilons,
                 float(sys.nonbonded_cutoff),
@@ -967,7 +966,7 @@ def single_padded_energy(
                     grid_spacing = mean_l / float(max(grid_points, 1))
                     eff_pallas_pme = use_pallas_pme if use_pallas_pme is not None else use_pallas
                     built_pme_force_fn = make_spme_energy_fn(
-                        box_size=jnp.asarray(sys.box_size),
+                        box_size=sys.box_size,
                         alpha=float(sys.pme_alpha),
                         grid_spacing=grid_spacing,
                         use_pallas_pme=eff_pallas_pme,

@@ -394,7 +394,7 @@ def compute_openmm_ljpme_params(
 
 
 def compute_pme_grid_dims(
-    box_size: jnp.ndarray,
+    box_size: jnp.ndarray | np.ndarray,
     grid_spacing: float = 1.0,
     min_dim: int = 8
 ) -> tuple[int, int, int]:
@@ -488,7 +488,7 @@ _bspline4_stencil = _bspline_stencil
 def resolve_use_pallas_pme(
     explicit: bool | None = None,
     *,
-    box: jnp.ndarray | None = None,
+    box: jnp.ndarray | np.ndarray | None = None,
     is_triclinic: bool = False,
 ) -> bool:
     """Host-side opt-in (construction time). Never call inside a jitted body."""
@@ -695,7 +695,7 @@ def spme_self_energy(charges: jnp.ndarray, atom_mask: jnp.ndarray, alpha: float 
     return (-alpha / jnp.sqrt(jnp.pi) * COULOMB_CONSTANT * jnp.sum(q_masked ** 2, axis=-1)).astype(charges.dtype)
 
 
-def spme_background_energy(charges: jnp.ndarray, atom_mask: jnp.ndarray, alpha: float, box_size: jnp.ndarray) -> jnp.ndarray:
+def spme_background_energy(charges: jnp.ndarray, atom_mask: jnp.ndarray, alpha: float, box_size: jnp.ndarray | np.ndarray) -> jnp.ndarray:
     Q = jnp.sum(charges * atom_mask.astype(charges.dtype), axis=-1)
     box_arr = jnp.asarray(box_size)
     if box_arr.ndim == 2 and not _is_triclinic_box_array(box_arr):
@@ -1327,7 +1327,7 @@ def _spme_forces_cached(
 
 
 def make_spme_energy_fn(
-    box_size: jnp.ndarray,
+    box_size: jnp.ndarray | np.ndarray,
     alpha: float = 0.34,
     grid_spacing: float = 1.0,
     order: int = 4,
@@ -1434,7 +1434,7 @@ def make_spme_energy_fn(
             positions,
             charges,
             atom_mask,
-            box_size if box is None else box,
+            jnp.asarray(box_size if box is None else box),
             grid_dims,
             alpha,
             order,
@@ -1445,7 +1445,7 @@ def make_spme_energy_fn(
         positions,
         charges,
         atom_mask,
-        box_size if box is None else box,
+        jnp.asarray(box_size if box is None else box),
         grid_dims,
         alpha,
         order,
@@ -1455,7 +1455,7 @@ def make_spme_energy_fn(
 
 def make_pme_energy_fn(
     charges: jnp.ndarray,
-    box_size: jnp.ndarray,
+    box_size: jnp.ndarray | np.ndarray,
     *,
     grid_points: int = 64,
     alpha: float = 0.34,
