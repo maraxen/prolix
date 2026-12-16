@@ -187,7 +187,7 @@ def pad_protein(
 
   # Explicit 1-4 exception pairs
   exc_pairs_raw = getattr(excl_spec, "exception_pairs", None) if excl_spec is not None else None
-  if exc_pairs_raw is not None and len(exc_pairs_raw) > 0:
+  if excl_spec is not None and exc_pairs_raw is not None and len(exc_pairs_raw) > 0:
     exc_pairs_arr = jnp.asarray(exc_pairs_raw, dtype=jnp.int32)
     exc_sig_arr = jnp.asarray(excl_spec.exception_sigmas, dtype=jnp.float32)
     exc_eps_arr = jnp.asarray(excl_spec.exception_epsilons, dtype=jnp.float32)
@@ -225,8 +225,6 @@ def pad_protein(
   if target_dihedrals is None: target_dihedrals = len(dihedrals)
   impropers = jnp.asarray(protein.impropers) if protein.impropers is not None else jnp.zeros((0, 4), dtype=jnp.int32)
   if target_impropers is None: target_impropers = len(impropers)
-  
-  improper_mask = create_mask(len(impropers), target_impropers)
   
   # Urey-Bradley
   ub_bonds = getattr(protein, "urey_bradley_bonds", None)
@@ -277,7 +275,8 @@ def pad_protein(
     # CMAP is real only if all five atoms are in the mask
     real_cmap = p_mask[cmaps].all(axis=-1) if len(cmaps) > 0 else jnp.zeros(0, dtype=bool)
     cmap_mask = pad_array(real_cmap, target_cmaps, False)
-    cmap_coeffs = jnp.asarray(protein.cmap_coeffs) if getattr(protein, "cmap_coeffs", None) is not None else None
+    raw_cmap_coeffs = getattr(protein, "cmap_coeffs", None)
+    cmap_coeffs = jnp.asarray(raw_cmap_coeffs) if raw_cmap_coeffs is not None else None
   else:
     padded_cmaps = None
     cmap_mask = None
@@ -512,7 +511,8 @@ def pad_solvated_system(
 
     if target_cmaps > 0:
         padded_cmaps = pad_bonded_indices(cmaps, target_cmaps, 5)
-        cmap_idx = topology.cmap_indices if getattr(topology, "cmap_indices", None) is not None else jnp.zeros(len(cmaps), dtype=jnp.int32)
+        raw_cmap_idx = getattr(topology, "cmap_indices", None)
+        cmap_idx = raw_cmap_idx if raw_cmap_idx is not None else jnp.zeros(len(cmaps), dtype=jnp.int32)
         padded_cmap_indices = pad_bonded_indices(jnp.expand_dims(cmap_idx, -1), target_cmaps, 1).squeeze(-1)
         real_cmap = t_mask[cmaps].all(axis=-1) if len(cmaps) > 0 else jnp.zeros(0, dtype=bool)
         cmap_mask = pad_array(real_cmap, target_cmaps, False)
@@ -633,6 +633,8 @@ def precompute_dense_exclusions(sys: PhysicsSystem) -> PhysicsSystem:
     (0.437ms → 0ms for exclusion construction).
     """
     N = sys.n_padded_atoms
+    if sys.excl_indices is None or sys.excl_scales_vdw is None or sys.excl_scales_elec is None:
+        return sys
     dense_vdw = build_dense_exclusion_scales(
         sys.excl_indices, sys.excl_scales_vdw, N,
     )
@@ -713,13 +715,20 @@ def collate_batch(systems: list[PhysicsSystem]) -> PhysicsSystem:
     n_constr = count(systems[0], "constraint_pairs")
     
     for s in systems:
-      assert s.bucket_size == b_size, "Systems must belong to identical ATOM bucket."
-      assert count(s, "bonds") == n_bonds, "Systems must belong to identical BONDS length."
-      assert count(s, "angles") == n_angles, "Systems must belong to identical ANGLES length."
-      assert count(s, "dihedrals") == n_dih, "Systems must belong to identical DIHEDRALS length."
-      assert count(s, "impropers") == n_imp, "Systems must belong to identical IMPROPERS length."
-      assert count(s, "cmap_torsions") == n_cmap, "Systems must belong to identical CMAPS length."
-      assert count(s, "constraint_pairs") == n_constr, "Systems must belong to identical CONSTRAINTS length."
+      if s.bucket_size != b_size:
+        raise ValueError("Systems must belong to identical ATOM bucket.")
+      if count(s, "bonds") != n_bonds:
+        raise ValueError("Systems must belong to identical BONDS length.")
+      if count(s, "angles") != n_angles:
+        raise ValueError("Systems must belong to identical ANGLES length.")
+      if count(s, "dihedrals") != n_dih:
+        raise ValueError("Systems must belong to identical DIHEDRALS length.")
+      if count(s, "impropers") != n_imp:
+        raise ValueError("Systems must belong to identical IMPROPERS length.")
+      if count(s, "cmap_torsions") != n_cmap:
+        raise ValueError("Systems must belong to identical CMAPS length.")
+      if count(s, "constraint_pairs") != n_constr:
+        raise ValueError("Systems must belong to identical CONSTRAINTS length.")
       
     # Equinox modules are PyTrees, so tree_map stacks their arrays naturally
     return jax.tree_util.tree_map(lambda *args: jnp.stack(args), *systems)

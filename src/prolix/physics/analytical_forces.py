@@ -32,7 +32,7 @@ def lj_forces_dense(
     sigmas: Array,
     epsilons: Array,
     atom_mask: Array,
-    soft_core_lambda: Array = jnp.float32(1.0),
+    soft_core_lambda: Array | float = 1.0,
     excl_scale_vdw: Array | None = None,
 ) -> Array:
     """Analytical Lennard-Jones forces on the dense N² path.
@@ -212,7 +212,6 @@ def gb_ace_forces_dense(
         Forces (N, 3) in kcal/mol/Å. Zero for padded atoms.
     """
 
-    N = positions.shape[0]
     mask_ij = atom_mask[:, None] & atom_mask[None, :]
     mask_float = atom_mask.astype(jnp.float32)
 
@@ -344,7 +343,6 @@ def bond_forces_analytical(
     f_ij = -f_mag[:, None] * r_unit
 
     # Accumulate forces: F_i += f_ij, F_j -= f_ij
-    N = positions.shape[0]
     forces = jnp.zeros_like(positions)
     forces = forces.at[i_idx].add(f_ij)
     forces = forces.at[j_idx].add(-f_ij)

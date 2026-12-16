@@ -128,7 +128,7 @@ def make_dihedral_energy_fn(
     """
     def energy_fn(r: Array, dihedral_params: Array, **kwargs) -> Array:
         if dihedral_indices.shape[0] == 0:
-            return 0.0
+            return jnp.asarray(0.0)
 
         # components: periodicity (0), phase (1), k (2)
         n = dihedral_params[:, :, 0]
@@ -163,7 +163,7 @@ def make_harmonic_improper_energy_fn(
 
     def energy_fn(r: Array, improper_params: Array, **kwargs) -> Array:
         if improper_indices.shape[0] == 0:
-            return 0.0
+            return jnp.asarray(0.0)
 
         # improper_params: (N_imp, N_terms, 3) or (N_imp, N_terms, 2)
         # Note: Usually impropers are single-term harmonic, but proxide might pad them.

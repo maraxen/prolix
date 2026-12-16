@@ -535,14 +535,22 @@ def run_staged_softcore_minimization(
         pme_enabled = is_full_hamiltonian
         dispersion_tail_enabled = is_full_hamiltonian
 
-        def _stage_total_energy(r_curr: Array) -> Array:
+        def _stage_total_energy(
+            r_curr: Array,
+            *,
+            _lambda_lj: float = float(window.lambda_lj),
+            _lambda_elec: float = effective_lambda_elec,
+            _pme_enabled: bool = pme_enabled,
+            _dispersion_tail_enabled: bool = dispersion_tail_enabled,
+            _restraint_scale: float = window.restraint_scale,
+        ) -> Array:
             e_phys = _invoke_energy_stage_fn(
                 energy_stage_fn,
                 r_curr,
-                lambda_lj=float(window.lambda_lj),
-                lambda_elec=effective_lambda_elec,
-                pme_enabled=pme_enabled,
-                dispersion_tail_enabled=dispersion_tail_enabled,
+                lambda_lj=_lambda_lj,
+                lambda_elec=_lambda_elec,
+                pme_enabled=_pme_enabled,
+                dispersion_tail_enabled=_dispersion_tail_enabled,
                 softcore_alpha=softcore_alpha,
                 softcore_exponent=softcore_exponent,
                 soft_coulomb=soft_coulomb,
@@ -554,7 +562,7 @@ def run_staged_softcore_minimization(
                 displacement_fn,
                 k_kcal_mol_a2=k_restraint_kcal_mol_a2,
                 flat_bottom_radius_angstrom=flat_bottom_radius_angstrom,
-                restraint_scale=window.restraint_scale,
+                restraint_scale=_restraint_scale,
             )
             return e_phys + e_rest
 

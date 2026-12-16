@@ -65,7 +65,8 @@ def project_positions(
   del shift_fn
   if isinstance(pairs, tuple):
     unpacked = unpack_constraints(pairs)
-    assert unpacked is not None
+    if unpacked is None:
+      raise ValueError("Unexpected None from unpack_constraints")
     pairs, unpacked_lengths, unpacked_mask = unpacked
     if lengths is None:
       lengths = unpacked_lengths
@@ -149,7 +150,8 @@ def project_momenta(
   del shift_fn
   if isinstance(pairs, tuple):
     unpacked = unpack_constraints(pairs)
-    assert unpacked is not None
+    if unpacked is None:
+      raise ValueError("Unexpected None from unpack_constraints")
     pairs, _, unpacked_mask = unpacked
     if constraint_mask is None:
       constraint_mask = unpacked_mask

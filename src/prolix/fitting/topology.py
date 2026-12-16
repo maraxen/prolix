@@ -8,6 +8,7 @@ import dataclasses
 
 import jax.numpy as jnp
 import numpy as np
+from jaxtyping import Array
 
 
 @dataclasses.dataclass(frozen=True)
@@ -27,11 +28,11 @@ class BondedTopology:
             Static; not updated during fitting.
     """
 
-    bond_idx: np.ndarray
-    angle_idx: np.ndarray
-    torsion_idx: np.ndarray
-    torsion_periodicity: np.ndarray
-    torsion_phase_rad: np.ndarray
+    bond_idx: np.ndarray | Array
+    angle_idx: np.ndarray | Array
+    torsion_idx: np.ndarray | Array
+    torsion_periodicity: np.ndarray | Array
+    torsion_phase_rad: np.ndarray | Array
 
     def as_jnp_arrays(self):
         """Convert numpy arrays to jax.numpy arrays.

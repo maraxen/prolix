@@ -7,7 +7,7 @@ Does not import ``prolix.api`` (physics must not depend on the API layer).
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 from xtrax.tiling.dispatch import DispatchRejected, make_axis_dispatch
 from xtrax.tiling.strategy import Bucket, ChunkedMap, DedupGather, Scan, Vmap
@@ -60,5 +60,5 @@ def dispatch_n_waters(
         raise TypeError(
             f"{N_WATERS.name} dispatch unsupported strategy type: {type(strategy)!r}"
         )
-    iterator = make_axis_dispatch(strategy, axis=N_WATERS.name)
+    iterator = cast("Callable[..., Any]", make_axis_dispatch(strategy, axis=N_WATERS.name))
     return iterator(fn, stacked_waters, in_axes=0)

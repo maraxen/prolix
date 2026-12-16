@@ -254,9 +254,16 @@ def fused_energy_and_forces_nl(
   """
   r = sys.positions
 
-  excl_scales_vdw_nl, _ = get_neighbor_exclusion_scales(
-    sys.excl_indices, sys.excl_scales_vdw, sys.excl_scales_elec, neighbor_idx,
-  )
+  if (
+    sys.excl_indices is not None
+    and sys.excl_scales_vdw is not None
+    and sys.excl_scales_elec is not None
+  ):
+    excl_scales_vdw_nl, _ = get_neighbor_exclusion_scales(
+      sys.excl_indices, sys.excl_scales_vdw, sys.excl_scales_elec, neighbor_idx,
+    )
+  else:
+    excl_scales_vdw_nl = jnp.ones_like(neighbor_idx, dtype=r.dtype)
 
   dr, dist, safe_idx = compute_pairwise_nl(r, neighbor_idx)
 

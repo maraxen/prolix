@@ -16,7 +16,7 @@ def _mask_converter(x: object) -> tuple[bool, ...] | None:
     if x is None:
         return None
     if isinstance(x, tuple):
-        return x
+        return tuple(bool(v) for v in x)
     return tuple(bool(v) for v in jnp.asarray(x).reshape(-1).tolist())
 
 
@@ -48,7 +48,7 @@ class MC_Barostat_Step(Step):
         energy_fn: Callable,
         n_molecules: int,
         volume_scale_factor: float = 0.05,
-        atom_mask: jnp.ndarray | None = None,
+        atom_mask: jnp.ndarray | tuple[bool, ...] | None = None,
         anisotropic: bool = False,
         barostat_mode: str = "isotropic",
     ):
@@ -61,7 +61,7 @@ class MC_Barostat_Step(Step):
         self.energy_fn = energy_fn
         self.n_molecules = n_molecules
         self.volume_scale_factor = volume_scale_factor
-        self.atom_mask = atom_mask
+        self.atom_mask = _mask_converter(atom_mask)
         self.anisotropic = False
         self.barostat_mode = "isotropic"
 
@@ -102,8 +102,6 @@ class MC_Barostat_Step(Step):
             molecule_indices_flat = jnp.clip(molecule_indices, 0, num_segments - 1)
             if self.atom_mask is not None:
                 mask_bool = jnp.asarray(self.atom_mask, dtype=jnp.bool_)
-            elif getattr(params, "atom_mask", None) is not None:
-                mask_bool = jnp.asarray(params.atom_mask, dtype=jnp.bool_)
             else:
                 mask_bool = jnp.ones((n_atoms,), dtype=jnp.bool_)
             mask_col = mask_bool[:, None].astype(current_pos.dtype)
@@ -181,7 +179,7 @@ class SCR_Barostat_Step(Step):
     """Stochastic Cell Rescaling barostat step (Bernetti & Bussi 2020).
 
     Modular implementation of the SCR barostat for NPT ensemble.
-    Scales box and positions to maintain constant pressure via a 
+    Scales box and positions to maintain constant pressure via a
     Langevin-like update on the log-volume.
 
     Attributes:
@@ -207,6 +205,10 @@ class SCR_Barostat_Step(Step):
         params: IntegratorParams,
     ) -> IntegratorState:
         """Apply stochastic cell rescaling."""
+        current_box = state.box
+        if current_box is None:
+            raise ValueError("SCR Barostat requires a box dimension in state.")
+
         # 1. Physical Parameters
         dt = params.dt
         kT = params.kT
@@ -220,8 +222,6 @@ class SCR_Barostat_Step(Step):
         n_atoms = state.positions.shape[0]
         if self.atom_mask is not None:
             mask_bool = jnp.asarray(self.atom_mask, dtype=jnp.bool_)
-        elif getattr(params, "atom_mask", None) is not None:
-            mask_bool = jnp.asarray(params.atom_mask, dtype=jnp.bool_)
         else:
             mask_bool = jnp.ones((n_atoms,), dtype=jnp.bool_)
         mask_col = mask_bool[:, None].astype(state.positions.dtype)
@@ -239,7 +239,7 @@ class SCR_Barostat_Step(Step):
         virial = jnp.sum(r_for_virial * state.force * mask_col)
         
         # 4. Instantaneous Pressure (AKMA)
-        volume = pbc.box_volume(state.box)
+        volume = pbc.box_volume(current_box)
         
         # Optional tail corrections
         sigmas = jnp.maximum(params.energy_params.sigmas, 1e-6)
@@ -247,10 +247,10 @@ class SCR_Barostat_Step(Step):
         
         if self.atom_mask is not None:
             p_tail = explicit_corrections.lj_dispersion_tail_pressure(
-                state.box, sigmas, epsilons, self.cutoff, self.atom_mask
+                current_box, sigmas, epsilons, self.cutoff, mask_bool
             )
             p_imp = explicit_corrections.lj_dispersion_tail_impulsive_pressure(
-                state.box, sigmas, epsilons, self.cutoff, self.atom_mask
+                current_box, sigmas, epsilons, self.cutoff, mask_bool
             )
         else:
             p_tail = 0.0
@@ -267,7 +267,7 @@ class SCR_Barostat_Step(Step):
         compressibility_akma = compressibility * BAR_PER_AKMA_PRESSURE
         
         key, split = jax.random.split(state.rng)
-        random_noise = jax.random.normal(split, dtype=state.box.dtype)
+        random_noise = jax.random.normal(split, dtype=current_box.dtype)
         
         depsilon_det = (dt / tau) * compressibility_akma * pressure_deviation
         depsilon_stoch = jnp.sqrt(2.0 * kT * compressibility_akma * dt / (tau * volume)) * random_noise
@@ -281,7 +281,7 @@ class SCR_Barostat_Step(Step):
         mu = jnp.clip(mu, self.mu_min, mu_max)
         
         # 6. Apply scaling (box, positions, momenta — match monolithic settle_csvr_npt)
-        new_box = pbc.isotropic_box_scale(state.box, mu)
+        new_box = pbc.isotropic_box_scale(current_box, mu)
         new_position = jnp.where(mask_bool[:, None], state.positions * mu, state.positions)
         new_momentum = jnp.where(mask_bool[:, None], state.momentum / mu, jnp.zeros_like(state.momentum))
 

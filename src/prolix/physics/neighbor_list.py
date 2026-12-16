@@ -6,7 +6,7 @@ import dataclasses
 import functools
 import os
 import sys
-from typing import TYPE_CHECKING, Any, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, cast
 
 import jax
 import jax.core
@@ -26,8 +26,6 @@ from prolix.physics.pbc import wrap_positions
 from prolix.utils import topology
 
 if TYPE_CHECKING:
-  from collections.abc import Callable
-
   from proxide.core.containers import Protein
 
   from prolix.typing import SystemParams
@@ -186,6 +184,23 @@ def _should_use_pallas_nl_default(use_pallas_nl: bool | None = None) -> bool:
   return jax.default_backend() != "cpu"
 
 
+class NeighborListFns(Protocol):
+  """Protocol for neighbor list allocate/update function bundle."""
+
+  def allocate(self, position: Array, **kwargs: Any) -> partition.NeighborList: ...
+
+  def update(
+    self, position: Array, neighbors: partition.NeighborList, **kwargs: Any
+  ) -> partition.NeighborList: ...
+
+  def __call__(
+    self,
+    position: Array,
+    neighbors: partition.NeighborList | None = None,
+    **kwargs: Any,
+  ) -> partition.NeighborList: ...
+
+
 def make_neighbor_list_fn(
   displacement_fn: space.DisplacementFn,
   box_size: Array,
@@ -201,7 +216,7 @@ def make_neighbor_list_fn(
   scale_14_elec: float = 0.83333333,
   use_pallas_nl: bool | None = None,
   atom_mask: Array | None = None,
-) -> Callable[..., partition.NeighborList]:
+) -> NeighborListFns:
   """Creates a neighbor list function optimized for solvent systems.
 
   Positions are wrapped into ``[0, box)`` before being handed to jax_md
@@ -616,7 +631,7 @@ def make_neighbor_list_fn(
     mkt_enc = _max_k_tiles_from_idx(idx_enc, n_at_a)
     return dataclasses.replace(nbr, idx=idx_enc, max_k_tiles=mkt_enc, update_fn=update)
 
-  return cast("Any", partition.NeighborListFns)(allocate, update)
+  return cast("NeighborListFns", cast("Any", partition.NeighborListFns)(allocate, update))
 
 
 def compute_exclusion_mask_neighbor_list(

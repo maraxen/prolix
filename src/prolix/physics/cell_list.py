@@ -177,7 +177,6 @@ def build_cell_list(
 
     # Count atoms per cell
     n_cells_total = Nx * Ny * Nz
-    counts_flat = jnp.zeros(n_cells_total, dtype=jnp.int32)
 
     # Use numpy for the scatter since this runs on CPU at rebuild time
     import numpy as np

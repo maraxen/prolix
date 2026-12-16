@@ -53,7 +53,7 @@ def _grid_water_positions(
     """
     o0, h1l, h2l = _tip3p_local_frame()
     sites: list[tuple[int, int, int]] = []
-    n = int(math.ceil(n_waters ** (1.0 / 3.0))) + 3
+    n = math.ceil(n_waters ** (1.0 / 3.0)) + 3
     for ix in range(n):
         for iy in range(n):
             for iz in range(n):
@@ -234,7 +234,7 @@ def make_tip3p_water_system(
         constraint_pairs=jnp.zeros((bucket, 2), dtype=jnp.int32),
         constraint_lengths=jnp.zeros(bucket, dtype=jnp.float64),
         constraint_mask=jnp.zeros(bucket, dtype=jnp.bool_),
-        n_real_atoms=n_atoms,
+        n_real_atoms=jnp.asarray(n_atoms, dtype=jnp.int32),
         n_padded_atoms=bucket,
         bucket_size=bucket,
         water_indices=jnp.pad(
@@ -337,7 +337,7 @@ def run_nve(
                 constant_values=0.0,
             )
         )
-        f = forces_fn(sys_updated)
+        _ = forces_fn(sys_updated)
         e = flash_explicit_energy(sys_updated, electrostatic_method=ElectrostaticMethod.PME)
         ke = 0.0  # No motion
         pe = float(e)
@@ -357,7 +357,7 @@ def run_nve(
             f = forces_fn(sys_updated)
             return f[:n_atoms]
 
-        for step in range(n_steps):
+        for _step in range(n_steps):
             # Create a temporary system with updated positions for energy calculation
             sys_updated = system.replace(
                 positions=jnp.pad(
@@ -411,7 +411,9 @@ def run_nvt(
         Dictionary with temperature and energy traces.
     """
 
-    n_waters = system.water_indices[: system.n_real_atoms // 3].shape[0]
+    if system.water_indices is None or system.n_real_atoms is None:
+        raise ValueError("system.water_indices and system.n_real_atoms must not be None")
+    n_waters = system.water_indices[: int(system.n_real_atoms) // 3].shape[0]
     dof_rigid = 6 * n_waters - 3
 
     mass = system.masses[: system.n_real_atoms]
@@ -423,7 +425,7 @@ def run_nvt(
     apply_j = jax.jit(settle_langevin_apply_fn)
 
     temps = []
-    for step in range(n_steps):
+    for _step in range(n_steps):
         state = apply_j(state)
         ke_r = float(rigid_tip3p_box_ke_kcal(state.positions, state.momentum, state.mass, n_waters))
         temp = 2.0 * ke_r / (dof_rigid * 0.001987204)  # BOLTZMANN_KCAL

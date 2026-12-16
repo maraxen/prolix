@@ -17,8 +17,8 @@ from prolix.typing import (
 
 class VirtualSiteReconstructionStep(Step):
   """Virtual site position reconstruction step."""
-  vs_def: VirtualSiteDef
-  vs_params: VirtualSiteParamsPacked
+  vs_def: ArrayType
+  vs_params: ArrayType
 
   def __init__(self, vs_def: VirtualSiteDef, vs_params: VirtualSiteParamsPacked):
     self.vs_def = jnp.asarray(vs_def)
@@ -31,7 +31,7 @@ class VirtualSiteReconstructionStep(Step):
   ) -> IntegratorState:
     """Reconstruct virtual site positions."""
     new_positions = reconstruct_virtual_sites(
-        state.positions, self.vs_def, self.vs_params
+        jnp.asarray(state.positions), self.vs_def, self.vs_params
     )
     return state.__replace__(positions=new_positions)
 

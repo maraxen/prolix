@@ -53,7 +53,7 @@ def _bucket_idx(n: int, ladder: tuple[int, ...]) -> int:
         ladder: Sorted tuple of bucket thresholds (e.g., ATOM_BUCKETS)
 
     Returns:
-        Index of smallest bucket containing n. Asserts if n exceeds all buckets.
+        Index of smallest bucket containing n. Raises ValueError if n exceeds all buckets.
 
     Example:
         _bucket_idx(100, (256, 1024, 5000)) -> 0  (256 is at index 0)
@@ -63,7 +63,7 @@ def _bucket_idx(n: int, ladder: tuple[int, ...]) -> int:
         if n <= bucket:
             return i
     # Overflow: n exceeds largest bucket
-    assert False, f"Count {n} exceeds all buckets {ladder}"
+    raise ValueError(f"Count {n} exceeds all buckets {ladder}")
 
 
 @dataclass(frozen=True)
@@ -173,13 +173,13 @@ class MolecularBundle(eqx.Module):
 
     # Per-atom arrays (padded to ATOM_BUCKETS)
     positions: Float[Array, "N 3"]
-    masses: Float[Array, N]
-    charges: Float[Array, N]
-    sigmas: Float[Array, N]
-    epsilons: Float[Array, N]
-    radii: Float[Array, N]
-    scaled_radii: Float[Array, N]
-    atom_mask: Bool[Array, N]
+    masses: Float[Array, "N"]  # noqa: UP037
+    charges: Float[Array, "N"]  # noqa: UP037
+    sigmas: Float[Array, "N"]  # noqa: UP037
+    epsilons: Float[Array, "N"]  # noqa: UP037
+    radii: Float[Array, "N"]  # noqa: UP037
+    scaled_radii: Float[Array, "N"]  # noqa: UP037
+    atom_mask: Bool[Array, "N"]  # noqa: UP037
     n_atoms: Int[Array, ""]  # Real count (derived from atom_mask.sum())
 
     # Periodic boundary condition box (zero array when has_pbc=False)
@@ -188,58 +188,58 @@ class MolecularBundle(eqx.Module):
     # Bond terms (padded to BOND_BUCKETS)
     bond_idx: Int[Array, "B 2"]
     bond_params: Float[Array, "B 2"]
-    bond_mask: Bool[Array, B]
+    bond_mask: Bool[Array, "B"]  # noqa: UP037
     n_bonds: Int[Array, ""]  # Real count (derived from bond_mask.sum())
 
     # Angle terms (padded to ANGLE_BUCKETS)
     angle_idx: Int[Array, "A 3"]
     angle_params: Float[Array, "A 2"]
-    angle_mask: Bool[Array, A]
+    angle_mask: Bool[Array, "A"]  # noqa: UP037
     n_angles: Int[Array, ""]  # Real count
 
     # Proper dihedral terms (padded to DIHEDRAL_BUCKETS)
     dihedral_idx: Int[Array, "D 4"]
     dihedral_params: Float[Array, "D 4"]
-    dihedral_mask: Bool[Array, D]
+    dihedral_mask: Bool[Array, "D"]  # noqa: UP037
     n_dihedrals: Int[Array, ""]  # Real count
 
     # Improper dihedral terms (padded to DIHEDRAL_BUCKETS)
     improper_idx: Int[Array, "I 4"]
     improper_params: Float[Array, "I 3"]
-    improper_mask: Bool[Array, I]
+    improper_mask: Bool[Array, "I"]  # noqa: UP037
     improper_is_periodic: Bool[Array, ""]
     n_impropers: Int[Array, ""]  # Real count
 
     # Urey-Bradley 1-3 interaction terms (padded to ANGLE_BUCKETS)
     urey_bradley_idx: Int[Array, "U 3"]
     urey_bradley_params: Float[Array, "U 2"]
-    urey_bradley_mask: Bool[Array, U]
+    urey_bradley_mask: Bool[Array, "U"]  # noqa: UP037
     n_urey_bradley: Int[Array, ""]  # Real count
 
     # CMAP cross-term tables (padded to CMAP_BUCKETS)
     cmap_torsion_idx: Int[Array, "CM 8"]
     cmap_energy_grids: Float[Array, "CM G G"]
-    cmap_mask: Bool[Array, CM]
+    cmap_mask: Bool[Array, "CM"]  # noqa: UP037
     n_cmap: Int[Array, ""]  # Real count
 
     # SETTLE rigid water molecules (padded to WATER_BUCKETS)
     water_indices: Int[Array, "W 3"]
-    water_mask: Bool[Array, W]
+    water_mask: Bool[Array, "W"]  # noqa: UP037
     n_waters: Int[Array, ""]  # Real count
 
     # Nonbonded exclusion pairs (padded to EXCL_BUCKETS)
     excl_indices: Int[Array, "E 2"]
-    excl_scales_vdw: Float[Array, E]
-    excl_scales_elec: Float[Array, E]
-    excl_mask: Bool[Array, E]
+    excl_scales_vdw: Float[Array, "E"]  # noqa: UP037
+    excl_scales_elec: Float[Array, "E"]  # noqa: UP037
+    excl_mask: Bool[Array, "E"]  # noqa: UP037
     n_excl: Int[Array, ""]  # Real count
 
     # 1-4 exception pairs (special LJ/Coulomb scaling, padded to EXCEPTION_BUCKETS)
     exception_pairs: Int[Array, "X 2"]
-    exception_sigmas: Float[Array, X]
-    exception_epsilons: Float[Array, X]
-    exception_chargeprods: Float[Array, X]
-    exception_mask: Bool[Array, X]
+    exception_sigmas: Float[Array, "X"]  # noqa: UP037
+    exception_epsilons: Float[Array, "X"]  # noqa: UP037
+    exception_chargeprods: Float[Array, "X"]  # noqa: UP037
+    exception_mask: Bool[Array, "X"]  # noqa: UP037
     n_exception_pairs: Int[Array, ""]  # Real count
 
     # Nonbonded computation parameters
@@ -264,13 +264,13 @@ class MolecularBundle(eqx.Module):
     excl_dense_scales_elec: Float[Array, "N 32"] | None = None
 
     # Optional CMAP precomputed bicubic coefficients & per-torsion map indices
-    cmap_indices: Int[Array, CM] | None = None
+    cmap_indices: Int[Array, "CM"] | None = None  # noqa: UP037
     cmap_coeffs: Float[Array, "M G G 16"] | None = None
 
     # Optional solute holonomic constraints (padded to CONSTRAINT_BUCKETS)
     constraint_pairs: Int[Array, "C 2"] | None = None
-    constraint_lengths: Float[Array, C] | None = None
-    constraint_mask: Bool[Array, C] | None = None
+    constraint_lengths: Float[Array, "C"] | None = None  # noqa: UP037
+    constraint_mask: Bool[Array, "C"] | None = None  # noqa: UP037
     n_constraints: Int[Array, ""] | None = None
 
     # Optional per-bundle water geometry overrides (default TIP3P)
@@ -278,11 +278,11 @@ class MolecularBundle(eqx.Module):
     water_r_HH: Float[Array, ""] | None = None
 
     # Optional per-atom molecule and cosolvent group IDs (padded to ATOM_BUCKETS)
-    molecule_id: Int[Array, N] | None = None
-    cosolvent_group_id: Int[Array, N] | None = None
+    molecule_id: Int[Array, "N"] | None = None  # noqa: UP037
+    cosolvent_group_id: Int[Array, "N"] | None = None  # noqa: UP037
 
     @property
-    def cmap_map_idx(self) -> Int[Array, CM] | None:
+    def cmap_map_idx(self) -> Int[Array, "CM"] | None:  # noqa: UP037
         """Alias for ``cmap_indices`` for backward compatibility."""
         return self.cmap_indices
 
@@ -394,7 +394,7 @@ class MolecularBundle(eqx.Module):
     def from_system_dict(
         cls,
         d: dict,
-        boundary_condition: str = "periodic",
+        boundary_condition: Literal["free", "periodic"] = "periodic",
     ) -> MolecularBundle:
         """Build MolecularBundle from a legacy system dict.
 

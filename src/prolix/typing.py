@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import dataclasses
-from typing import Any, NamedTuple
+from collections.abc import Mapping
+from typing import Any, NamedTuple, Self
 
 import equinox as eqx
 import jax
@@ -368,7 +369,7 @@ class PhysicsSystem(eqx.Module):
 
     # Metadata
     n_real_atoms: Array | None = None
-    n_padded_atoms: int | Array = eqx.field(static=True, default=0)
+    n_padded_atoms: int = eqx.field(static=True, default=0)
     bucket_size: int | Array = eqx.field(static=True, default=0)
 
     # Water molecule indices for SETTLE
@@ -377,7 +378,7 @@ class PhysicsSystem(eqx.Module):
     water_r_OH: float = 0.9572
     water_r_HH: float = 1.5139
     cmap_energy_grids: Array | None = None
-    box_size: Array | None = eqx.field(static=True, default=None)  # (3,) or (3, 3)
+    box_size: Array | np.ndarray | None = eqx.field(static=True, default=None)  # (3,) or (3, 3)
     pme_alpha: float = eqx.field(static=True, default=0.0)
     pme_grid_points: int = eqx.field(static=True, default=64)
     pme_grid_dims: tuple[int, int, int] | None = eqx.field(static=True, default=None)
@@ -404,28 +405,54 @@ class PhysicsSystem(eqx.Module):
     cosolvent_repulsive_cutoff: float = eqx.field(static=True, default=9.0)
     deduplicate_interaction_groups: bool = eqx.field(static=True, default=False)
 
-    def replace(self: T, **kwargs) -> T:
+    def replace(self: Self, **kwargs) -> Self:
         """Return a copy with specified fields replaced."""
         return dataclasses.replace(self, **kwargs)
 
-    def __replace__(self: T, **kwargs) -> T:
+    def __replace__(self: Self, **kwargs) -> Self:
         """Python 3.13+ compatibility."""
         return self.replace(**kwargs)
 
     @classmethod
     def from_dict(
         cls,
-        d: dict[str, Any],
+        d: Mapping[str, Any],
         positions: Array,
-        box_size: Array | None = None,
+        box_size: Array | np.ndarray | None = None,
         cutoff_distance: float = 9.0,
     ) -> PhysicsSystem:
         """Creates a PhysicsSystem from a dictionary (legacy test format)."""
         n_atoms = positions.shape[0]
 
+        bonds = d.get("bonds")
+        if bonds is None:
+            bonds = jnp.zeros((0, 2), dtype=jnp.int32)
+        bond_params = d.get("bond_params")
+        if bond_params is None:
+            bond_params = jnp.zeros((0, 2), dtype=jnp.float32)
+
+        angles = d.get("angles")
+        if angles is None:
+            angles = jnp.zeros((0, 3), dtype=jnp.int32)
+        angle_params = d.get("angle_params")
+        if angle_params is None:
+            angle_params = jnp.zeros((0, 2), dtype=jnp.float32)
+
         dihedrals = d.get("dihedrals")
         if dihedrals is None:
             dihedrals = d.get("proper_dihedrals")
+        if dihedrals is None:
+            dihedrals = jnp.zeros((0, 4), dtype=jnp.int32)
+        dihedral_params = d.get("dihedral_params")
+        if dihedral_params is None:
+            dihedral_params = jnp.zeros((0, 3), dtype=jnp.float32)
+
+        impropers = d.get("impropers")
+        if impropers is None:
+            impropers = jnp.zeros((0, 4), dtype=jnp.int32)
+        improper_params = d.get("improper_params")
+        if improper_params is None:
+            improper_params = jnp.zeros((0, 3), dtype=jnp.float32)
 
         return cls(
             positions=positions,
@@ -434,14 +461,14 @@ class PhysicsSystem(eqx.Module):
             epsilons=jnp.asarray(d["epsilons"]),
             masses=jnp.asarray(d.get("masses", jnp.ones(n_atoms))),
             box_size=box_size,
-            bonds=d.get("bonds"),
-            bond_params=d.get("bond_params"),
-            angles=d.get("angles"),
-            angle_params=d.get("angle_params"),
+            bonds=bonds,
+            bond_params=bond_params,
+            angles=angles,
+            angle_params=angle_params,
             dihedrals=dihedrals,
-            dihedral_params=d.get("dihedral_params"),
-            impropers=d.get("impropers"),
-            improper_params=d.get("improper_params"),
+            dihedral_params=dihedral_params,
+            impropers=impropers,
+            improper_params=improper_params,
             urey_bradley_bonds=d.get("urey_bradley_bonds"),
             urey_bradley_params=d.get("urey_bradley_params"),
             # Mandatory fields with defaults
@@ -454,21 +481,10 @@ class PhysicsSystem(eqx.Module):
             is_heavy=d.get("is_heavy", jnp.ones(n_atoms, dtype=bool)),
             protein_atom_mask=d.get("protein_atom_mask", jnp.ones(n_atoms, dtype=bool)),
             water_atom_mask=d.get("water_atom_mask", jnp.zeros(n_atoms, dtype=bool)),
-            bond_mask=d.get(
-                "bond_mask", jnp.ones(d.get("bonds", jnp.zeros((0, 2))).shape[0], dtype=bool)
-            ),
-            angle_mask=d.get(
-                "angle_mask",
-                jnp.ones(d.get("angles", jnp.zeros((0, 3))).shape[0], dtype=bool),
-            ),
-            dihedral_mask=d.get(
-                "dihedral_mask",
-                jnp.ones(dihedrals.shape[0] if dihedrals is not None else 0, dtype=bool),
-            ),
-            improper_mask=d.get(
-                "improper_mask",
-                jnp.ones(d.get("impropers", jnp.zeros((0, 4))).shape[0], dtype=bool),
-            ),
+            bond_mask=d.get("bond_mask", jnp.ones(bonds.shape[0], dtype=bool)),
+            angle_mask=d.get("angle_mask", jnp.ones(angles.shape[0], dtype=bool)),
+            dihedral_mask=d.get("dihedral_mask", jnp.ones(dihedrals.shape[0], dtype=bool)),
+            improper_mask=d.get("improper_mask", jnp.ones(impropers.shape[0], dtype=bool)),
             urey_bradley_mask=d.get(
                 "urey_bradley_mask",
                 jnp.ones(
@@ -516,7 +532,7 @@ class DifferentiableParams(eqx.Module):
             if system.urey_bradley_params is not None
             else jnp.zeros((0, 2)),
             pme_alpha=jnp.array(system.pme_alpha),
-            box_size=system.box_size if system.box_size is not None else jnp.zeros((3,)),
+            box_size=jnp.asarray(system.box_size) if system.box_size is not None else jnp.zeros((3,)),
             exception_sigmas=system.exception_sigmas,
             exception_epsilons=system.exception_epsilons,
             exception_chargeprods=system.exception_chargeprods,
@@ -554,16 +570,16 @@ class IntegratorParams(eqx.Module):
     kT: float | Array
     gamma: float | Array
     energy_params: EnergyParams
-    water_indices: Array = eqx.field(
+    water_indices: Array | None = eqx.field(
         default_factory=lambda: jnp.zeros((0, 3), dtype=jnp.int32)
     )
-    constraint_dofs: Array | None = eqx.field(
+    constraint_dofs: Any | None = eqx.field(
         default_factory=lambda: jnp.zeros((0,), dtype=jnp.int32)
     )
     molecule_indices: Array = eqx.field(
         default_factory=lambda: jnp.zeros((0,), dtype=jnp.int32)
     )
-    box: Array = eqx.field(default_factory=lambda: jnp.zeros((3,)))
+    box: Array | None = eqx.field(default_factory=lambda: jnp.zeros((3,)))
     positions_old: Array | None = eqx.field(default_factory=lambda: jnp.zeros((0, 3)))
     n_dof: float | Array | None = 0.0
     target_pressure_bar: float = 0.0
@@ -648,7 +664,7 @@ class IntegratorState(eqx.Module):
         """Alias for force (legacy batched API)."""
         return self.force
 
-    def replace(self: S, **kwargs) -> S:
+    def replace(self: Self, **kwargs) -> Self:
         """Return a copy with specified fields replaced."""
         # Handle 'key' -> 'rng' alias in replace
         if "key" in kwargs:
@@ -667,7 +683,7 @@ class IntegratorState(eqx.Module):
             is_leaf=lambda x: x is None,
         )
 
-    def __replace__(self: S, **kwargs) -> S:
+    def __replace__(self: Self, **kwargs) -> Self:
         """Python 3.13+ compatibility."""
         return self.replace(**kwargs)
 

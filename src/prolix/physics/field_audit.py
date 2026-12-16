@@ -21,19 +21,29 @@ Usage:
 from __future__ import annotations
 
 import dataclasses
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from jax_md import space as _space_t
+
+eqx: Any = None
+jnp: Any = None
+space: Any = None
+bonded: Any = None
 
 try:
-    import equinox as eqx
-    import jax.numpy as jnp
-    from jax_md import space
+    import equinox as _eqx
+    import jax.numpy as _jnp
+    from jax_md import space as _space
 
-    from prolix.physics import bonded
+    from prolix.physics import bonded as _bonded
+
+    eqx = _eqx
+    jnp = _jnp
+    space = _space
+    bonded = _bonded
 except ImportError:
-    eqx = None  # type: ignore[assignment]
-    jnp = None  # type: ignore[assignment]
-    space = None  # type: ignore[assignment]
-    bonded = None  # type: ignore[assignment]
+    pass
 
 
 class FieldAuditProxy:
@@ -136,7 +146,7 @@ class FieldAuditProxy:
         return set(candidate_fields) - accessed
 
 
-def audit_bonded_fields(system: Any, displacement_fn: space.DisplacementFn,
+def audit_bonded_fields(system: Any, displacement_fn: _space_t.DisplacementFn,
                         positions: Any) -> frozenset[str]:
     """Run bonded energy functions on a system with field-access logging.
 

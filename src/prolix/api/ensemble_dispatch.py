@@ -19,8 +19,10 @@ timing; keep ``dispatch_n_steps`` for trajectory / AD-compatible paths.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
+import jax
+import jax.core
 import jax.numpy as jnp
 from xtrax.tiling.dispatch import DispatchRejected, make_axis_dispatch
 from xtrax.tiling.strategy import (
@@ -102,14 +104,14 @@ def dispatch_vmap_safemap(
             f"{axis_name} dispatch unsupported strategy type: {type(strategy)!r}"
         )
 
-    iterator = make_axis_dispatch(strategy, axis=axis_name)
+    iterator = cast("Callable[..., Any]", make_axis_dispatch(strategy, axis=axis_name))
     return iterator(fn, args, in_axes=in_axes)
 
 
 def dispatch_n_mols(
     plan: BatchPlan | None,
     n_systems: int,
-    fn: Callable[[Any, jnp.ndarray], Any],
+    fn: Callable[..., Any],
     stacked_bundle: Any,
     seeds: jnp.ndarray,
     *,
@@ -186,7 +188,7 @@ def dispatch_n_steps(
     """
     if n_steps < 1:
         raise ValueError(f"n_steps must be >= 1, got {n_steps}")
-    iterator = make_axis_dispatch(Scan(), axis=N_STEPS.name)
+    iterator = cast("Callable[..., Any]", make_axis_dispatch(Scan(), axis=N_STEPS.name))
     xs = jnp.arange(int(n_steps))
     return iterator(step_fn, init_state, xs)
 
@@ -230,15 +232,15 @@ def dispatch_n_steps_inference(
             with ``new_state.position`` when provided; must be side-effect only
             (return None).
     """
-    import jax
-
     if not isinstance(n_steps, jax.core.Tracer) and int(n_steps) < 1:
         raise ValueError(f"n_steps must be >= 1, got {n_steps}")
 
     n_limit = jnp.asarray(n_steps, dtype=jnp.int32)
 
     def _while(init: Any, limit: jax.Array) -> Any:
-        iterator = make_axis_dispatch(WhileCarry(), axis=N_STEPS.name)
+        iterator = cast(
+            "Callable[..., Any]", make_axis_dispatch(WhileCarry(), axis=N_STEPS.name)
+        )
         two_level = (
             getattr(step_fn, "_two_level_runner", None) if on_step is None else None
         )

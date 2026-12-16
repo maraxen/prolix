@@ -350,7 +350,6 @@ def ewald_exclusion_correction(
     """
     from proxide.physics.constants import COULOMB_CONSTANT
 
-    N = positions.shape[0]
     safe_idx = jnp.maximum(excl_indices, 0)  # clamp -1 → 0
 
     r_i = positions[:, None, :]           # (N, 1, 3)

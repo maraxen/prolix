@@ -64,7 +64,7 @@ jobs:
       - name: Lint with ruff
         if: ${{ !cancelled() }}
         run: |
-          uv run ruff check .
+          uv run ruff check --no-fix .
 
   docs:
     runs-on: ubuntu-latest

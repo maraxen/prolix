@@ -26,11 +26,7 @@ from prolix.fitting.bundles import (
     ConformerBundle,
     FittingBundle,
 )
-from prolix.fitting.bundles import (
-    TrainState as TrainStateBundle,
-)
 from prolix.fitting.config import FittingConfig, FittingPlan, make_fitting_plan
-from prolix.fitting.config import TrainMetrics as BundledTrainMetrics
 from prolix.fitting.energy import bonded_energy
 from prolix.fitting.init import load_params_init_json
 from prolix.fitting.loss import bonded_loss, default_sigma

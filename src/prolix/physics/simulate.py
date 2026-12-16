@@ -9,6 +9,7 @@ import jax
 import jax.numpy as jnp
 from jax import random
 from jax_md import quantity, simulate, space, util
+from proxide.core.containers import Protein
 from proxide.physics.constants import BOLTZMANN_KCAL
 
 from prolix.compat import system_params_to_protein
@@ -17,8 +18,6 @@ from prolix.physics.constraints import project_momenta, project_positions
 
 if TYPE_CHECKING:
   from collections.abc import Callable
-
-  from proxide.core.containers import Protein
 
   from prolix.typing import SystemParams
 

@@ -265,7 +265,7 @@ def _save_side_npz(folder: Path, name: str, **arrays: np.ndarray) -> Path:
   folder.mkdir(parents=True, exist_ok=True)
   tmp = folder / f"{name}.tmp.npz"
   final = folder / f"{name}.npz"
-  np.savez(tmp, **arrays)
+  np.savez(tmp, allow_pickle=True, **arrays)
   os.replace(tmp, final)
   return final
 

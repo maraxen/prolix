@@ -817,7 +817,7 @@ class _FallbackNaurmaladeSimulationConfig:
 @dataclass(frozen=True)
 class _FallbackNaurmaladeRestraintSpec:
     atom_names: frozenset[str] | None = None
-    force_constant_kcal_per_mol_per_A2: float = 10.0  # noqa: N815
+    force_constant_kcal_per_mol_per_A2: float = 10.0
     exclude_residue_names: frozenset[str] = frozenset({"HOH", "CL", "NA", "WAT"})
     anchor: str = "reference"
 

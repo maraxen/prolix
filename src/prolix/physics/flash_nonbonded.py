@@ -380,9 +380,6 @@ def _sparse_exclusion_energy(
     The main energy was computed assuming scale=1.0 for all pairs.
     We subtract: E_main - E_correction = E_correct.
     """
-    N = positions.shape[0]
-    max_excl = excl_indices.shape[1]
-
     lam = soft_core_lambda
     alpha = 0.5
     soft_term = alpha * jnp.maximum(1.0 - lam, 1e-8)
@@ -507,14 +504,24 @@ def flash_nonbonded_forces(
     forces = -jax.grad(_total_energy)(sys.positions)
 
     # Sparse exclusion correction
-    excl_correction = -jax.grad(
-        lambda pos: _sparse_exclusion_energy(
-            pos, safe_charges, safe_sigmas, safe_epsilons,
-            sys.atom_mask, sys.excl_indices,
-            sys.excl_scales_vdw, sys.excl_scales_elec,
-            soft_core_lambda=soft_core_lambda,
-        )
-    )(sys.positions)
+    if (
+        sys.excl_indices is not None
+        and sys.excl_scales_vdw is not None
+        and sys.excl_scales_elec is not None
+    ):
+        excl_indices = sys.excl_indices
+        excl_scales_vdw = sys.excl_scales_vdw
+        excl_scales_elec = sys.excl_scales_elec
+        excl_correction = -jax.grad(
+            lambda pos: _sparse_exclusion_energy(
+                pos, safe_charges, safe_sigmas, safe_epsilons,
+                sys.atom_mask, excl_indices,
+                excl_scales_vdw, excl_scales_elec,
+                soft_core_lambda=soft_core_lambda,
+            )
+        )(sys.positions)
+    else:
+        excl_correction = jnp.zeros_like(forces)
 
     total_forces = (forces - excl_correction) * sys.atom_mask[:, None]
     return total_forces

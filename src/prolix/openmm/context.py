@@ -128,7 +128,7 @@ from prolix.physics.settle import (
     _pallas_baoab_pre_force_batch,
     build_baoab_soa_static_plan,
 )
-from prolix.types.bundles import MolecularBundle  # noqa: TC001
+from prolix.types.bundles import MolecularBundle
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -198,13 +198,13 @@ class ProlixState(_StateBase):
         self._data_types = int(data_types)
         self._c_state: openmm.State | None = None
 
-    def getTime(self) -> unit.Quantity:  # noqa: N802
+    def getTime(self) -> unit.Quantity:
         return self._time_ps * unit.picosecond
 
-    def getStepCount(self) -> int:  # noqa: N802
+    def getStepCount(self) -> int:
         return self._step_count
 
-    def getPeriodicBoxVectors(self, asNumpy: bool = False) -> unit.Quantity:  # noqa: N802
+    def getPeriodicBoxVectors(self, asNumpy: bool = False) -> unit.Quantity:
         if asNumpy:
             return self._box_vectors_nm * unit.nanometers
         return [
@@ -212,11 +212,11 @@ class ProlixState(_StateBase):
             for row in self._box_vectors_nm
         ] * unit.nanometers
 
-    def getPeriodicBoxVolume(self) -> unit.Quantity:  # noqa: N802
+    def getPeriodicBoxVolume(self) -> unit.Quantity:
         vol = abs(float(np.linalg.det(self._box_vectors_nm)))
         return vol * (unit.nanometers**3)
 
-    def getPositions(self, asNumpy: bool = False) -> unit.Quantity:  # noqa: N802
+    def getPositions(self, asNumpy: bool = False) -> unit.Quantity:
         if self._positions_nm is None:
             raise openmm.OpenMMException(
                 "Invoked getPositions() on a State which does not contain positions."
@@ -228,7 +228,7 @@ class ProlixState(_StateBase):
             for row in self._positions_nm
         ] * unit.nanometers
 
-    def getVelocities(self, asNumpy: bool = False) -> unit.Quantity:  # noqa: N802
+    def getVelocities(self, asNumpy: bool = False) -> unit.Quantity:
         if self._velocities_omm is None:
             raise openmm.OpenMMException(
                 "Invoked getVelocities() on a State which does not contain velocities."
@@ -240,7 +240,7 @@ class ProlixState(_StateBase):
             for row in self._velocities_omm
         ] * (unit.nanometer / unit.picosecond)
 
-    def getForces(self, asNumpy: bool = False) -> unit.Quantity:  # noqa: N802
+    def getForces(self, asNumpy: bool = False) -> unit.Quantity:
         if self._forces_omm is None:
             raise openmm.OpenMMException(
                 "Invoked getForces() on a State which does not contain forces."
@@ -252,35 +252,35 @@ class ProlixState(_StateBase):
             for row in self._forces_omm
         ] * (unit.kilojoules_per_mole / unit.nanometer)
 
-    def getPotentialEnergy(self) -> unit.Quantity:  # noqa: N802
+    def getPotentialEnergy(self) -> unit.Quantity:
         if self._pe_kj is None:
             raise openmm.OpenMMException(
                 "Invoked getPotentialEnergy() on a State which does not contain energies."
             )
         return self._pe_kj * unit.kilojoules_per_mole
 
-    def getKineticEnergy(self) -> unit.Quantity:  # noqa: N802
+    def getKineticEnergy(self) -> unit.Quantity:
         if self._ke_kj is None:
             raise openmm.OpenMMException(
                 "Invoked getKineticEnergy() on a State which does not contain energies."
             )
         return self._ke_kj * unit.kilojoules_per_mole
 
-    def getParameters(self) -> dict[str, float]:  # noqa: N802
+    def getParameters(self) -> dict[str, float]:
         if self._parameters is None:
             raise openmm.OpenMMException(
                 "Invoked getParameters() on a State which does not contain parameters."
             )
         return dict(self._parameters)
 
-    def getEnergyParameterDerivatives(self) -> dict[str, float]:  # noqa: N802
+    def getEnergyParameterDerivatives(self) -> dict[str, float]:
         if self._param_derivatives is None:
             raise openmm.OpenMMException(
                 "Invoked getEnergyParameterDerivatives() on a State which does not contain parameter derivatives."
             )
         return dict(self._param_derivatives)
 
-    def getDataTypes(self) -> int:  # noqa: N802
+    def getDataTypes(self) -> int:
         return self._data_types
 
     def _build_c_state(self) -> openmm.State:
@@ -409,17 +409,14 @@ def _eval_bonded_terms(
         p2_safe = jnp.where(valid, p2, 0)
         if use_pallas and pallas_bonds_2body is not None:
             box_vec = box if (has_pbc and box is not None) else None
-            e_b = cast(
-                "jnp.ndarray",
-                pallas_bonds_2body(
-                    pos,
-                    b_idx,
-                    b_params,
-                    mask=valid.astype(pos.dtype),
-                    box=box_vec,
-                    dist_eps=1e-10,
-                    interpret=effective_interpret,
-                ),
+            e_b = pallas_bonds_2body(
+                pos,
+                b_idx,
+                b_params,
+                mask=valid.astype(pos.dtype),
+                box=box_vec,
+                dist_eps=1e-10,
+                interpret=effective_interpret,
             )
             e_total = e_total + e_b
         else:
@@ -5687,16 +5684,16 @@ class ProlixContext:
         return plan_cls.from_bundle(bnd, **candidate_kwargs)
 
     # --- Core Getters ---
-    def getSystem(self) -> openmm.System:  # noqa: N802
+    def getSystem(self) -> openmm.System:
         return self._system
 
-    def getIntegrator(self) -> openmm.Integrator:  # noqa: N802
+    def getIntegrator(self) -> openmm.Integrator:
         return self._integrator
 
-    def getPlatform(self) -> openmm.Platform:  # noqa: N802
+    def getPlatform(self) -> openmm.Platform:
         return cast("openmm.Platform", self._platform)
 
-    def getMolecules(self) -> tuple[tuple[int, ...], ...]:  # noqa: N802
+    def getMolecules(self) -> tuple[tuple[int, ...], ...]:
         return self._molecules
 
     def _refresh_morton_bonded_dyn(self) -> FusedBondedBuffers:
@@ -7237,7 +7234,7 @@ class ProlixContext:
             self._init_neighbor_list(self._positions[: self._n_particles])
 
     # --- Positions & Velocities ---
-    def setPositions(self, positions: Any) -> None:  # noqa: N802
+    def setPositions(self, positions: Any) -> None:
         """Set particle positions, converting from OpenMM nm to Prolix Å and reconstructing virtual sites."""
         pos_arr = np.asarray(to_akma(positions, "length"))
         if pos_arr.ndim != 2 or pos_arr.shape[1] != 3:
@@ -7258,7 +7255,7 @@ class ProlixContext:
         if self._should_use_neighbor_list() or self._can_use_gbsa_tiles():
             self._init_neighbor_list(self._positions[: self._n_particles])
 
-    def setVelocities(self, velocities: Any) -> None:  # noqa: N802
+    def setVelocities(self, velocities: Any) -> None:
         """Set particle velocities, converting from OpenMM nm/ps to Prolix Å/τ_AKMA."""
         vel_arr = np.asarray(to_akma(velocities, "velocity"))
         if vel_arr.ndim != 2 or vel_arr.shape[1] != 3:
@@ -7276,7 +7273,7 @@ class ProlixContext:
         self._velocities = vel_akma
         self._velocities_initialized = True
 
-    def getPositionsJax(  # noqa: N802
+    def getPositionsJax(
         self,
         *,
         in_nm: bool = True,
@@ -7315,7 +7312,7 @@ class ProlixContext:
             return pos * jnp.asarray(ANGSTROM_TO_NM, dtype=pos.dtype)
         return pos
 
-    def setPositionsJax(  # noqa: N802
+    def setPositionsJax(
         self,
         positions: Any,
         *,
@@ -7342,7 +7339,7 @@ class ProlixContext:
         self._gbsa_forces_dirty = True
         self._host_nl_dirty = True
 
-    def getVelocitiesJax(  # noqa: N802
+    def getVelocitiesJax(
         self,
         *,
         in_nm_per_ps: bool = True,
@@ -7353,7 +7350,7 @@ class ProlixContext:
             return vel * jnp.asarray(VELOCITY_AKMA_TO_OMM, dtype=vel.dtype)
         return vel
 
-    def setVelocitiesJax(  # noqa: N802
+    def setVelocitiesJax(
         self,
         velocities: Any,
         *,
@@ -7378,7 +7375,7 @@ class ProlixContext:
         self._velocities = vel_akma
         self._velocities_initialized = True
 
-    def getForcesJax(  # noqa: N802
+    def getForcesJax(
         self,
         *,
         in_kj_per_mol_nm: bool = True,
@@ -7549,7 +7546,7 @@ class ProlixContext:
             return forces_akma * jnp.asarray(FORCE_AKMA_TO_OMM, dtype=forces_akma.dtype)
         return forces_akma
 
-    def setVelocitiesToTemperature(  # noqa: N802
+    def setVelocitiesToTemperature(
         self, temperature: Any, randomSeed: int | None = None
     ) -> None:
         """Assign Maxwell-Boltzmann thermal velocities accounting for constraints & virtual sites (BUG-OMM1)."""
@@ -7602,7 +7599,7 @@ class ProlixContext:
         self._velocities = (vel * scale).astype(self._dtype)
         self._velocities_initialized = True
 
-    def setPeriodicBoxVectors(self, a: Any, b: Any, c: Any) -> None:  # noqa: N802
+    def setPeriodicBoxVectors(self, a: Any, b: Any, c: Any) -> None:
         """Set periodic box vectors in canonical lower-triangular form."""
         a_akma = np.asarray(to_akma(a, "length"), dtype=np.float64)
         b_akma = np.asarray(to_akma(b, "length"), dtype=np.float64)
@@ -7705,40 +7702,40 @@ class ProlixContext:
             self._init_neighbor_list(self._positions[: self._n_particles])
 
     # --- Time & Step Count ---
-    def setTime(self, time: Any) -> None:  # noqa: N802
+    def setTime(self, time: Any) -> None:
         self._time = float(to_akma(time, "time"))
 
-    def getTime(self) -> unit.Quantity:  # noqa: N802
+    def getTime(self) -> unit.Quantity:
         return (self._time * TAU_AKMA_TO_PS) * unit.picosecond
 
-    def setStepCount(self, step: int) -> None:  # noqa: N802
+    def setStepCount(self, step: int) -> None:
         self._step_count = int(step)
 
-    def getStepCount(self) -> int:  # noqa: N802
+    def getStepCount(self) -> int:
         return self._step_count
 
     # --- Parameters ---
-    def getParameter(self, name: str) -> float:  # noqa: N802
+    def getParameter(self, name: str) -> float:
         if name not in self._parameters:
             raise openmm.OpenMMException(f"Parameter '{name}' not found in Context.")
         return float(self._parameters[name])
 
-    def setParameter(self, name: str, value: float) -> None:  # noqa: N802
+    def setParameter(self, name: str, value: float) -> None:
         self._parameters[name] = float(value)
         self._morton_params_dirty = True
         self._morton_forces_dirty = True
         self._gbsa_params_dirty = True
         self._gbsa_forces_dirty = True
 
-    def getParameters(self) -> dict[str, float]:  # noqa: N802
+    def getParameters(self) -> dict[str, float]:
         return dict(self._parameters)
 
     # --- Constraints & Virtual Sites ---
-    def computeVirtualSites(self) -> None:  # noqa: N802
+    def computeVirtualSites(self) -> None:
         if self._converted_system.virtual_sites is not None:
             self._positions = self._converted_system.compute_virtual_sites(self._positions)
 
-    def applyConstraints(self, tolerance: float = 1e-5) -> None:  # noqa: N802, ARG002
+    def applyConstraints(self, tolerance: float = 1e-5) -> None:
         """Apply distance constraints on current positions (SETTLE and SHAKE)."""
         self._sync_bundle_box()
         masses = self._bundle.masses[: self._n_particles]
@@ -7750,7 +7747,7 @@ class ProlixContext:
         self._morton_forces_dirty = True
         self._gbsa_forces_dirty = True
 
-    def applyVelocityConstraints(self, tolerance: float = 1e-6) -> None:  # noqa: N802, ARG002
+    def applyVelocityConstraints(self, tolerance: float = 1e-6) -> None:
         """Apply velocity constraints on current velocities (SETTLE and RATTLE)."""
         masses = self._bundle.masses[: self._n_particles]
         momenta = self._velocities * masses[:, None]
@@ -7762,7 +7759,7 @@ class ProlixContext:
         self._velocities = mom_constrained * safe_inv_m[:, None]
 
     # --- Checkpoints & State Serialization ---
-    def createCheckpoint(self) -> bytes:  # noqa: N802
+    def createCheckpoint(self) -> bytes:
         self._sync_bundle_box()
         state_dict = {
             "positions": np.asarray(self._positions),
@@ -7775,7 +7772,7 @@ class ProlixContext:
         }
         return pickle.dumps(state_dict, protocol=pickle.HIGHEST_PROTOCOL)
 
-    def loadCheckpoint(self, checkpoint: bytes | dict[str, Any]) -> None:  # noqa: N802
+    def loadCheckpoint(self, checkpoint: bytes | dict[str, Any]) -> None:
         if isinstance(checkpoint, bytes):
             try:
                 state_dict = pickle.loads(checkpoint)  # noqa: S301
@@ -7915,7 +7912,7 @@ class ProlixContext:
         if preserveState and chk is not None:
             self.loadCheckpoint(chk)
 
-    def setState(self, state: openmm.State) -> None:  # noqa: N802
+    def setState(self, state: openmm.State) -> None:
         types = state.getDataTypes() if hasattr(state, "getDataTypes") else 0xFFFFFFFF
         with contextlib.suppress(Exception):
             self.setTime(state.getTime())
@@ -7931,7 +7928,7 @@ class ProlixContext:
                 self.setParameter(k, v)
 
     # --- Dynamic Zero-Recompile Parameter Update ---
-    def updateParametersInContext(self, force: openmm.Force | None = None) -> None:  # noqa: N802
+    def updateParametersInContext(self, force: openmm.Force | None = None) -> None:
         """Update MolecularBundle array leaves from OpenMM forces with zero XLA recompilations."""
         self._sync_bundle_box()
         bundle = self._bundle
@@ -8357,26 +8354,23 @@ class ProlixContext:
                     if m_pr is not None and m_pr.target_term == "position_restraint":
                         k_col = m_pr.params[:, 3]
                         cand_pr.append(
-                            cast(
-                                "PositionRestraints",
-                                PositionRestraints(
-                                    indices=jnp.asarray(
-                                        m_pr.indices.flatten(), dtype=jnp.int32
-                                    ),
-                                    k_x=jnp.asarray(k_col, dtype=jnp.float32),
-                                    k_y=jnp.asarray(k_col, dtype=jnp.float32),
-                                    k_z=jnp.asarray(k_col, dtype=jnp.float32),
-                                    x0=jnp.asarray(
-                                        m_pr.params[:, 0], dtype=jnp.float32
-                                    ),
-                                    y0=jnp.asarray(
-                                        m_pr.params[:, 1], dtype=jnp.float32
-                                    ),
-                                    z0=jnp.asarray(
-                                        m_pr.params[:, 2], dtype=jnp.float32
-                                    ),
-                                    force_group=f_scan.getForceGroup(),
+                            PositionRestraints(
+                                indices=jnp.asarray(
+                                    m_pr.indices.flatten(), dtype=jnp.int32
                                 ),
+                                k_x=jnp.asarray(k_col, dtype=jnp.float32),
+                                k_y=jnp.asarray(k_col, dtype=jnp.float32),
+                                k_z=jnp.asarray(k_col, dtype=jnp.float32),
+                                x0=jnp.asarray(
+                                    m_pr.params[:, 0], dtype=jnp.float32
+                                ),
+                                y0=jnp.asarray(
+                                    m_pr.params[:, 1], dtype=jnp.float32
+                                ),
+                                z0=jnp.asarray(
+                                    m_pr.params[:, 2], dtype=jnp.float32
+                                ),
+                                force_group=f_scan.getForceGroup(),
                             )
                         )
             if len(cand_pr) == len(self._position_restraints):
@@ -8738,7 +8732,7 @@ class ProlixContext:
         return tuple(molecules)
 
     # --- getState ---
-    def getState(  # noqa: PLR0913, N802
+    def getState(  # noqa: PLR0913
         self,
         positions: bool = False,
         velocities: bool = False,
@@ -8746,7 +8740,7 @@ class ProlixContext:
         energy: bool = False,
         parameters: bool = False,
         parameterDerivatives: bool = False,
-        integratorParameters: bool = False,  # noqa: ARG002
+        integratorParameters: bool = False,
         enforcePeriodicBox: bool = False,
         groups: int | set[int] = -1,
         getPositions: bool = False,
@@ -8755,7 +8749,7 @@ class ProlixContext:
         getEnergy: bool = False,
         getParameters: bool = False,
         getParameterDerivatives: bool = False,
-        getIntegratorParameters: bool = False,  # noqa: ARG002
+        getIntegratorParameters: bool = False,
     ) -> ProlixState:
         """Query simulation state observables matching OpenMM getState API."""
         req_pos = positions or getPositions

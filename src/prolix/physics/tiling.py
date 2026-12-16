@@ -6,7 +6,7 @@ Adapted from jaxbeans. XR-BUCKET (#746): bucketing helpers + loud invariant chec
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any, TypeVar
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -14,7 +14,6 @@ from jaxtyping import Array, Bool
 
 N = "N"
 T = "T"
-_T = TypeVar("_T")
 
 
 def round_up_to_multiple(n: int, m: int) -> int:

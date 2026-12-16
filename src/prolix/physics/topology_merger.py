@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 
 import jax.numpy as jnp
 from flax import struct
+from jaxtyping import Array
 from proxide.core.containers import Protein
 
 from prolix.physics.neighbor_list import ExclusionSpec
@@ -80,7 +81,10 @@ def merge_solvated_topology(
         model_type = WaterModelType(model_type)
 
     params = get_water_params(model_type)
-    n_protein = len(protein.full_coordinates)
+    if protein.full_coordinates is None:
+        raise ValueError("protein.full_coordinates must not be None")
+    full_coords = jnp.asarray(protein.full_coordinates)
+    n_protein = len(full_coords)
 
     # Real atom mask from protein (handles missing atoms in PDB)
     # Use full_atom_mask (flat, matches full_coordinates) not atom_mask (N_res, 37)
@@ -119,28 +123,33 @@ def merge_solvated_topology(
         solvent_topo.element_ids
     ])
 
+    p_radii = getattr(protein, "radii", None)
     radii = jnp.concatenate([
-        protein.radii if getattr(protein, "radii", None) is not None else jnp.zeros(n_protein),
+        jnp.asarray(p_radii) if p_radii is not None else jnp.zeros(n_protein),
         jnp.where(solvent_topo.is_hydrogen, 0.12, 0.15)  # Heuristic for implicit radii in solvent
     ])
 
+    p_scaled_radii = getattr(protein, "scaled_radii", None)
     scaled_radii = jnp.concatenate([
-        protein.scaled_radii if getattr(protein, "scaled_radii", None) is not None else jnp.zeros(n_protein),
+        jnp.asarray(p_scaled_radii) if p_scaled_radii is not None else jnp.zeros(n_protein),
         jnp.where(solvent_topo.is_hydrogen, 0.12, 0.15)
     ])
 
+    p_is_backbone = getattr(protein, "is_backbone", None)
     is_backbone = jnp.concatenate([
-        jnp.asarray(protein.is_backbone) if getattr(protein, "is_backbone", None) is not None else jnp.zeros(n_protein, dtype=bool),
+        jnp.asarray(p_is_backbone) if p_is_backbone is not None else jnp.zeros(n_protein, dtype=bool),
         jnp.zeros(len(solvent_topo.charges), dtype=bool)
     ])
 
+    p_is_hydrogen = getattr(protein, "is_hydrogen", None)
     is_hydrogen = jnp.concatenate([
-        jnp.asarray(protein.is_hydrogen) if getattr(protein, "is_hydrogen", None) is not None else jnp.zeros(n_protein, dtype=bool),
+        jnp.asarray(p_is_hydrogen) if p_is_hydrogen is not None else jnp.zeros(n_protein, dtype=bool),
         solvent_topo.is_hydrogen
     ])
 
+    p_is_heavy = getattr(protein, "is_heavy", None)
     is_heavy = jnp.concatenate([
-        jnp.asarray(protein.is_heavy) if getattr(protein, "is_heavy", None) is not None else jnp.zeros(n_protein, dtype=bool),
+        jnp.asarray(p_is_heavy) if p_is_heavy is not None else jnp.zeros(n_protein, dtype=bool),
         ~solvent_topo.is_hydrogen
     ])
 
@@ -182,11 +191,19 @@ def merge_solvated_topology(
     )
 
     # Combine bonded terms
-    merged_bonds = jnp.concatenate([bonds, water_bonds]) if bonds is not None else water_bonds
-    merged_bond_params = jnp.concatenate([bond_params, water_bond_params]) if bonds is not None else water_bond_params
+    merged_bonds = jnp.concatenate([jnp.asarray(bonds), water_bonds]) if bonds is not None else water_bonds
+    merged_bond_params = (
+        jnp.concatenate([jnp.asarray(bond_params), water_bond_params])
+        if (bonds is not None and bond_params is not None)
+        else water_bond_params
+    )
 
-    merged_angles = jnp.concatenate([angles, water_angles]) if angles is not None else water_angles
-    merged_angle_params = jnp.concatenate([angle_params, water_angle_params]) if angles is not None else water_angle_params
+    merged_angles = jnp.concatenate([jnp.asarray(angles), water_angles]) if angles is not None else water_angles
+    merged_angle_params = (
+        jnp.concatenate([jnp.asarray(angle_params), water_angle_params])
+        if (angles is not None and angle_params is not None)
+        else water_angle_params
+    )
 
     # 4. Exclusions
     n_total = n_protein + len(solvent_topo.charges)
@@ -203,12 +220,18 @@ def merge_solvated_topology(
     exc_chargeprods = jnp.zeros((0,), dtype=jnp.float32)
 
     # Propagate protein exception data if available
-    if (hasattr(protein, "exception_pairs") and protein.exception_pairs is not None
-            and len(protein.exception_pairs) > 0):
-      exc_pairs = jnp.asarray(protein.exception_pairs, dtype=jnp.int32)
-      exc_sigmas = jnp.asarray(protein.exception_sigmas, dtype=jnp.float32)
-      exc_epsilons = jnp.asarray(protein.exception_epsilons, dtype=jnp.float32)
-      exc_chargeprods = jnp.asarray(protein.exception_chargeprods, dtype=jnp.float32)
+    p_exc_pairs = getattr(protein, "exception_pairs", None)
+    if p_exc_pairs is not None and len(p_exc_pairs) > 0:
+      exc_pairs = jnp.asarray(p_exc_pairs, dtype=jnp.int32)
+      p_exc_sigmas = getattr(protein, "exception_sigmas", None)
+      p_exc_epsilons = getattr(protein, "exception_epsilons", None)
+      p_exc_chargeprods = getattr(protein, "exception_chargeprods", None)
+      if p_exc_sigmas is not None:
+        exc_sigmas = jnp.asarray(p_exc_sigmas, dtype=jnp.float32)
+      if p_exc_epsilons is not None:
+        exc_epsilons = jnp.asarray(p_exc_epsilons, dtype=jnp.float32)
+      if p_exc_chargeprods is not None:
+        exc_chargeprods = jnp.asarray(p_exc_chargeprods, dtype=jnp.float32)
 
     merged_excl = ExclusionSpec(
         idx_12_13=jnp.concatenate([exclusions.idx_12, exclusions.idx_13], axis=0),
@@ -225,7 +248,7 @@ def merge_solvated_topology(
     solvent_mask = jnp.ones(len(solvent_topo.charges), dtype=bool)
 
     return MergedTopology(
-        positions=merged_positions if merged_positions is not None else jnp.concatenate([protein.full_coordinates, solvent_topo.positions]),
+        positions=merged_positions if merged_positions is not None else jnp.concatenate([full_coords, solvent_topo.positions]),
         charges=charges,
         masses=masses,
         sigmas=sigmas,
@@ -250,7 +273,7 @@ def merge_solvated_topology(
         is_heavy=is_heavy,
         is_hydrogen=is_hydrogen,
         box_size=jnp.asarray(box_size) if box_size is not None else None,
-        exclusion_spec=merged_excl if merged_excl is not None else protein.exclusion_spec,
+        exclusion_spec=merged_excl,
         water_indices=water_indices,
         water_model=model_type,
         atom_mask=jnp.concatenate([p_mask, solvent_mask]),

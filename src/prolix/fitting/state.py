@@ -5,6 +5,8 @@ Designed as a pure pytree for use with jax.lax.scan.
 """
 
 
+from typing import cast
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -49,7 +51,7 @@ class TrainState(eqx.Module):
         Returns:
             New TrainState with step=0, opt_state initialized.
         """
-        opt_state = optimizer.init(params_init)
+        opt_state = optimizer.init(cast("optax.Params", params_init))
         rng = jax.random.PRNGKey(rng_seed)
 
         return cls(

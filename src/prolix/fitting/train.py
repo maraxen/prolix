@@ -5,10 +5,11 @@ and both looped and batched orchestration strategies.
 """
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, cast
 
 import equinox as eqx
 import jax
+import jax.experimental
 import jax.numpy as jnp
 import optax
 from jaxtyping import Array, Float
@@ -26,16 +27,16 @@ if TYPE_CHECKING:
 class TrainMetrics(NamedTuple):
     """Metrics collected during a training step."""
 
-    step: int
-    loss: float
-    loss_force: float
-    loss_energy: float
-    loss_reg: float
+    step: int | Array
+    loss: float | Array
+    loss_force: float | Array
+    loss_energy: float | Array
+    loss_reg: float | Array
 
 
 def train_step_one_mol(
     state: TrainState,
-    conformer_idx: int,
+    conformer_idx: int | Array,
     *,
     positions_all: Float[Array, "N_conf N_atoms 3"],
     forces_all: Float[Array, "N_conf N_atoms 3"],
@@ -122,7 +123,9 @@ def train_step_one_mol(
     loss_reg = w_reg * (reg_bond + reg_r0 + reg_theta + reg_theta0 + reg_phi)
 
     # Update parameters via optimizer
-    updates, new_opt_state = optimizer.update(grads, state.opt_state, state.params)
+    updates, new_opt_state = optimizer.update(
+        grads, state.opt_state, cast("optax.Params", state.params)
+    )
     new_params = eqx.apply_updates(state.params, updates)
 
     # Build new state
@@ -409,7 +412,9 @@ def train_loop_batched(
         loss_val, grads = eqx.filter_value_and_grad(loss_fn)(mol_state.params)
 
         # Update parameters via optimizer
-        updates, new_opt_state = optimizer.update(grads, mol_state.opt_state, mol_state.params)
+        updates, new_opt_state = optimizer.update(
+            grads, mol_state.opt_state, cast("optax.Params", mol_state.params)
+        )
         new_params = eqx.apply_updates(mol_state.params, updates)
 
         # Build new state

@@ -29,7 +29,7 @@ def get_available_memory_bytes() -> int:
       # For CPU, check system memory
       return psutil.virtual_memory().available
   except Exception:
-    pass
+    logger.debug("Failed to query available device memory", exc_info=True)
 
   # Fallback to a safe default? Or return max int (assume infinite)
   return 16 * 1024**3  # Assume 16GB if unknown

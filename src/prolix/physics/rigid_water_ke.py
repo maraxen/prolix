@@ -51,7 +51,7 @@ def rigid_tip3p_ke_components(
   mom = jnp.asarray(momentum).reshape((n_waters, 3, 3))
   mw = m_flat.reshape((n_waters, 3))
 
-  def one_water(r: Array, p: Array, m: Array) -> Array:
+  def one_water(r: Array, p: Array, m: Array) -> tuple[Array, Array]:
     m_sum = jnp.sum(m)
     eps = jnp.array(1e-12, dtype=m_sum.dtype)
     com = jnp.sum(m[:, None] * r, axis=0) / jnp.maximum(m_sum, eps)

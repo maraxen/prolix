@@ -24,9 +24,9 @@ import inspect
 import math
 import os
 import sys
-from collections.abc import Sequence  # noqa: TC003
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Literal, NamedTuple, cast
+from typing import Any, Generic, Literal, NamedTuple, TypeVar, cast, overload
 
 import jax
 import jax.core
@@ -1030,7 +1030,10 @@ def _compute_mc_barostat_dh(
     )
 
 
-class EnsemblePlan:
+_TrajT_co = TypeVar("_TrajT_co", default=Trajectory | list[Trajectory], covariant=True)
+
+
+class EnsemblePlan(Generic[_TrajT_co]):
     """Orchestrates batch MD simulations over multiple MolecularBundle instances.
 
     Single-bundle runs return a Trajectory. Multi-bundle runs return a list of
@@ -1047,6 +1050,56 @@ class EnsemblePlan:
         batch_plan: Result of planner.plan(bundles), or None for single-bundle
                     runs without an explicit planner.
     """
+
+    @overload
+    def __new__(
+        cls,
+        bundles: list[Any] | tuple[Any, ...],
+        planner: Any = None,
+        *,
+        use_pallas: bool | None = None,
+        use_pallas_pme: bool | None = None,
+        nonbonded_engine: str | None = None,
+        precision: str | None = None,
+        nb_k_splits: int | None = None,
+        tp_group: int | None = None,
+        cmm_frequency: int | None = None,
+        deterministic_forces: bool | None = None,
+        gb_use_neighbor_list: bool | None = None,
+        pme_tier_mode: str | None = None,
+        pressure_atm: float | None = None,
+        barostat_interval: int | None = None,
+        knob_surface: KnobSurface | None = None,
+    ) -> EnsemblePlan[list[Trajectory]]: ...
+
+    @overload
+    def __new__(
+        cls,
+        bundles: Any,
+        planner: Any = None,
+        *,
+        use_pallas: bool | None = None,
+        use_pallas_pme: bool | None = None,
+        nonbonded_engine: str | None = None,
+        precision: str | None = None,
+        nb_k_splits: int | None = None,
+        tp_group: int | None = None,
+        cmm_frequency: int | None = None,
+        deterministic_forces: bool | None = None,
+        gb_use_neighbor_list: bool | None = None,
+        pme_tier_mode: str | None = None,
+        pressure_atm: float | None = None,
+        barostat_interval: int | None = None,
+        knob_surface: KnobSurface | None = None,
+    ) -> EnsemblePlan[Trajectory]: ...
+
+    def __new__(
+        cls,
+        *args: Any,
+        **kwargs: Any,
+    ) -> EnsemblePlan[Any]:
+        del args, kwargs
+        return super().__new__(cls)
 
     def __init__(
         self,
@@ -3145,23 +3198,26 @@ class EnsemblePlan:
         pressure_atm: float | None = None,
         barostat_interval: int | None = None,
         knob_surface: KnobSurface | None = None,
-    ) -> EnsemblePlan:
-        return cls(
-            [bundle],
-            planner,
-            use_pallas=use_pallas,
-            use_pallas_pme=use_pallas_pme,
-            nonbonded_engine=nonbonded_engine,
-            precision=precision,
-            nb_k_splits=nb_k_splits,
-            tp_group=tp_group,
-            cmm_frequency=cmm_frequency,
-            deterministic_forces=deterministic_forces,
-            gb_use_neighbor_list=gb_use_neighbor_list,
-            pme_tier_mode=pme_tier_mode,
-            pressure_atm=pressure_atm,
-            barostat_interval=barostat_interval,
-            knob_surface=knob_surface,
+    ) -> EnsemblePlan[Trajectory]:
+        return cast(
+            "EnsemblePlan[Trajectory]",
+            cls(
+                [bundle],
+                planner,
+                use_pallas=use_pallas,
+                use_pallas_pme=use_pallas_pme,
+                nonbonded_engine=nonbonded_engine,
+                precision=precision,
+                nb_k_splits=nb_k_splits,
+                tp_group=tp_group,
+                cmm_frequency=cmm_frequency,
+                deterministic_forces=deterministic_forces,
+                gb_use_neighbor_list=gb_use_neighbor_list,
+                pme_tier_mode=pme_tier_mode,
+                pressure_atm=pressure_atm,
+                barostat_interval=barostat_interval,
+                knob_surface=knob_surface,
+            ),
         )
 
     @classmethod
@@ -3183,23 +3239,26 @@ class EnsemblePlan:
         pressure_atm: float | None = None,
         barostat_interval: int | None = None,
         knob_surface: KnobSurface | None = None,
-    ) -> EnsemblePlan:
-        return cls(
-            bundles,
-            planner,
-            use_pallas=use_pallas,
-            use_pallas_pme=use_pallas_pme,
-            nonbonded_engine=nonbonded_engine,
-            precision=precision,
-            nb_k_splits=nb_k_splits,
-            tp_group=tp_group,
-            cmm_frequency=cmm_frequency,
-            deterministic_forces=deterministic_forces,
-            gb_use_neighbor_list=gb_use_neighbor_list,
-            pme_tier_mode=pme_tier_mode,
-            pressure_atm=pressure_atm,
-            barostat_interval=barostat_interval,
-            knob_surface=knob_surface,
+    ) -> EnsemblePlan[list[Trajectory]]:
+        return cast(
+            "EnsemblePlan[list[Trajectory]]",
+            cls(
+                bundles,
+                planner,
+                use_pallas=use_pallas,
+                use_pallas_pme=use_pallas_pme,
+                nonbonded_engine=nonbonded_engine,
+                precision=precision,
+                nb_k_splits=nb_k_splits,
+                tp_group=tp_group,
+                cmm_frequency=cmm_frequency,
+                deterministic_forces=deterministic_forces,
+                gb_use_neighbor_list=gb_use_neighbor_list,
+                pme_tier_mode=pme_tier_mode,
+                pressure_atm=pressure_atm,
+                barostat_interval=barostat_interval,
+                knob_surface=knob_surface,
+            ),
         )
 
     @classmethod
@@ -3398,7 +3457,7 @@ class EnsemblePlan:
         target_pressure: float | None = None,
         barostat_interval: int | None = None,
         barostat_every: int | None = None,
-    ) -> Trajectory | list[Trajectory]:
+    ) -> _TrajT_co:
         """Run MD simulation over all bundles.
 
         Args:
@@ -3586,7 +3645,30 @@ class EnsemblePlan:
         self._active_v35_knobs = active_knobs
         try:
             if run_mode == "inference":
-                return self._run_inference(
+                return cast(
+                    "_TrajT_co",
+                    self._run_inference(
+                        n_steps,
+                        dt,
+                        kT,
+                        seed,
+                        observables=observables,
+                        xtc_path=xtc_path,
+                        dt_unit=dt_unit,
+                        gamma=gamma,
+                        save_every=save_every,
+                        use_neighbor_list=use_neighbor_list,
+                        nl_update_every=eff_nl_update_every,
+                        use_flash_forces=use_flash_forces,
+                        nb_cfg=nb_cfg,
+                        use_pallas=eff_use_pallas,
+                        use_pallas_pme=eff_use_pallas_pme,
+                    ),
+                )
+
+            return cast(
+                "_TrajT_co",
+                self._run_trajectory(
                     n_steps,
                     dt,
                     kT,
@@ -3595,28 +3677,11 @@ class EnsemblePlan:
                     xtc_path=xtc_path,
                     dt_unit=dt_unit,
                     gamma=gamma,
-                    save_every=save_every,
-                    use_neighbor_list=use_neighbor_list,
-                    nl_update_every=eff_nl_update_every,
                     use_flash_forces=use_flash_forces,
                     nb_cfg=nb_cfg,
                     use_pallas=eff_use_pallas,
                     use_pallas_pme=eff_use_pallas_pme,
-                )
-
-            return self._run_trajectory(
-                n_steps,
-                dt,
-                kT,
-                seed,
-                observables=observables,
-                xtc_path=xtc_path,
-                dt_unit=dt_unit,
-                gamma=gamma,
-                use_flash_forces=use_flash_forces,
-                nb_cfg=nb_cfg,
-                use_pallas=eff_use_pallas,
-                use_pallas_pme=eff_use_pallas_pme,
+                ),
             )
         finally:
             self._active_v35_knobs = prev_knobs

@@ -68,7 +68,8 @@ def _lebedev_26() -> tuple[np.ndarray, np.ndarray]:
     weights = np.array([a1]*6 + [a2]*12 + [a3]*8, dtype=np.float32)
 
     # Verify sum to 1
-    assert np.allclose(np.sum(weights), 1.0), "Lebedev weights do not sum to 1"
+    if not np.allclose(np.sum(weights), 1.0):
+        raise ValueError("Lebedev weights do not sum to 1")
 
     return nodes, weights
 
@@ -207,8 +208,8 @@ def efa_erf_features(
 
 def efa_lebedev_coulomb_energy(
     positions: Float[Array, "N 3"],
-    charges: Float[Array, N],
-    atom_mask: Float[Array, N],
+    charges: Float[Array, "N"],  # noqa: UP037
+    atom_mask: Float[Array, "N"],  # noqa: UP037
     params: EFAParams,
 ) -> Float[Array, ""]:
     """O(N*K*G) erf(αr)/r Coulomb energy via EFA-Lebedev quadrature.
@@ -246,8 +247,8 @@ def efa_lebedev_coulomb_energy(
 
 def efa_lebedev_coulomb_energy_and_params(
     positions: Float[Array, "N 3"],
-    charges: Float[Array, N],
-    atom_mask: Float[Array, N],
+    charges: Float[Array, "N"],  # noqa: UP037
+    atom_mask: Float[Array, "N"],  # noqa: UP037
     alpha: float,
     n_freqs: int = 32,
     n_lebedev_pts: int = 26,

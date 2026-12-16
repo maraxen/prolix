@@ -9,16 +9,14 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Generic, TypeVar
+from typing import Any
 
 import jax.numpy as jnp
 from jax import Array
 
-T = TypeVar("T")
-
 
 @dataclass(frozen=True)
-class StepResult(Generic[T]):
+class StepResult[T]:
   """Outcome of a propagator step plus zero or more boolean predicates."""
 
   value: T

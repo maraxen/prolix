@@ -69,13 +69,10 @@ def load_params_init_json(path: Path) -> tuple[BondedParams, BondedTopology]:
         torsion_idx_list = [[t["i"], t["j"], t["k"], t["l"]] for t in torsions]
         # In v0, each torsion has a list of periodicities, phases, k_phi (all length 1)
         # We stack them to get (N_torsions, n_terms) arrays
-        n_torsions = len(torsions)
         n_terms_per_torsion = [len(t["periodicity"]) for t in torsions]
 
         if len(set(n_terms_per_torsion)) == 1:
             # All torsions have same number of terms
-            n_terms = n_terms_per_torsion[0]
-
             torsion_idx = np.array(torsion_idx_list, dtype=np.int32)
             periodicity_list = [t["periodicity"] for t in torsions]
             phase_deg_list = [t["phase_deg"] for t in torsions]

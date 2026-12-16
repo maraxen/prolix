@@ -9,11 +9,14 @@ uses ``proxide.parse_xtc`` (Å).
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Protocol, Self, runtime_checkable
 
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "ANGSTROM_PER_NM",
@@ -71,7 +74,7 @@ class MdtrajXtcWriter:
         try:
             self.close()
         except Exception:
-            pass
+            logger.debug("Ignored error closing XTC writer %s in __del__", self.path, exc_info=True)
 
 
 @dataclass
@@ -98,7 +101,8 @@ class XtcFrameSink:
 
     def __call__(self, x: Any) -> None:
         """Accept ``(n_atoms, 3)`` or ``(n_frames, n_atoms, 3)`` positions in Å."""
-        assert self.backend is not None
+        if self.backend is None:
+            raise RuntimeError("XtcFrameSink backend is not initialized")
         arr = np.asarray(x, dtype=np.float32)
         if arr.ndim == 2:
             frames = arr[np.newaxis, ...]
@@ -114,7 +118,7 @@ class XtcFrameSink:
         if self._owns_backend and self.backend is not None:
             self.backend.close()
 
-    def __enter__(self) -> XtcFrameSink:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc: object) -> None:
