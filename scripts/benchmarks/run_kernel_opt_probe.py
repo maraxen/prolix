@@ -5,7 +5,9 @@ import argparse
 import dataclasses
 import importlib.metadata
 import json
+import math
 import os
+import subprocess
 import sys
 import time
 from collections.abc import Sequence
@@ -356,6 +358,53 @@ def _cycle_summary(res: KernelCycleResult) -> dict[str, Any]:
   }
 
 
+def _resolve_git_provenance() -> tuple[str, bool]:
+  """Return ``(git_sha, git_dirty)`` for Bathos sidecar provenance."""
+  try:
+    sha_proc = subprocess.run(  # noqa: S603
+      ["git", "rev-parse", "HEAD"],
+      cwd=ROOT,
+      capture_output=True,
+      text=True,
+      timeout=5,
+      check=False,
+    )
+    sha = sha_proc.stdout.strip() or "unknown"
+  except Exception:
+    sha = "unknown"
+  try:
+    st_proc = subprocess.run(  # noqa: S603
+      ["git", "status", "--porcelain"],
+      cwd=ROOT,
+      capture_output=True,
+      text=True,
+      timeout=5,
+      check=False,
+    )
+    dirty = bool(st_proc.stdout.strip()) if st_proc.returncode == 0 else False
+  except Exception:
+    dirty = False
+  return sha, dirty
+
+
+def _cycle_margin_summary(results: Sequence[KernelCycleResult]) -> tuple[float, bool]:
+  """Return ``(max_margin_burn, all_finite)`` across probed cycle metrics."""
+  burns: list[float] = []
+  all_finite = True
+  for res in results:
+    for val in res.prod_record.metrics.values():
+      if isinstance(val, (int, float)) and not math.isfinite(float(val)):
+        all_finite = False
+    mb = res.prod_record.metrics.get("parity_max_margin_burn")
+    if isinstance(mb, (int, float)):
+      fmb = float(mb)
+      if not math.isfinite(fmb):
+        all_finite = False
+      else:
+        burns.append(fmb)
+  return max(burns, default=0.0), all_finite
+
+
 def _base_payload(
   *,
   mode: str,
@@ -372,12 +421,21 @@ def _base_payload(
   t_start: float,
   verdict_status: str = "",
   promotable: bool = False,
+  all_finite: bool = True,
+  max_margin_burn: float = 0.0,
+  margin_burn_delta: float = 0.0,
 ) -> dict[str, Any]:
+  git_sha, git_dirty = _resolve_git_provenance()
   return {
     "schema_version": "prolix_kernel_opt_probe_v1",
     "mode": mode,
     "gpu_tag": gpu_tag,
     "device_kind": device_kind,
+    "git_sha": git_sha,
+    "git_dirty": git_dirty,
+    "all_finite": bool(all_finite),
+    "max_margin_burn": float(max_margin_burn),
+    "margin_burn_delta": float(margin_burn_delta),
     "jax_version": jax.__version__,
     "xtrax_version": _xtrax_version(),
     "cpu_smoke": bool(cpu_smoke),
@@ -471,6 +529,8 @@ def _run_controls_mode(args: argparse.Namespace, t_start: float) -> tuple[dict[s
   controls_held = bool(neg_report.held and corruption["rejected"])
   work_drop_rejected = bool(work_drop["rejected"])
 
+  smoke_cycles = [cycle_res] if smoke_summary is not None else []
+  max_burn, all_finite = _cycle_margin_summary(smoke_cycles)
   payload = _base_payload(
     mode="controls",
     gpu_tag=gpu_tag,
@@ -484,6 +544,9 @@ def _run_controls_mode(args: argparse.Namespace, t_start: float) -> tuple[dict[s
     n_findings=smoke_findings,
     signals=signals,
     t_start=t_start,
+    all_finite=all_finite,
+    max_margin_burn=max_burn,
+    margin_burn_delta=0.0,
   )
   payload.update(
     {
@@ -678,6 +741,7 @@ def _run_baseline_mode(args: argparse.Namespace, t_start: float) -> tuple[dict[s
   parity_all_passed = bool(results) and all(_cycle_parity_ok(r) for r in results)
   self_noise_ok = bool(live_checks.get("self_noise_ok", False))
 
+  max_burn, all_finite = _cycle_margin_summary(results)
   payload = _base_payload(
     mode="baseline",
     gpu_tag=gpu_tag,
@@ -691,6 +755,9 @@ def _run_baseline_mode(args: argparse.Namespace, t_start: float) -> tuple[dict[s
     n_findings=n_findings,
     signals=signals,
     t_start=t_start,
+    all_finite=all_finite,
+    max_margin_burn=max_burn,
+    margin_burn_delta=0.0,
   )
   payload.update(
     {
@@ -794,6 +861,12 @@ def _run_compare_mode(args: argparse.Namespace, t_start: float) -> tuple[dict[st
     return payload, 2
 
   signals = _collect_algedonic_signals(args.telemetry_log_dir, args.rejected_dir)
+  base_rec = ProbeRecord.read(args.baseline)
+  cand_rec = ProbeRecord.read(args.candidate)
+  base_burn = float(base_rec.metrics.get("parity_max_margin_burn", 0.0))
+  cand_burn = float(cand_rec.metrics.get("parity_max_margin_burn", 0.0))
+  burn_finite = math.isfinite(base_burn) and math.isfinite(cand_burn)
+  burn_delta = (cand_burn - base_burn) if burn_finite else float("inf")
   payload = _base_payload(
     mode="compare",
     gpu_tag=gpu_tag,
@@ -809,6 +882,9 @@ def _run_compare_mode(args: argparse.Namespace, t_start: float) -> tuple[dict[st
     t_start=t_start,
     verdict_status=verdict.status.value,
     promotable=verdict.promotable,
+    all_finite=burn_finite,
+    max_margin_burn=(cand_burn if math.isfinite(cand_burn) else 0.0),
+    margin_burn_delta=(burn_delta if math.isfinite(burn_delta) else 0.0),
   )
   payload["verdict"] = _verdict_payload(verdict)
 
