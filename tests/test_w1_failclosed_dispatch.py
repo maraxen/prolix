@@ -200,7 +200,7 @@ def test_converter_decoupled_cutoff_elec_validation_and_pme_alpha() -> None:
         from_openmm_system(pme_sys, config=ProlixOpenMMConfig(cutoff_elec_angstrom=11.0))
 
     explicit_alpha_sys = _make_periodic_pme_system(cutoff_nm=1.0, alpha_nm=3.2)
-    with pytest.raises(ValueError, match="Explicit OpenMM NonbondedForce"):
+    with pytest.raises(ValueError, match="explicit PMEParameters"):
         from_openmm_system(
             explicit_alpha_sys, config=ProlixOpenMMConfig(cutoff_elec_angstrom=8.0)
         )
