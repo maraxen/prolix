@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 from prolix.governance.pending_knobs import (
     DOCUMENTED_INERT_KNOBS,
     PENDING_EPIC_KNOBS,
+    UNIMPLEMENTED_FAIL_CLOSED_KNOBS,
 )
 from prolix.knob_surface import KnobSurface
 from prolix.openmm.config import ProlixOpenMMConfig
@@ -72,6 +73,7 @@ DEFAULT_CONSUMER_PATHS: tuple[str, ...] = (
 DEFAULT_EXCLUDED_DECLARATION_MODULES: frozenset[str] = frozenset(
     {
         "knob_surface.py",
+        "knob_lowering.py",
         "nonbonded_config.py",
         "config.py",
         "spec.py",
@@ -123,7 +125,7 @@ SUPERSET_ALIAS_MAP: dict[str, str] = {
     # Nonbonded / PME / NeighborList
     "method": "nonbonded_method",
     "electrostatic_method": "nonbonded_method",
-    "engine": "nonbonded_method",
+    "engine": "nonbonded_engine",
     "use_pbc": "nonbonded_method",
     "has_pbc": "nonbonded_method",
     "box": "nonbonded_method",
@@ -132,9 +134,6 @@ SUPERSET_ALIAS_MAP: dict[str, str] = {
     "neighbor_cutoff": "cutoff_angstrom",
     "cutoff_distance": "cutoff_angstrom",
     "switch_width": "switch_width_angstrom",
-    "switching_distance_nm": "switch_width_angstrom",
-    "switch_distance_angstrom": "switch_width_angstrom",
-    "use_switching_function": "switch_width_angstrom",
     "alpha": "pme_alpha",
     "grid_spacing": "pme_grid_dims",
     "pme_grid_spacing": "pme_grid_dims",
@@ -148,15 +147,15 @@ SUPERSET_ALIAS_MAP: dict[str, str] = {
     "exclusion_spec": "scale_14_lj",
     "coulomb14scale": "scale_14_elec",
     "lj14scale": "scale_14_lj",
-    "neighbor_list": "nonbonded_method",
-    "use_neighbor_list": "nonbonded_method",
+    "neighbor_list": "nonbonded_engine",
+    "use_neighbor_list": "nonbonded_engine",
     "neighbor_update_interval_fs": "nl_update_every",
     "fire_neighbor_update_interval": "nl_update_every",
     "skin": "skin_angstrom",
     "capacity_multiplier": "cutoff_angstrom",
-    "disable_cell_list": "nonbonded_method",
-    "flash_tile_size": "nonbonded_method",
-    "flash_remat": "nonbonded_method",
+    "disable_cell_list": "nonbonded_engine",
+    "flash_tile_size": "nonbonded_engine",
+    "flash_remat": "nonbonded_engine",
     # Implicit Solvent
     "implicit_solvent": "solvent_model",
     "gb_model": "solvent_model",
@@ -182,15 +181,8 @@ SUPERSET_ALIAS_MAP: dict[str, str] = {
     "water_model": "rigid_water",
     "r_OH": "r_oh_angstrom",
     "r_HH": "r_hh_angstrom",
-    "theta_HOH": "r_hh_angstrom",
-    "charge_O": "coulomb_constant",
-    "charge_H": "coulomb_constant",
-    "sigma_O": "cutoff_angstrom",
-    "epsilon_O": "cutoff_angstrom",
-    "k_bond": "r_oh_angstrom",
-    "k_angle": "r_hh_angstrom",
-    "remove_cm_motion": "constraint_mode",
-    "remove_linear_com_momentum": "constraint_mode",
+    "remove_cm_motion": "cmm_frequency",
+    "remove_linear_com_momentum": "cmm_frequency",
     "hydrogen_mass_repartition": "constraint_mode",
     "hydrogen_mass_amu": "constraint_mode",
     "target_h_mass": "constraint_mode",
@@ -257,7 +249,6 @@ SUPERSET_ALIAS_MAP: dict[str, str] = {
     "deterministic_seed": "seed",
     "random_number_seed": "seed",
     "lj_switch_width": "switch_width_angstrom",
-    "switching_distance": "switch_width_angstrom",
     "nl_skin": "skin_angstrom",
     "Skin": "skin_angstrom",
     "nl_capacity_multiplier": "cutoff_angstrom",
@@ -284,13 +275,9 @@ SUPERSET_ALIAS_MAP: dict[str, str] = {
     "collision_frequency": "gamma_inv_ps",
     "num_mts": "integrator_method",
     "num_yoshida_suzuki": "integrator_method",
-    "use_cpu_pme": "use_pallas_pme",
-    "use_blocking_sync": "deterministic_forces",
     "Precision": "precision",
     "DeterministicForces": "deterministic_forces",
     "DisablePmeStream": "disable_pme_stream",
-    "UseCpuPme": "use_pallas_pme",
-    "UseBlockingSync": "deterministic_forces",
     "combining_rule": "lj_combining_rule",
     "exceptions_use_periodic_boundary_conditions": "exceptions_use_pbc",
     "dispersion_correction_follows_parameters": "dispersion_follows_parameters",
@@ -322,9 +309,12 @@ class ReachabilityResult:
 
     @property
     def passed(self) -> bool:
-        """True when all non-inert, non-pending fields are read in consumers."""
+        """True when all non-inert, non-pending, and non-fail-closed fields are read."""
         unaccounted = (
-            set(self.unread_fields) - PENDING_EPIC_KNOBS - DOCUMENTED_INERT_KNOBS
+            set(self.unread_fields)
+            - PENDING_EPIC_KNOBS
+            - DOCUMENTED_INERT_KNOBS
+            - UNIMPLEMENTED_FAIL_CLOSED_KNOBS
         )
         return len(unaccounted) == 0
 

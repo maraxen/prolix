@@ -1,7 +1,7 @@
 [claim]
 headline = "Prolix KnobSurface and consumer lowering achieve 100% static U1/U5 governance and runtime FieldAuditProxy consumption with zero silent knob drops across OpenMM, kUPS, naurmalade, and Pallas dispatch surfaces"
 kill_condition = "n_silent_drops > 0 OR n_parity_failures > 0 OR n_untracked_gaps > 0 OR negative_control_detected = false"
-regime = "All 72 canonical KnobSurface leaf fields across 9 physics sub-surfaces and 16 reference schemas"
+regime = "All 99 canonical KnobSurface leaf fields across 9 physics sub-surfaces (49 ProlixOpenMMConfig fields) and 16+ reference schemas"
 kill_condition_satisfiable_by_null = true
 
 [[hypotheses]]
@@ -16,7 +16,7 @@ predicted_signature = "n_silent_drops > 0 or negative_control_detected == false 
 
 [[assumptions]]
 id = "A_declaration_exclusion"
-label = "Config declaration modules (knob_surface.py, nonbonded_config.py, spec.py, simulate.py) are excluded from U1 consumer AST scans"
+label = "Config declaration modules (knob_surface.py, knob_lowering.py, nonbonded_config.py, config.py, spec.py, simulate.py) are excluded from U1 consumer AST scans"
 halt_if = "Declaration modules are included in consumer_paths, allowing __post_init__ self-reads to mask dead knobs"
 status = "tested"
 
@@ -29,7 +29,7 @@ status = "tested"
 [[confounds]]
 id = "C_inert_metadata_fields"
 label = "Informational or backward-compatible inert fields could be conflated with silent physics knob drops"
-control = "Explicit DOCUMENTED_INERT_KNOBS allowlist and PENDING_EPIC_KNOBS == frozenset() gate"
+control = "Explicit DOCUMENTED_INERT_KNOBS + UNIMPLEMENTED_FAIL_CLOSED_KNOBS allowlists and PENDING_EPIC_KNOBS == frozenset() gate"
 isolating_run = "knob_parity_matrix"
 status = "controlled"
 
@@ -42,7 +42,7 @@ predicted_outcome = "n_silent_drops == 0 AND negative_control_detected == true"
 [claim.union_gate]
 [[claim.union_gate.clauses]]
 id = "C_governance_completeness"
-description = "Primary hypothesis distinguishable from null silent-drop hypothesis across all 72 KnobSurface leaves"
+description = "Primary hypothesis distinguishable from null silent-drop hypothesis across all 99 KnobSurface leaves and NC-KB-1..5 fail-closed controls"
 hypothesis_ids = ["H_zero_silent_drop", "H_null_silent_drop"]
 
 [[claim.union_gate.clauses]]

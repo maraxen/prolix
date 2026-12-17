@@ -52,6 +52,34 @@ DOCUMENTED_INERT_KNOBS: frozenset[str] = frozenset(
         "water_ff",
         "fix_missing_atoms",
         "cosolv_metadata_path",
+        # OpenMM / naurmalade switching-distance & boolean conversion inputs (translated
+        # by converter rather than aliased directly onto switch_width_angstrom = r_cut - r_sw)
+        "switching_distance",
+        "switching_distance_nm",
+        "switch_distance_angstrom",
+        "use_switching_function",
+        # OpenMM deprecated / host-sync compatibility flags without Pallas/GPU inverse mapping
+        "use_cpu_pme",
+        "UseCpuPme",
+        "use_blocking_sync",
+        "UseBlockingSync",
+        # Water force-field template constants (never aliased onto bond lengths/coulomb_constant)
+        "k_bond",
+        "k_angle",
+        "charge_O",
+        "charge_H",
+        "sigma_O",
+        "epsilon_O",
+        "theta_HOH",
+    }
+)
+
+# Control knobs explicitly declared on KnobSurface whose non-default execution
+# raises NotImplementedError / ValueError on unsupported paths rather than silently
+# falling back or becoming no-ops.
+UNIMPLEMENTED_FAIL_CLOSED_KNOBS: frozenset[str] = frozenset(
+    {
+        "anisotropic",
     }
 )
 
@@ -74,4 +102,5 @@ __all__ = [
     "DOCUMENTED_INERT_KNOBS",
     "PENDING_EPIC_KNOBS",
     "PENDING_EPIC_KNOBS_BY_ITEM",
+    "UNIMPLEMENTED_FAIL_CLOSED_KNOBS",
 ]

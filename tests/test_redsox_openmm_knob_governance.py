@@ -30,7 +30,12 @@ from __future__ import annotations
 
 import dataclasses
 
-from prolix.governance.pending_knobs import DOCUMENTED_INERT_KNOBS, PENDING_EPIC_KNOBS
+from prolix.api.knob_lowering import lower_knob_surface
+from prolix.governance.pending_knobs import (
+    DOCUMENTED_INERT_KNOBS,
+    PENDING_EPIC_KNOBS,
+    UNIMPLEMENTED_FAIL_CLOSED_KNOBS,
+)
 from prolix.governance.redsox_adapter import (
     DEFAULT_CONSUMER_PATHS,
     DEFAULT_EXCLUDED_DECLARATION_MODULES,
@@ -70,6 +75,7 @@ def test_consumer_paths_include_openmm_and_exclude_config_declarations() -> None
     assert "src/prolix/openmm" in DEFAULT_CONSUMER_PATHS
     assert "config.py" in DEFAULT_EXCLUDED_DECLARATION_MODULES
     assert "knob_surface.py" in DEFAULT_EXCLUDED_DECLARATION_MODULES
+    assert "knob_lowering.py" in DEFAULT_EXCLUDED_DECLARATION_MODULES
 
 
 def test_u5_superset_openmm_schemas_zero_missing() -> None:
@@ -146,6 +152,17 @@ def test_u1_consumer_reachability_100_percent() -> None:
         "dispersion_follows_parameters",
         "use_lj_pme",
     }.issubset(res_omm.read_fields)
+
+
+def test_unimplemented_fail_closed_knobs_raise() -> None:
+    """Every knob classified in UNIMPLEMENTED_FAIL_CLOSED_KNOBS must fail closed when enabled."""
+    import pytest
+
+    assert "anisotropic" in UNIMPLEMENTED_FAIL_CLOSED_KNOBS
+    for knob_name in sorted(UNIMPLEMENTED_FAIL_CLOSED_KNOBS):
+        ks = KnobSurface.from_flat_dict({knob_name: True})
+        with pytest.raises((NotImplementedError, ValueError)):
+            lower_knob_surface(ks)
 
 
 def test_openmm_platform_property_roundtrip() -> None:
