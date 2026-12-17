@@ -74,8 +74,13 @@ from prolix.api.observables import (
 from prolix.api.xtc_sink import XtcFrameSink, write_positions_xtc
 from prolix.constants import COULOMB_CONSTANT
 from prolix.export import in_export_context
-from prolix.ffi.spme import can_use_ffi_spme, ffi_spme_fused_f32
-from prolix.knob_surface import KnobSurface, NonbondedControls
+from prolix.ffi.spme import can_use_ffi_spme, ffi_spme_fused_f32, require_ffi_spme
+from prolix.knob_surface import (
+    KnobSurface,
+    NonbondedControls,
+    PallasControls,
+    ThermostatControls,
+)
 from prolix.pallas_kernels import _infer_first_pure_water_block, pallas_bonded_all_fused
 from prolix.physics import explicit_corrections
 from prolix.physics import neighbor_list as nl_mod
@@ -117,12 +122,13 @@ from prolix.physics.pme import (
     _bspline4,
     _cached_host_influence_function_np,
     _resolve_env_pme_grid_dims,
-    compute_pme_grid_dims,
+    compute_openmm_pme_params,
     influence_function,
     spme_self_energy,
 )
 from prolix.physics.pme_pallas import _gather_pallas_soa, _spread_charges_pallas_soa
 from prolix.physics.prolate_splitting import (
+    compute_prolate_p1_grid_dims,
     prolate_p1_dc_coeff,
     prolate_p1_influence_function,
     prolate_p1_self_energy_coeff,
@@ -160,6 +166,70 @@ except ImportError:  # pragma: no cover - optional openmm dependency
     _to_akma = None
 
 RunMode = Literal["trajectory", "inference"]
+
+_VALID_NONBONDED_ENGINES = (
+    "auto",
+    "morton_tile_pairs",
+    "ragged_tile_pairs",
+    "gbsa_tile",
+    "neighbor_list",
+    "flash",
+    "dense",
+)
+_VALID_BACKENDS = ("auto", "cuda_ffi", "pallas", "jax")
+_VALID_ACCUMULATOR_MODES = ("auto", "f32", "fltflt", "f64")
+
+
+def _validate_ensemble_engine_and_backend(
+    nonbonded_engine: str,
+    backend: str,
+    accumulator_mode: str,
+) -> tuple[str, str, str]:
+    nb = nonbonded_engine.strip().lower()
+    bk = backend.strip().lower()
+    acc = accumulator_mode.strip().lower()
+    if nb not in _VALID_NONBONDED_ENGINES:
+        raise ValueError(
+            f"Invalid nonbonded_engine={nonbonded_engine!r}; allowed: {_VALID_NONBONDED_ENGINES}."
+        )
+    if bk not in _VALID_BACKENDS:
+        raise ValueError(
+            f"Invalid backend={backend!r}; allowed: {_VALID_BACKENDS}."
+        )
+    if acc not in _VALID_ACCUMULATOR_MODES:
+        raise ValueError(
+            f"Invalid accumulator_mode={accumulator_mode!r}; allowed: {_VALID_ACCUMULATOR_MODES}."
+        )
+    if bk == "cuda_ffi":
+        if nb not in ("auto", "morton_tile_pairs"):
+            raise ValueError(
+                f"backend='cuda_ffi' is incompatible with nonbonded_engine={nb!r}."
+            )
+        if acc == "fltflt":
+            raise ValueError(
+                "backend='cuda_ffi' is incompatible with accumulator_mode='fltflt'."
+            )
+    elif bk == "pallas" and nb in ("flash", "dense"):
+        raise ValueError(
+            f"backend='pallas' is incompatible with nonbonded_engine={nb!r}."
+        )
+    elif bk == "jax" and nb in (
+        "morton_tile_pairs",
+        "ragged_tile_pairs",
+        "gbsa_tile",
+    ):
+        raise ValueError(
+            f"backend='jax' is incompatible with nonbonded_engine={nb!r}."
+        )
+    return nb, bk, acc
+
+
+def _resolve_eff_accumulator_mode(knobs: dict[str, Any]) -> str:
+    acc = str(knobs.get("accumulator_mode") or "auto").strip().lower()
+    if acc in ("", "auto"):
+        env_acc = os.environ.get("PROLIX_BAOAB_ACCUMULATOR", "").strip().lower()
+        return env_acc if env_acc else "auto"
+    return acc
 
 
 class _NLDispatchCarry(NamedTuple):
@@ -1061,6 +1131,8 @@ class EnsemblePlan(Generic[_TrajT_co]):
         use_pallas_pme: bool | None = None,
         nonbonded_engine: str | None = None,
         precision: str | None = None,
+        backend: str | None = None,
+        accumulator_mode: str | None = None,
         nb_k_splits: int | None = None,
         tp_group: int | None = None,
         cmm_frequency: int | None = None,
@@ -1082,6 +1154,8 @@ class EnsemblePlan(Generic[_TrajT_co]):
         use_pallas_pme: bool | None = None,
         nonbonded_engine: str | None = None,
         precision: str | None = None,
+        backend: str | None = None,
+        accumulator_mode: str | None = None,
         nb_k_splits: int | None = None,
         tp_group: int | None = None,
         cmm_frequency: int | None = None,
@@ -1101,7 +1175,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
         del args, kwargs
         return super().__new__(cls)
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         bundles: list[Any] | Any,
         planner: Any = None,
@@ -1110,6 +1184,8 @@ class EnsemblePlan(Generic[_TrajT_co]):
         use_pallas_pme: bool | None = None,
         nonbonded_engine: str | None = None,
         precision: str | None = None,
+        backend: str | None = None,
+        accumulator_mode: str | None = None,
         nb_k_splits: int | None = None,
         tp_group: int | None = None,
         cmm_frequency: int | None = None,
@@ -1138,16 +1214,41 @@ class EnsemblePlan(Generic[_TrajT_co]):
             if use_pallas_pme is not None
             else (ks_pallas.use_pallas_pme if ks_pallas is not None else None)
         )
-        self.nonbonded_engine = (
+        raw_nb_engine = (
             str(nonbonded_engine)
             if nonbonded_engine is not None
             else (ks_pallas.nonbonded_engine if ks_pallas is not None else "auto")
+        )
+        raw_backend = (
+            str(backend)
+            if backend is not None
+            else (getattr(ks_pallas, "backend", "auto") if ks_pallas is not None else "auto")
+        )
+        raw_acc_mode = (
+            str(accumulator_mode)
+            if accumulator_mode is not None
+            else (
+                getattr(ks_pallas, "accumulator_mode", "auto")
+                if ks_pallas is not None
+                else "auto"
+            )
+        )
+        self.nonbonded_engine, self.backend, self.accumulator_mode = (
+            _validate_ensemble_engine_and_backend(raw_nb_engine, raw_backend, raw_acc_mode)
         )
         self.precision = (
             str(precision)
             if precision is not None
             else (ks_pallas.precision if ks_pallas is not None else None)
         )
+        validate_precision_accumulator_mode(self.precision, self.accumulator_mode)
+        if (
+            self.backend in ("cuda_ffi", "pallas")
+            and str(self.precision or "").strip().lower() == "double"
+        ):
+            raise ValueError(
+                f"Incompatible backend={self.backend!r} with precision='double'."
+            )
         self.nb_k_splits = (
             int(nb_k_splits)
             if nb_k_splits is not None
@@ -1197,6 +1298,8 @@ class EnsemblePlan(Generic[_TrajT_co]):
     def _default_v35_knobs(self, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
         knobs: dict[str, Any] = {
             "nonbonded_engine": getattr(self, "nonbonded_engine", "auto"),
+            "backend": getattr(self, "backend", "auto"),
+            "accumulator_mode": getattr(self, "accumulator_mode", "auto"),
             "precision": getattr(self, "precision", None),
             "nb_k_splits": getattr(self, "nb_k_splits", None),
             "tp_group": getattr(self, "tp_group", None),
@@ -1239,11 +1342,14 @@ class EnsemblePlan(Generic[_TrajT_co]):
             "mixed" if bundles[0].positions.dtype == jnp.float64 else "single"
         )
         validate_precision_accumulator_mode(
-            eff_prec, os.environ.get("PROLIX_BAOAB_ACCUMULATOR", "auto")
+            eff_prec, _resolve_eff_accumulator_mode(knobs)
         )
         if prec == "double":
             return False
         engine = str(knobs.get("nonbonded_engine", "auto")).strip().lower()
+        backend_val = str(knobs.get("backend", "auto")).strip().lower()
+        if backend_val == "jax":
+            return False
         if engine not in ("auto", "morton_tile_pairs"):
             return False
         if use_pallas is False or use_pallas_pme is False:
@@ -1336,6 +1442,8 @@ class EnsemblePlan(Generic[_TrajT_co]):
         knobs = self._current_v35_knobs()
         if str(knobs.get("precision") or "").strip().lower() == "double":
             return False
+        if str(knobs.get("backend", "auto")).strip().lower() in ("jax", "cuda_ffi"):
+            return False
         engine = str(knobs.get("nonbonded_engine", "auto")).strip().lower()
         if engine not in ("auto", "ragged_tile_pairs"):
             return False
@@ -1395,9 +1503,9 @@ class EnsemblePlan(Generic[_TrajT_co]):
         eff_prec = prec if prec else (
             "mixed" if bundles[0].positions.dtype == jnp.float64 else "single"
         )
-        validate_precision_accumulator_mode(
-            eff_prec, os.environ.get("PROLIX_BAOAB_ACCUMULATOR", "auto")
-        )
+        eff_acc_mode = _resolve_eff_accumulator_mode(knobs)
+        validate_precision_accumulator_mode(eff_prec, eff_acc_mode)
+        eff_backend = str(knobs.get("backend") or "auto").strip().lower()
         if prec == "mixed":
             if not bool(jax.config.read("jax_enable_x64")):
                 jax.config.update("jax_enable_x64", True)
@@ -1452,16 +1560,58 @@ class EnsemblePlan(Generic[_TrajT_co]):
         )
 
         ks_nb = self.knob_surface.nonbonded if self.knob_surface is not None else None
+        ks_pal = self.knob_surface.pallas if self.knob_surface is not None else None
+        split_coulomb_only_tiles = bool(
+            getattr(ks_pal, "split_coulomb_only_tiles", False)
+            if ks_pal is not None
+            else False
+        )
+        predictive_skin = bool(
+            getattr(ks_pal, "predictive_skin", False)
+            if ks_pal is not None
+            else False
+        )
         cutoff = (
             float(ks_nb.cutoff_angstrom)
             if (ks_nb is not None and ks_nb.cutoff_angstrom is not None)
             else _cached_bundle_cutoff(bundles[0], 9.0)
         )
-        eff_skin = _resolve_morton_eff_skin(
-            cutoff,
-            nb_cfg,
-            explicit_nb_cfg=bool(knobs.get("explicit_nb_cfg", True)),
+        raw_cutoff_elec = (
+            getattr(ks_nb, "cutoff_elec_angstrom", None)
+            if ks_nb is not None
+            else None
         )
+        if raw_cutoff_elec is not None:
+            cutoff_elec = float(raw_cutoff_elec)
+            if not math.isfinite(cutoff_elec) or cutoff_elec <= 0.0:
+                raise ValueError(
+                    f"cutoff_elec_angstrom must be positive and finite, got {raw_cutoff_elec!r}."
+                )
+            if cutoff_elec > cutoff:
+                raise ValueError(
+                    f"cutoff_elec_angstrom ({cutoff_elec} A) must be <= cutoff ({cutoff} A)."
+                )
+        else:
+            cutoff_elec = cutoff
+        raw_skin_ks = (
+            getattr(ks_nb, "skin_angstrom", None)
+            if ks_nb is not None
+            else None
+        )
+        if raw_skin_ks is not None:
+            skin_val = float(raw_skin_ks)
+            if not math.isfinite(skin_val) or skin_val <= 0.0:
+                raise ValueError(
+                    f"skin_angstrom must be positive and finite, got {raw_skin_ks!r}."
+                )
+            eff_skin = max(skin_val, 2.0)
+        else:
+            eff_skin = _resolve_morton_eff_skin(
+                cutoff,
+                nb_cfg,
+                explicit_nb_cfg=bool(knobs.get("explicit_nb_cfg", True)),
+            )
+        _ = (split_coulomb_only_tiles, predictive_skin)
         thresh_sq = float((0.5 * eff_skin) ** 2)
         sparse_reb_max = _morton_sparse_rebuild_max(B)
         lj_sw = float(lj_switch_width_from_config(nb_cfg))
@@ -1553,10 +1703,10 @@ class EnsemblePlan(Generic[_TrajT_co]):
             cmap_coeffs=_stack_or_dedup("cmap_coeffs"),
             cmap_mask=_stack_or_dedup("cmap_mask"),
         )
-        ks_nb = self.knob_surface.nonbonded if self.knob_surface is not None else None
+        ks_nb_elec = self.knob_surface.nonbonded if self.knob_surface is not None else None
         pme_alpha_raw = (
-            float(ks_nb.pme_alpha)
-            if ks_nb is not None and ks_nb.pme_alpha is not None
+            float(ks_nb_elec.pme_alpha)
+            if ks_nb_elec is not None and ks_nb_elec.pme_alpha is not None
             else float(_host_float(getattr(bundles[0], "pme_alpha", 0.34), 0.34))
         )
         bundle_nb_raw = str(
@@ -1567,10 +1717,22 @@ class EnsemblePlan(Generic[_TrajT_co]):
             )
         ).strip().lower().replace("-", "_")
         elec_method_raw = (
-            str(ks_nb.nonbonded_method).strip().lower().replace("-", "_")
-            if ks_nb is not None
+            str(ks_nb_elec.nonbonded_method).strip().lower().replace("-", "_")
+            if ks_nb_elec is not None
             else bundle_nb_raw
         )
+        if cutoff_elec < cutoff and elec_method_raw not in (
+            "pme",
+            "spme",
+            "prolate_pme",
+            "prolate",
+            "lj_pme",
+            "ljpme",
+            "bcc",
+        ):
+            raise ValueError(
+                f"Decoupled cutoff_elec_angstrom ({cutoff_elec} A) < cutoff ({cutoff} A) requires split electrostatics, got nonbonded_method={elec_method_raw!r}."
+            )
         is_prolate_pme = elec_method_raw in ("prolate_pme", "prolate")
         electrostatic_splitting = "prolate_p1" if is_prolate_pme else "ewald"
         use_lj_pme_flag = (
@@ -1660,15 +1822,20 @@ class EnsemblePlan(Generic[_TrajT_co]):
             elif gd_env is not None:
                 grid_dims = (int(gd_env[0]), int(gd_env[1]), int(gd_env[2]))
             else:
-                gp = int(_host_float(getattr(bundles[0], "pme_grid_points", 64), 64))
-                box_for_gd = (
-                    jnp.asarray(box0_can_mat, dtype=jnp.float32)
-                    if is_triclinic
-                    else jnp.asarray(box0_np, dtype=jnp.float32)
+                box_for_gd_np = box0_can_mat if is_triclinic else box0_np
+                eff_ewald_tol = float(
+                    getattr(ks_nb, "ewald_error_tolerance", 5e-4)
+                    if ks_nb is not None
+                    else getattr(bundles[0], "ewald_error_tolerance", 5e-4)
                 )
-                grid_dims = compute_pme_grid_dims(
-                    box_for_gd, float(np.mean(box0_np)) / float(max(gp, 1))
-                )
+                if is_prolate_pme:
+                    grid_dims = compute_prolate_p1_grid_dims(box_for_gd_np, cutoff_elec)
+                else:
+                    _, grid_dims = compute_openmm_pme_params(
+                        box_for_gd_np,
+                        cutoff=cutoff_elec,
+                        ewald_error_tolerance=eff_ewald_tol,
+                    )
             box_g_tuple = (
                 tuple(float(x) for x in box0_can_mat.reshape(-1))
                 if is_triclinic
@@ -1878,19 +2045,32 @@ class EnsemblePlan(Generic[_TrajT_co]):
                 sq_eps_m_pre=(
                     None if tp_st.sq_eps_m is None else tp_st.sq_eps_m.reshape(-1)
                 ),
+                backend=eff_backend,
             )
             e_tot = e_dir
             fx_tot, fy_tot, fz_tot = fx_d, fy_d, fz_d
             if do_pme:
                 q_mf = tp_st.q_m.reshape(B * n_act_pad)
                 m_mf = tp_st.mask_m.reshape(B * n_act_pad)
-                if can_use_ffi_spme(
-                    interpret=interpret,
-                    in_export=in_export_context(),
-                    dtype=jnp.float32,
-                    is_triclinic=is_triclinic,
-                    order=pme_order,
-                ):
+                if eff_backend == "cuda_ffi":
+                    require_ffi_spme(
+                        interpret=interpret,
+                        in_export=in_export_context(),
+                        dtype=jnp.float32,
+                        is_triclinic=is_triclinic,
+                        order=pme_order,
+                    )
+                    use_ffi_spme = True
+                else:
+                    use_ffi_spme = can_use_ffi_spme(
+                        interpret=interpret,
+                        in_export=in_export_context(),
+                        dtype=jnp.float32,
+                        is_triclinic=is_triclinic,
+                        order=pme_order,
+                        backend=eff_backend,
+                    )
+                if use_ffi_spme:
                     e_rec_ffi, fx_tot, fy_tot, fz_tot = ffi_spme_fused_f32(
                         px_m,
                         py_m,
@@ -2029,6 +2209,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
                 mom0_b[:, :, 0].reshape(B * N), mom0_b[:, :, 1].reshape(B * N), mom0_b[:, :, 2].reshape(B * N),
                 fx0_in, fy0_in, fz0_in, _inv_for_n(tp_in.inv_perm), n_act_pad,
                 jnp.zeros((B,), dtype=state_dtype), w_mo, w_mh, interpret, soa_plan, f64_accumulators=f64_acc,
+                accumulator_mode=eff_acc_mode,
                 **post_kw0,
             )
 
@@ -2218,7 +2399,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
                             wi_b, wm_b, box_c, dt_b, kT_b, gamma_akma, w_roh, w_rhh, w_mo, w_mh,
                             True, True, interpret, atom_mask=am_b, constraint_pairs=cp_b,
                             constraint_lengths=cl_b, constraint_mask=cm_b, n_active_atoms=n_act,
-                            n_active_waters=n_waters_real, f64_accumulators=f64_acc, fuse_prev_post=True,
+                            n_active_waters=n_waters_real, f64_accumulators=f64_acc, accumulator_mode=eff_acc_mode, fuse_prev_post=True,
                             morton_inv_perm=inv_n, morton_pad=n_act_pad,
                             prebuilt_soa=(px_f, py_f, pz_f, mxh_f, myh_f, mzh_f, fx_f, fy_f, fz_f, soa_plan),
                             **_pre_tri_kw,
@@ -2229,7 +2410,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
                         mx_c, my_c, mz_c = _pallas_baoab_post_soa(
                             px_u, py_u, pz_u, mxh_u, myh_u, mzh_u, fx_u, fy_u, fz_u,
                             inv_n, n_act_pad, dt_b, w_mo, w_mh, interpret, soa_plan,
-                            f64_accumulators=f64_acc, **post_kw_c,
+                            f64_accumulators=f64_acc, accumulator_mode=eff_acc_mode, **post_kw_c,
                         )
                         mx_c, my_c, mz_c = _rm_cmm((mx_c, my_c, mz_c))
                         return _pallas_baoab_pre_force_batch(
@@ -2237,7 +2418,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
                             wi_b, wm_b, box_c, dt_b, kT_b, gamma_akma, w_roh, w_rhh, w_mo, w_mh,
                             True, True, interpret, atom_mask=am_b, constraint_pairs=cp_b,
                             constraint_lengths=cl_b, constraint_mask=cm_b, n_active_atoms=n_act,
-                            n_active_waters=n_waters_real, f64_accumulators=f64_acc, fuse_prev_post=False,
+                            n_active_waters=n_waters_real, f64_accumulators=f64_acc, accumulator_mode=eff_acc_mode, fuse_prev_post=False,
                             morton_inv_perm=inv_n, morton_pad=n_act_pad,
                             prebuilt_soa=(px_u, py_u, pz_u, mx_c, my_c, mz_c, fx_u, fy_u, fz_u, soa_plan),
                             **_pre_tri_kw,
@@ -2267,7 +2448,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
                     wi_b, wm_b, box_c, dt_b, kT_b, gamma_akma, w_roh, w_rhh, w_mo, w_mh,
                     True, True, interpret, atom_mask=am_b, constraint_pairs=cp_b,
                     constraint_lengths=cl_b, constraint_mask=cm_b, n_active_atoms=n_act,
-                    n_active_waters=n_waters_real, f64_accumulators=f64_acc, fuse_prev_post=False,
+                    n_active_waters=n_waters_real, f64_accumulators=f64_acc, accumulator_mode=eff_acc_mode, fuse_prev_post=False,
                     morton_inv_perm=inv_n, morton_pad=n_act_pad,
                     prebuilt_soa=(px, py, pz, mx, my, mz, fx_m, fy_m, fz_m, soa_plan),
                     **_pre_tri_kw,
@@ -2322,7 +2503,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
                 mx, my, mz = _pallas_baoab_post_soa(
                     px, py, pz, mxh, myh, mzh, fx_m, fy_m, fz_m,
                     inv_n, n_act_pad, dt_b, w_mo, w_mh, interpret, soa_plan, f64_accumulators=f64_acc,
-                    **post_kw_c,
+                    accumulator_mode=eff_acc_mode, **post_kw_c,
                 )
                 if has_cmm:
                     if cmm_freq == 1:
@@ -2505,7 +2686,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
             "mixed" if bundles[0].positions.dtype == jnp.float64 else "single"
         )
         validate_precision_accumulator_mode(
-            eff_prec, os.environ.get("PROLIX_BAOAB_ACCUMULATOR", "auto")
+            eff_prec, _resolve_eff_accumulator_mode(knobs)
         )
         if prec in ("mixed", "double") and not bool(jax.config.read("jax_enable_x64")):
             jax.config.update("jax_enable_x64", True)
@@ -2647,9 +2828,8 @@ class EnsemblePlan(Generic[_TrajT_co]):
         eff_prec = prec if prec else (
             "mixed" if bundles[0].positions.dtype == jnp.float64 else "single"
         )
-        validate_precision_accumulator_mode(
-            eff_prec, os.environ.get("PROLIX_BAOAB_ACCUMULATOR", "auto")
-        )
+        eff_acc_mode_rk = _resolve_eff_accumulator_mode(knobs)
+        validate_precision_accumulator_mode(eff_prec, eff_acc_mode_rk)
         state_dtype: Any = (
             jnp.float64
             if prec in ("mixed", "double")
@@ -2971,6 +3151,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
                 mom0_b[:, :, 0].reshape(B * N), mom0_b[:, :, 1].reshape(B * N), mom0_b[:, :, 2].reshape(B * N),
                 fx0, fy0, fz0, ident_inv, N,
                 jnp.zeros((B,), dtype=state_dtype), w_mo, w_mh, interpret, soa_plan, f64_accumulators=f64_acc,
+                accumulator_mode=eff_acc_mode_rk,
             )
 
             def _chunk_cond(oc: Any) -> Any:
@@ -2997,7 +3178,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
                     wi_b, wm_b, box_in, dt_b, kT_b, gamma_akma, w_roh, w_rhh, w_mo, w_mh,
                     True, True, interpret, atom_mask=am_bool_b, constraint_pairs=cp_b,
                     constraint_lengths=cl_b, constraint_mask=cm_b, n_active_atoms=n_act,
-                    n_active_waters=n_waters_real, f64_accumulators=f64_acc, fuse_prev_post=False,
+                    n_active_waters=n_waters_real, f64_accumulators=f64_acc, accumulator_mode=eff_acc_mode_rk, fuse_prev_post=False,
                     morton_inv_perm=ident_inv, morton_pad=N,
                     prebuilt_soa=(px, py, pz, mx, my, mz, fx, fy, fz, soa_plan),
                 )
@@ -3015,7 +3196,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
                         wi_b, wm_b, box_in, dt_b, kT_b, gamma_akma, w_roh, w_rhh, w_mo, w_mh,
                         True, True, interpret, atom_mask=am_bool_b, constraint_pairs=cp_b,
                         constraint_lengths=cl_b, constraint_mask=cm_b, n_active_atoms=n_act,
-                        n_active_waters=n_waters_real, f64_accumulators=f64_acc, fuse_prev_post=True,
+                        n_active_waters=n_waters_real, f64_accumulators=f64_acc, accumulator_mode=eff_acc_mode_rk, fuse_prev_post=True,
                         morton_inv_perm=ident_inv, morton_pad=N,
                         prebuilt_soa=(px_s, py_s, pz_s, mxh_s, myh_s, mzh_s, fx_s, fy_s, fz_s, soa_plan),
                     )
@@ -3034,6 +3215,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
                 mx, my, mz = _pallas_baoab_post_soa(
                     px, py, pz, mxh, myh, mzh, fx, fy, fz,
                     ident_inv, N, dt_b, w_mo, w_mh, interpret, soa_plan, f64_accumulators=f64_acc,
+                    accumulator_mode=eff_acc_mode_rk,
                 )
                 return (step_i + k_cur, px, py, pz, mx, my, mz, fx, fy, fz, tp_c)
 
@@ -3081,7 +3263,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
             "mixed" if bundles[0].positions.dtype == jnp.float64 else "single"
         )
         validate_precision_accumulator_mode(
-            eff_prec, os.environ.get("PROLIX_BAOAB_ACCUMULATOR", "auto")
+            eff_prec, _resolve_eff_accumulator_mode(knobs)
         )
         if prec in ("mixed", "double") and not bool(jax.config.read("jax_enable_x64")):
             jax.config.update("jax_enable_x64", True)
@@ -3180,7 +3362,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
         return trajs
 
     @classmethod
-    def from_bundle(
+    def from_bundle(  # noqa: PLR0913
         cls,
         bundle: Any,
         planner: Any = None,
@@ -3189,6 +3371,8 @@ class EnsemblePlan(Generic[_TrajT_co]):
         use_pallas_pme: bool | None = None,
         nonbonded_engine: str | None = None,
         precision: str | None = None,
+        backend: str | None = None,
+        accumulator_mode: str | None = None,
         nb_k_splits: int | None = None,
         tp_group: int | None = None,
         cmm_frequency: int | None = None,
@@ -3208,6 +3392,8 @@ class EnsemblePlan(Generic[_TrajT_co]):
                 use_pallas_pme=use_pallas_pme,
                 nonbonded_engine=nonbonded_engine,
                 precision=precision,
+                backend=backend,
+                accumulator_mode=accumulator_mode,
                 nb_k_splits=nb_k_splits,
                 tp_group=tp_group,
                 cmm_frequency=cmm_frequency,
@@ -3221,7 +3407,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
         )
 
     @classmethod
-    def from_bundles(
+    def from_bundles(  # noqa: PLR0913
         cls,
         bundles: list[Any],
         planner: Any = None,
@@ -3230,6 +3416,8 @@ class EnsemblePlan(Generic[_TrajT_co]):
         use_pallas_pme: bool | None = None,
         nonbonded_engine: str | None = None,
         precision: str | None = None,
+        backend: str | None = None,
+        accumulator_mode: str | None = None,
         nb_k_splits: int | None = None,
         tp_group: int | None = None,
         cmm_frequency: int | None = None,
@@ -3249,6 +3437,8 @@ class EnsemblePlan(Generic[_TrajT_co]):
                 use_pallas_pme=use_pallas_pme,
                 nonbonded_engine=nonbonded_engine,
                 precision=precision,
+                backend=backend,
+                accumulator_mode=accumulator_mode,
                 nb_k_splits=nb_k_splits,
                 tp_group=tp_group,
                 cmm_frequency=cmm_frequency,
@@ -3275,6 +3465,8 @@ class EnsemblePlan(Generic[_TrajT_co]):
         use_pallas_pme: bool | None = None,
         nonbonded_engine: str | None = None,
         precision: str | None = None,
+        backend: str | None = None,
+        accumulator_mode: str | None = None,
         nb_k_splits: int | None = None,
         tp_group: int | None = None,
         cmm_frequency: int | None = None,
@@ -3341,30 +3533,114 @@ class EnsemblePlan(Generic[_TrajT_co]):
             conv_sw_width = float(getattr(first_conv, "lj_switch_width", 0.0))
             conv_disp_corr = bool(getattr(first_conv, "use_dispersion_correction", True))
             conv_pme_order = int(getattr(first_conv, "pme_order", 4))
-            if (
-                conv_nb_method in ("lj_pme", "ljpme")
-                or conv_comb != "lorentz_berthelot"
-                or conv_exc_pbc
-                or conv_sw_width > 0.0
-                or not conv_disp_corr
-                or conv_pme_order != 4
+            conv_cutoff = float(getattr(first_conv, "nonbonded_cutoff", 9.0))
+            conv_cutoff_elec = getattr(
+                first_conv,
+                "cutoff_elec",
+                getattr(config, "cutoff_elec_angstrom", None),
+            )
+            conv_tol = getattr(first_conv, "ewald_error_tolerance", None)
+            if conv_tol is None:
+                conv_tol = getattr(config, "ewald_error_tolerance", 5e-4)
+            cfg_cmm = getattr(config, "cmm_frequency", None)
+            if cfg_cmm is not None:
+                eff_cmm_omm = int(cfg_cmm)
+            elif getattr(config, "remove_com_motion", True) and getattr(
+                first_conv, "com_motion_frequency", 1
             ):
-                eff_ks = KnobSurface(
-                    nonbonded=NonbondedControls(
-                        nonbonded_method=conv_nb_method,
-                        cutoff_angstrom=float(getattr(first_conv, "nonbonded_cutoff", 9.0)),
-                        switch_width_angstrom=conv_sw_width,
-                        ewald_error_tolerance=float(getattr(first_conv, "ewald_error_tolerance", 5e-4)),
-                        pme_alpha=float(_host_float(getattr(bundles[0], "pme_alpha", 0.34), 0.34)),
-                        pme_grid_dims=getattr(first_conv, "pme_grid_dims", None),
-                        pme_order=conv_pme_order,
-                        dispersion_correction=conv_disp_corr,
-                        reaction_field_dielectric=float(getattr(first_conv, "reaction_field_dielectric", 78.3)),
-                        lj_combining_rule=conv_comb,
-                        exceptions_use_pbc=conv_exc_pbc,
-                        use_lj_pme=(conv_nb_method in ("lj_pme", "ljpme")),
-                    )
-                )
+                eff_cmm_omm = int(getattr(first_conv, "com_motion_frequency", 1))
+            else:
+                eff_cmm_omm = 0
+            eff_ks = KnobSurface(
+                thermostat=ThermostatControls(
+                    cmm_frequency=(
+                        int(cmm_frequency) if cmm_frequency is not None else eff_cmm_omm
+                    ),
+                ),
+                nonbonded=NonbondedControls(
+                    nonbonded_method=conv_nb_method,
+                    cutoff_angstrom=(conv_cutoff if math.isfinite(conv_cutoff) else None),
+                    cutoff_elec_angstrom=(
+                        float(conv_cutoff_elec) if conv_cutoff_elec is not None else None
+                    ),
+                    skin_angstrom=(
+                        float(config.nl_skin)
+                        if config is not None and getattr(config, "nl_skin", None) is not None
+                        else None
+                    ),
+                    switch_width_angstrom=conv_sw_width,
+                    ewald_error_tolerance=float(conv_tol if conv_tol is not None else 5e-4),
+                    pme_alpha=float(_host_float(getattr(bundles[0], "pme_alpha", 0.34), 0.34)),
+                    pme_grid_dims=getattr(first_conv, "pme_grid_dims", None),
+                    pme_order=conv_pme_order,
+                    dispersion_correction=conv_disp_corr,
+                    reaction_field_dielectric=float(
+                        getattr(first_conv, "reaction_field_dielectric", 78.3)
+                    ),
+                    lj_combining_rule=conv_comb,
+                    exceptions_use_pbc=conv_exc_pbc,
+                    use_lj_pme=(conv_nb_method in ("lj_pme", "ljpme")),
+                ),
+                pallas=PallasControls(
+                    use_pallas=(
+                        use_pallas
+                        if use_pallas is not None
+                        else getattr(config, "use_pallas", None)
+                    ),
+                    use_pallas_pme=(
+                        use_pallas_pme
+                        if use_pallas_pme is not None
+                        else getattr(config, "use_pallas_pme", None)
+                    ),
+                    backend=(
+                        str(backend)
+                        if backend is not None
+                        else str(getattr(config, "backend", "auto"))
+                    ),
+                    accumulator_mode=(
+                        str(accumulator_mode)
+                        if accumulator_mode is not None
+                        else str(getattr(config, "accumulator_mode", "auto"))
+                    ),
+                    split_coulomb_only_tiles=bool(
+                        getattr(config, "split_coulomb_only_tiles", False)
+                    ),
+                    predictive_skin=bool(getattr(config, "predictive_skin", False)),
+                    gb_use_neighbor_list=(
+                        bool(gb_use_neighbor_list)
+                        if gb_use_neighbor_list is not None
+                        else bool(getattr(config, "gb_use_neighbor_list", False))
+                    ),
+                    precision=(
+                        str(precision)
+                        if precision is not None
+                        else str(getattr(config, "precision", "single"))
+                    ),
+                    nonbonded_engine=(
+                        str(nonbonded_engine)
+                        if nonbonded_engine is not None
+                        else str(getattr(config, "nonbonded_engine", "auto"))
+                    ),
+                    pallas_interpret=bool(getattr(config, "pallas_interpret", False)),
+                    nb_k_splits=(
+                        nb_k_splits
+                        if nb_k_splits is not None
+                        else getattr(config, "nb_k_splits", None)
+                    ),
+                    tp_group=(
+                        tp_group
+                        if tp_group is not None
+                        else getattr(config, "tp_group", None)
+                    ),
+                    deterministic_forces=(
+                        bool(deterministic_forces)
+                        if deterministic_forces is not None
+                        else bool(getattr(config, "deterministic_forces", False))
+                    ),
+                    disable_pme_stream=bool(getattr(config, "disable_pme_stream", False)),
+                    nl_update_every=getattr(config, "nl_update_every", None),
+                ),
+            )
 
         plan_obj = cls.from_bundles(
             bundles,
@@ -3373,6 +3649,8 @@ class EnsemblePlan(Generic[_TrajT_co]):
             use_pallas_pme=use_pallas_pme,
             nonbonded_engine=nonbonded_engine,
             precision=precision,
+            backend=backend,
+            accumulator_mode=accumulator_mode,
             nb_k_splits=nb_k_splits,
             tp_group=tp_group,
             cmm_frequency=cmm_frequency,
@@ -3447,6 +3725,8 @@ class EnsemblePlan(Generic[_TrajT_co]):
         use_pallas_pme: bool | None = None,
         nonbonded_engine: str | None = None,
         precision: str | None = None,
+        backend: str | None = None,
+        accumulator_mode: str | None = None,
         nb_k_splits: int | None = None,
         tp_group: int | None = None,
         cmm_frequency: int | None = None,
@@ -3551,6 +3831,8 @@ class EnsemblePlan(Generic[_TrajT_co]):
         active_knobs = self._default_v35_knobs(
             {
                 "nonbonded_engine": nonbonded_engine,
+                "backend": backend,
+                "accumulator_mode": accumulator_mode,
                 "precision": precision,
                 "nb_k_splits": nb_k_splits,
                 "tp_group": tp_group,
@@ -3563,8 +3845,58 @@ class EnsemblePlan(Generic[_TrajT_co]):
                 "explicit_nb_cfg": (nonbonded is not None),
             }
         )
+        eff_engine, eff_backend, eff_acc_raw = _validate_ensemble_engine_and_backend(
+            str(active_knobs["nonbonded_engine"]),
+            str(active_knobs.get("backend", "auto")),
+            str(active_knobs.get("accumulator_mode", "auto")),
+        )
+        active_knobs["nonbonded_engine"] = eff_engine
+        active_knobs["backend"] = eff_backend
+        active_knobs["accumulator_mode"] = eff_acc_raw
+        pos0 = getattr(self.bundles[0], "positions", None)
+        eff_prec_run = str(active_knobs.get("precision") or "").strip().lower() or (
+            "mixed"
+            if (pos0 is not None and getattr(pos0, "dtype", None) == jnp.float64)
+            else "single"
+        )
+        eff_acc_run = _resolve_eff_accumulator_mode(active_knobs)
+        validate_precision_accumulator_mode(eff_prec_run, eff_acc_run)
+        if eff_backend == "cuda_ffi":
+            if (
+                run_mode != "inference"
+                or in_export_context()
+                or eff_prec_run == "double"
+                or eff_acc_run == "fltflt"
+                or eff_use_pallas is False
+                or eff_use_pallas_pme is False
+                or bool(active_knobs.get("deterministic_forces", False))
+                or use_flash_forces is True
+                or xtc_path is not None
+            ):
+                raise ValueError(
+                    "backend='cuda_ffi' requires inference mode outside export_context with single/mixed precision, non-fltflt accumulator, and no deterministic_forces/flash/xtc."
+                )
+        elif eff_backend == "pallas":
+            if in_export_context() or eff_prec_run == "double" or eff_use_pallas is False:
+                raise ValueError(
+                    "backend='pallas' is incompatible with export_context(), precision='double', or use_pallas=False."
+                )
+        elif eff_backend == "jax":
+            if (
+                eff_use_pallas is True
+                or eff_use_pallas_pme is True
+                or eff_engine in ("morton_tile_pairs", "ragged_tile_pairs", "gbsa_tile")
+            ):
+                raise ValueError(
+                    "backend='jax' cannot be combined with use_pallas=True, use_pallas_pme=True, or Pallas tile-pair engines."
+                )
+            eff_use_pallas = False
+            eff_use_pallas_pme = False
+        if eff_engine in ("morton_tile_pairs", "ragged_tile_pairs") and run_mode != "inference":
+            raise ValueError(
+                f"nonbonded_engine={eff_engine!r} requires run_mode='inference'."
+            )
         used_legacy = use_neighbor_list is not None or use_flash_forces is not None
-        eff_engine = str(active_knobs["nonbonded_engine"])
         if nonbonded is None:
             if eff_engine == "dense" and use_neighbor_list is None and use_flash_forces is None:
                 use_neighbor_list = False
@@ -3822,36 +4154,40 @@ class EnsemblePlan(Generic[_TrajT_co]):
         """
 
         groups = partition_bundles_by_shape(self.bundles)
-        if (
-            len(groups) > 1
-            and run_mode == "inference"
-            and self._can_use_ragged_mk68_runner(
+        knobs_grp = self._current_v35_knobs()
+        eng_grp = str(knobs_grp.get("nonbonded_engine", "auto")).strip().lower()
+        if len(groups) > 1 and run_mode == "inference":
+            can_ragged_grp = self._can_use_ragged_mk68_runner(
                 self.bundles,
                 use_neighbor_list=use_neighbor_list,
                 use_flash_forces=use_flash_forces,
                 use_pallas=use_pallas,
                 use_pallas_pme=use_pallas_pme,
             )
-        ):
-            aligned = _align_bundles_for_stacking(self.bundles)
-            if can_jit_vmap_n_mols(aligned):
-                with _scoped_active_atom_env(aligned, int(aligned[0].positions.shape[0])):
-                    return self._run_ragged_mk68_batch(
-                        aligned,
-                        n_steps,
-                        dt,
-                        kT,
-                        seed,
-                        observables=observables,
-                        integration_prefix=int(aligned[0].positions.shape[0]),
-                        trim_output=True,
-                        dt_unit=dt_unit,
-                        gamma=gamma,
-                        nl_update_every=nl_update_every,
-                        nb_cfg=nb_cfg,
-                        use_pallas=use_pallas,
-                        use_pallas_pme=use_pallas_pme,
-                    )
+            if can_ragged_grp:
+                aligned = _align_bundles_for_stacking(self.bundles)
+                if can_jit_vmap_n_mols(aligned):
+                    with _scoped_active_atom_env(aligned, int(aligned[0].positions.shape[0])):
+                        return self._run_ragged_mk68_batch(
+                            aligned,
+                            n_steps,
+                            dt,
+                            kT,
+                            seed,
+                            observables=observables,
+                            integration_prefix=int(aligned[0].positions.shape[0]),
+                            trim_output=True,
+                            dt_unit=dt_unit,
+                            gamma=gamma,
+                            nl_update_every=nl_update_every,
+                            nb_cfg=nb_cfg,
+                            use_pallas=use_pallas,
+                            use_pallas_pme=use_pallas_pme,
+                        )
+            elif eng_grp == "ragged_tile_pairs":
+                raise ValueError(
+                    "nonbonded_engine='ragged_tile_pairs' cannot execute this batch configuration."
+                )
 
         out: list[Trajectory | None] = [None] * len(self.bundles)
         planner = EnsembleMDPlanner()
@@ -4086,6 +4422,9 @@ class EnsemblePlan(Generic[_TrajT_co]):
             return run_one
 
         if run_mode == "inference":
+            knobs_stk = self._current_v35_knobs()
+            eng_stk = str(knobs_stk.get("nonbonded_engine", "auto")).strip().lower()
+            backend_stk = str(knobs_stk.get("backend", "auto")).strip().lower()
             if self._can_use_morton_soa_runner(
                 bundles,
                 use_neighbor_list=use_neighbor_list,
@@ -4107,6 +4446,10 @@ class EnsemblePlan(Generic[_TrajT_co]):
                     nl_update_every=nl_update_every,
                     nb_cfg=nb_cfg,
                     use_pallas=use_pallas,
+                )
+            if eng_stk == "morton_tile_pairs" or backend_stk == "cuda_ffi":
+                raise ValueError(
+                    f"Pinned configuration (nonbonded_engine={eng_stk!r}, backend={backend_stk!r}) cannot execute Morton SoA batch runner."
                 )
             if self._can_use_ragged_mk68_runner(
                 bundles,
@@ -4130,6 +4473,10 @@ class EnsemblePlan(Generic[_TrajT_co]):
                     nb_cfg=nb_cfg,
                     use_pallas=use_pallas,
                     use_pallas_pme=use_pallas_pme,
+                )
+            if eng_stk == "ragged_tile_pairs":
+                raise ValueError(
+                    "nonbonded_engine='ragged_tile_pairs' cannot execute this stacked batch configuration."
                 )
 
             can_cache_stacked = (
@@ -4832,9 +5179,9 @@ class EnsemblePlan(Generic[_TrajT_co]):
         eff_prec = prec if prec else (
             "mixed" if bundle.positions.dtype == jnp.float64 else "single"
         )
-        validate_precision_accumulator_mode(
-            eff_prec, os.environ.get("PROLIX_BAOAB_ACCUMULATOR", "auto")
-        )
+        eff_acc_si = _resolve_eff_accumulator_mode(knobs)
+        validate_precision_accumulator_mode(eff_prec, eff_acc_si)
+        eff_backend_si = str(knobs.get("backend", "auto")).strip().lower()
         if prec in ("mixed", "double"):
             if not bool(jax.config.read("jax_enable_x64")):
                 jax.config.update("jax_enable_x64", True)
@@ -4955,6 +5302,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
         n_gb_rows = int(positions_init.shape[0])
         can_use_gbsa_tile = bool(
             can_pallas_gbsa
+            and eff_backend_si not in ("jax", "cuda_ffi")
             and nb_engine in ("auto", "gbsa_tile")
             and prec != "double"
             and not in_export_context()
@@ -4973,6 +5321,10 @@ class EnsemblePlan(Generic[_TrajT_co]):
                 )
             )
         )
+        if nb_engine == "gbsa_tile" and not can_use_gbsa_tile:
+            raise ValueError(
+                "nonbonded_engine='gbsa_tile' requires non-periodic OBC2 implicit-solvent system, <= 8192 atoms, single/mixed precision, Pallas enabled, and non-FFI backend."
+            )
         if can_use_gbsa_tile:
             hb_gb = self.bundles[0] if isinstance(bundle.positions, jax.core.Tracer) else bundle
             gb_cutoff: float | None = None
@@ -5136,6 +5488,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
             is_force_shaped=bool(use_flash_forces or initial_neighbor is not None or can_pallas_gbsa),
             use_pallas=(False if _has_ad_tracer else (True if can_use_gbsa_tile else eff_pallas_here)),
             f64_accumulators=f64_acc,
+            accumulator_mode=eff_acc_si,
         )
 
         key = jax.random.PRNGKey(jnp.asarray(seed, dtype=jnp.uint32))
@@ -5182,9 +5535,8 @@ class EnsemblePlan(Generic[_TrajT_co]):
         eff_prec = prec if prec else (
             "mixed" if bundle.positions.dtype == jnp.float64 else "single"
         )
-        validate_precision_accumulator_mode(
-            eff_prec, os.environ.get("PROLIX_BAOAB_ACCUMULATOR", "auto")
-        )
+        eff_acc_fr = _resolve_eff_accumulator_mode(knobs)
+        validate_precision_accumulator_mode(eff_prec, eff_acc_fr)
         if prec in ("mixed", "double"):
             if not bool(jax.config.read("jax_enable_x64")):
                 jax.config.update("jax_enable_x64", True)
@@ -5229,6 +5581,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
             box=pbc_box_for_bundle(bundle),
             is_force_shaped=True,
             f64_accumulators=f64_acc,
+            accumulator_mode=eff_acc_fr,
         )
 
         @jax.jit
@@ -5338,6 +5691,9 @@ class EnsemblePlan(Generic[_TrajT_co]):
             if integration_prefix is None:
                 integration_prefix = int(bundle.positions.shape[0])
 
+        knobs_si = self._current_v35_knobs()
+        eng_si = str(knobs_si.get("nonbonded_engine", "auto")).strip().lower()
+        backend_si = str(knobs_si.get("backend", "auto")).strip().lower()
         if (
             (isinstance(n_steps, int) or not isinstance(n_steps, jax.core.Tracer))
             and int(n_steps) >= 1
@@ -5366,6 +5722,14 @@ class EnsemblePlan(Generic[_TrajT_co]):
                 nb_cfg=nb_cfg,
                 use_pallas=use_pallas,
             )[0]
+        if eng_si == "morton_tile_pairs" or backend_si == "cuda_ffi":
+            raise ValueError(
+                f"Pinned configuration (nonbonded_engine={eng_si!r}, backend={backend_si!r}) cannot execute Morton SoA runner."
+            )
+        if eng_si == "ragged_tile_pairs":
+            raise ValueError(
+                "nonbonded_engine='ragged_tile_pairs' requires a multi-bundle batch runner."
+            )
 
         can_cache = (
             xtc_path is None

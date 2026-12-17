@@ -43,6 +43,8 @@ __all__ = [
 # ============================================================================
 
 PrecisionType = Literal["single", "mixed", "double"]
+BackendType = Literal["auto", "cuda_ffi", "pallas", "jax"]
+AccumulatorModeType = Literal["auto", "f32", "fltflt", "f64"]
 NonbondedEngineType = Literal[
     "auto",
     "morton_tile_pairs",
@@ -50,6 +52,7 @@ NonbondedEngineType = Literal[
     "gbsa_tile",
     "flash",
     "dense",
+    "ragged_tile_pairs",
 ]
 CustomForceModeType = Literal["auto", "lepton_only", "pattern_only"]
 IntegratorSchemeType = Literal[
@@ -84,6 +87,10 @@ class ProlixOpenMMConfig:
     # --- Pallas Kernels ---
     use_pallas: bool | None = None
     use_pallas_pme: bool | None = None
+    backend: BackendType = "auto"
+    accumulator_mode: AccumulatorModeType = "auto"
+    split_coulomb_only_tiles: bool = False
+    predictive_skin: bool = False
     pallas_interpret: bool = False
     nb_k_splits: int | None = None
     tp_group: int | None = None
@@ -93,6 +100,7 @@ class ProlixOpenMMConfig:
     device_index: str | None = None
 
     # --- PME & LJ Parameters (Lengths in Å) ---
+    cutoff_elec_angstrom: float | None = None
     pme_grid_spacing: float | None = None
     pme_order: int = 4
     ewald_error_tolerance: float = 5e-4
@@ -157,11 +165,78 @@ class ProlixOpenMMConfig:
             "gbsa_tile",
             "flash",
             "dense",
+            "ragged_tile_pairs",
         )
         if self.nonbonded_engine not in valid_nb_engines:
             raise ValueError(
                 f"Invalid nonbonded_engine: {self.nonbonded_engine!r}. "
                 f"Allowed: {valid_nb_engines}."
+            )
+
+        # Backend & accumulator mode validation
+        if self.backend not in ("auto", "cuda_ffi", "pallas", "jax"):
+            raise ValueError(
+                f"Invalid backend: {self.backend!r}. "
+                "Allowed: 'auto', 'cuda_ffi', 'pallas', 'jax'."
+            )
+        if self.accumulator_mode not in ("auto", "f32", "fltflt", "f64"):
+            raise ValueError(
+                f"Invalid accumulator_mode: {self.accumulator_mode!r}. "
+                "Allowed: 'auto', 'f32', 'fltflt', 'f64'."
+            )
+        if not isinstance(self.split_coulomb_only_tiles, bool):
+            raise ValueError(
+                f"split_coulomb_only_tiles must be a boolean, got {self.split_coulomb_only_tiles!r}."
+            )
+        if not isinstance(self.predictive_skin, bool):
+            raise ValueError(
+                f"predictive_skin must be a boolean, got {self.predictive_skin!r}."
+            )
+        if self.cutoff_elec_angstrom is not None and (
+            isinstance(self.cutoff_elec_angstrom, bool)
+            or not isinstance(self.cutoff_elec_angstrom, (int, float))
+            or not math.isfinite(self.cutoff_elec_angstrom)
+            or self.cutoff_elec_angstrom <= 0.0
+        ):
+            raise ValueError(
+                "cutoff_elec_angstrom must be positive and finite when set, "
+                f"got {self.cutoff_elec_angstrom!r}."
+            )
+
+        # Fail-closed orthogonal precision/accumulator_mode/backend checks
+        if self.precision == "single" and self.accumulator_mode in ("fltflt", "f64"):
+            raise ValueError(
+                f"Incompatible precision='single' with accumulator_mode={self.accumulator_mode!r}. "
+                "Use precision='mixed' with accumulator_mode='fltflt' or 'f64'."
+            )
+        if self.precision == "double" and self.accumulator_mode in ("f32", "fltflt"):
+            raise ValueError(
+                f"Incompatible precision='double' with accumulator_mode={self.accumulator_mode!r}. "
+                "Use accumulator_mode='auto' or 'f64' with precision='double'."
+            )
+        if self.backend in ("cuda_ffi", "pallas") and self.precision == "double":
+            raise ValueError(
+                f"Incompatible backend={self.backend!r} with precision='double' "
+                "(requires backend='auto' or 'jax')."
+            )
+        if self.backend in ("cuda_ffi", "pallas") and self.use_pallas is False:
+            raise ValueError(
+                f"Contradictory backend={self.backend!r} with use_pallas=False."
+            )
+        if self.backend == "jax" and (
+            self.use_pallas is True or self.use_pallas_pme is True
+        ):
+            raise ValueError(
+                "Contradictory backend='jax' with use_pallas=True or use_pallas_pme=True."
+            )
+        if self.backend == "cuda_ffi" and self.accumulator_mode == "fltflt":
+            raise ValueError(
+                "Incompatible backend='cuda_ffi' with accumulator_mode='fltflt' "
+                "(CUDA FFI requires f32 or f64/mixed external state)."
+            )
+        if self.backend == "cuda_ffi" and self.deterministic_forces:
+            raise ValueError(
+                "Incompatible backend='cuda_ffi' with deterministic_forces=True."
             )
 
         # Pallas flags validation
@@ -485,6 +560,10 @@ _FIELD_PARSERS: dict[str, Any] = {
     "nonbonded_engine": _parse_str,
     "use_pallas": _parse_opt_bool,
     "use_pallas_pme": _parse_opt_bool,
+    "backend": _parse_str,
+    "accumulator_mode": _parse_str,
+    "split_coulomb_only_tiles": _parse_bool,
+    "predictive_skin": _parse_bool,
     "pallas_interpret": _parse_bool,
     "nb_k_splits": _parse_opt_int,
     "tp_group": _parse_opt_int,
@@ -492,6 +571,7 @@ _FIELD_PARSERS: dict[str, Any] = {
     "deterministic_forces": _parse_bool,
     "disable_pme_stream": _parse_bool,
     "device_index": _parse_opt_str,
+    "cutoff_elec_angstrom": _parse_opt_float,
     "pme_grid_spacing": _parse_opt_float,
     "pme_order": _parse_int,
     "ewald_error_tolerance": _parse_float,
@@ -533,6 +613,10 @@ _CANONICAL_NAMES: dict[str, str] = {
     "nonbonded_engine": "NonbondedEngine",
     "use_pallas": "UsePallas",
     "use_pallas_pme": "UsePallasPME",
+    "backend": "Backend",
+    "accumulator_mode": "AccumulatorMode",
+    "split_coulomb_only_tiles": "SplitCoulombOnlyTiles",
+    "predictive_skin": "PredictiveSkin",
     "pallas_interpret": "PallasInterpret",
     "nb_k_splits": "NbKSplits",
     "tp_group": "TpGroup",
@@ -540,6 +624,7 @@ _CANONICAL_NAMES: dict[str, str] = {
     "deterministic_forces": "DeterministicForces",
     "disable_pme_stream": "DisablePmeStream",
     "device_index": "DeviceIndex",
+    "cutoff_elec_angstrom": "CutoffElecAngstrom",
     "pme_grid_spacing": "PmeGridSpacing",
     "pme_order": "PmeOrder",
     "ewald_error_tolerance": "EwaldErrorTolerance",
@@ -603,6 +688,11 @@ _EXTRA_ALIASES: dict[str, str] = {
     "neighborlistupdateevery": "nl_update_every",
     "nlupdateevery": "nl_update_every",
     "updateevery": "nl_update_every",
+    "cutoffelecangstrom": "cutoff_elec_angstrom",
+    "cutoffelec": "cutoff_elec_angstrom",
+    "splitcoulombonlytiles": "split_coulomb_only_tiles",
+    "predictiveskin": "predictive_skin",
+    "accumulatormode": "accumulator_mode",
     "pmegridspacing": "pme_grid_spacing",
     "gridspacing": "pme_grid_spacing",
     "pmeorder": "pme_order",

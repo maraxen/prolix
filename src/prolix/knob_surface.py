@@ -49,6 +49,8 @@ class NonbondedControls:
 
     nonbonded_method: str = "pme"
     cutoff_angstrom: float | None = None
+    cutoff_elec_angstrom: float | None = None
+    skin_angstrom: float | None = None
     switch_width_angstrom: float = 0.0
     ewald_error_tolerance: float = 5e-4
     pme_alpha: float | None = None
@@ -147,6 +149,10 @@ class PallasControls:
 
     use_pallas: bool | None = None
     use_pallas_pme: bool | None = None
+    backend: str = "auto"
+    accumulator_mode: str = "auto"
+    split_coulomb_only_tiles: bool = False
+    predictive_skin: bool = False
     gb_use_neighbor_list: bool = False
     precision: str = "single"
     nonbonded_engine: str = "auto"

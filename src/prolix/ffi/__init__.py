@@ -21,6 +21,7 @@ from prolix.ffi.nonbonded import (
     ffi_enabled,
     ffi_last_error,
     ffi_nonbonded_tile_pairs_fwd,
+    require_ffi_nonbonded,
 )
 from prolix.ffi.spme import (
     FFI_SPME_TARGET_NAME,
@@ -29,6 +30,7 @@ from prolix.ffi.spme import (
     ffi_spme_enabled,
     ffi_spme_fused_f32,
     ffi_spme_last_error,
+    require_ffi_spme,
 )
 
 __all__ = [
@@ -56,4 +58,6 @@ __all__ = [
     "ffi_spme_enabled",
     "ffi_spme_fused_f32",
     "ffi_spme_last_error",
+    "require_ffi_nonbonded",
+    "require_ffi_spme",
 ]

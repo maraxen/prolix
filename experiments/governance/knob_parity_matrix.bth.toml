@@ -1,5 +1,5 @@
 [experiment]
-hypothesis = "All 72 canonical KnobSurface leaf knobs and 16 vendor/reference schemas satisfy consumer-only U1 reachability, U5 superset parity, and runtime FieldAuditProxy consumption with zero silent drops, while a synthetic mutated-knob drop negative control is reliably detected."
+hypothesis = "All 99 canonical KnobSurface leaf knobs and 16 vendor/reference schemas satisfy consumer-only U1 reachability, U5 superset parity, and runtime FieldAuditProxy consumption with zero silent drops, while a synthetic mutated-knob drop negative control is reliably detected."
 stage_name = "validation"
 novel = true
 claim_discriminates = ["H_zero_silent_drop", "H_null_silent_drop"]

@@ -148,19 +148,63 @@ def can_use_ffi_spme(
     dtype: Any = jnp.float32,
     is_triclinic: bool = False,
     order: int = 4,
+    backend: str = "auto",
 ) -> bool:
     """Return True when SPME FFI dispatch is enabled, available, and supports the requested mode."""
-    if interpret or in_export or _in_export_context():
+    if backend in ("pallas", "jax"):
         return False
-    if jnp.dtype(dtype) != jnp.float32:
+    if backend not in ("auto", "cuda_ffi"):
+        raise ValueError(f"Unsupported FFI backend value: {backend!r}")
+    if (
+        interpret
+        or in_export
+        or _in_export_context()
+        or jnp.dtype(dtype) != jnp.float32
+        or is_triclinic
+        or int(order) not in (3, 4)
+    ):
         return False
-    if is_triclinic:
-        return False
-    if int(order) not in (3, 4):
-        return False
-    if not ffi_spme_enabled():
+    if backend == "auto" and not ffi_spme_enabled():
         return False
     return ffi_spme_available()
+
+
+def require_ffi_spme(
+    *,
+    interpret: bool = False,
+    in_export: bool = False,
+    dtype: Any = jnp.float32,
+    is_triclinic: bool = False,
+    order: int = 4,
+) -> None:
+    """Validate preconditions and runtime availability for pinned ``backend='cuda_ffi'`` SPME dispatch."""
+    reasons: list[str] = []
+    if interpret:
+        reasons.append("pallas_interpret=True")
+    if in_export or _in_export_context():
+        reasons.append("StableHLO export_context()")
+    if jnp.dtype(dtype) != jnp.float32:
+        reasons.append(f"force_dtype={jnp.dtype(dtype)} (expected float32)")
+    if is_triclinic:
+        reasons.append("is_triclinic=True")
+    if int(order) not in (3, 4):
+        reasons.append(f"pme_order={int(order)} (expected 3 or 4)")
+    if reasons:
+        raise ValueError(
+            "backend='cuda_ffi' cannot run SPME for configuration: " + ", ".join(reasons)
+        )
+    if sys.platform != "linux":
+        raise RuntimeError(f"backend='cuda_ffi' requires Linux, got platform={sys.platform!r}")
+    try:
+        dev_backend = jax.default_backend()
+    except Exception as exc:
+        raise RuntimeError(f"backend='cuda_ffi' failed querying JAX backend: {exc}") from exc
+    if dev_backend != "gpu":
+        raise RuntimeError(f"backend='cuda_ffi' requires a GPU backend, got {dev_backend!r}")
+    if not _ensure_spme_ffi_registered():
+        raise RuntimeError(
+            f"backend='cuda_ffi' requested, but SPME FFI shared library failed to load: {ffi_spme_last_error()}"
+        )
 
 
 def ffi_spme_fused_f32(  # noqa: PLR0913

@@ -1222,7 +1222,13 @@ def lower_knob_surface(
             f"Invalid lj_combining_rule: {raw_combining!r}. Allowed: 'lorentz_berthelot', 'geometric'."
         )
     raw_cutoff = getattr(nonbonded, "cutoff_angstrom", None)
-    eff_cutoff_alpha = 9.0 if raw_cutoff is None else float(raw_cutoff)
+    raw_cutoff_elec = getattr(nonbonded, "cutoff_elec_angstrom", None)
+    raw_skin = getattr(nonbonded, "skin_angstrom", None)
+    eff_cutoff_alpha = (
+        float(raw_cutoff_elec)
+        if raw_cutoff_elec is not None
+        else (9.0 if raw_cutoff is None else float(raw_cutoff))
+    )
     eff_ewald_tol = float(getattr(nonbonded, "ewald_error_tolerance", 5e-4))
     raw_pme_alpha = getattr(nonbonded, "pme_alpha", None)
     eff_pme_alpha = (
@@ -1231,6 +1237,10 @@ def lower_knob_surface(
         else float(raw_pme_alpha)
     )
     raw_nl_update_every = getattr(pallas, "nl_update_every", None)
+    backend = str(getattr(pallas, "backend", "auto"))
+    accumulator_mode = str(getattr(pallas, "accumulator_mode", "auto"))
+    split_coulomb_only_tiles = bool(getattr(pallas, "split_coulomb_only_tiles", False))
+    predictive_skin = bool(getattr(pallas, "predictive_skin", False))
     use_lj_pme_val = bool(getattr(nonbonded, "use_lj_pme", False))
     raw_nb_method = str(getattr(nonbonded, "nonbonded_method", "pme"))
     raw_disp_corr = bool(getattr(nonbonded, "dispersion_correction", True))
@@ -1265,6 +1275,8 @@ def lower_knob_surface(
         "nonbonded_method": eff_nb_method,
         "engine": resolved_engine,
         "cutoff_angstrom": None if raw_cutoff is None else float(raw_cutoff),
+        "cutoff_elec_angstrom": None if raw_cutoff_elec is None else float(raw_cutoff_elec),
+        "skin_angstrom": None if raw_skin is None else float(raw_skin),
         "switch_width_angstrom": 0.0 if is_lj_pme_out else eff_switch_width,
         "ewald_error_tolerance": eff_ewald_tol,
         "pme_alpha": eff_pme_alpha,
@@ -1363,4 +1375,8 @@ def lower_knob_surface(
         "nl_update_every": (
             int(raw_nl_update_every) if raw_nl_update_every is not None else None
         ),
+        "backend": backend,
+        "accumulator_mode": accumulator_mode,
+        "split_coulomb_only_tiles": split_coulomb_only_tiles,
+        "predictive_skin": predictive_skin,
     }

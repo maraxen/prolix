@@ -27,6 +27,8 @@ from openmm import app
 import prolix.api.ensemble_plan as _ensemble_plan_mod
 from prolix.knob_surface import (
     BarostatControls,
+    ConstraintControls,
+    ImplicitSolventControls,
     KnobSurface,
     NonbondedControls,
     PallasControls,
@@ -70,6 +72,7 @@ from prolix.openmm.units import (
 )
 from prolix.physics.constraints import ConstraintAlgorithm, make_constraint
 from prolix.physics.lj_pme import resolve_ljpme_parameters
+from prolix.physics.settle import validate_precision_accumulator_mode
 from prolix.types.bundles import (
     ANGLE_BUCKETS,
     ATOM_BUCKETS,
@@ -581,11 +584,11 @@ class ProlixSimulation(app.Simulation):
                     ctx._converted_system.solute_dielectric,
                     ctx._nonbonded_engine,
                     ctx._converted_system.pme_grid_dims,
-                    use_pallas=bool(ctx._config.use_pallas),
+                    use_pallas=ctx._use_pallas,
                     pallas_interpret=ctx._config.pallas_interpret,
                     lj_switch_width=ctx._converted_system.lj_switch_width,
                     neighbor_idx=getattr(ctx, "_neighbor_idx", None),
-                    use_pallas_pme=bool(ctx._config.use_pallas_pme),
+                    use_pallas_pme=ctx._use_pallas_pme,
                     custom_nonbonded_chunk_size=ctx._config.custom_nonbonded_chunk_size,
                     tile_pair_nl=ctx._tile_pair_nl,
                     gbsa_tile_list=ctx._gbsa_tile_list,
@@ -1052,13 +1055,13 @@ class ProlixSimulation(app.Simulation):
                 solute_dielectric=ctx._converted_system.solute_dielectric,
                 nonbonded_engine=ctx._nonbonded_engine,
                 pme_grid_dims=ctx._converted_system.pme_grid_dims,
-                use_pallas=bool(ctx._config.use_pallas),
+                use_pallas=ctx._use_pallas,
                 pallas_interpret=ctx._config.pallas_interpret,
                 lj_switch_width=ctx._converted_system.lj_switch_width,
                 neighbor_idx=getattr(ctx, "_neighbor_idx", None),
                 tile_pair_nl=getattr(ctx, "_tile_pair_nl", None),
                 gbsa_tile_list=getattr(ctx, "_gbsa_tile_list", None),
-                use_pallas_pme=bool(ctx._config.use_pallas_pme),
+                use_pallas_pme=ctx._use_pallas_pme,
                 custom_nonbonded_chunk_size=ctx._config.custom_nonbonded_chunk_size,
                 is_triclinic=ctx._is_triclinic,
                 gb_use_neighbor_list=ctx._gb_use_neighbor_list,
@@ -1152,13 +1155,13 @@ class ProlixSimulation(app.Simulation):
                 solute_dielectric=ctx._converted_system.solute_dielectric,
                 nonbonded_engine=ctx._nonbonded_engine,
                 pme_grid_dims=ctx._converted_system.pme_grid_dims,
-                use_pallas=bool(ctx._config.use_pallas),
+                use_pallas=ctx._use_pallas,
                 pallas_interpret=ctx._config.pallas_interpret,
                 lj_switch_width=ctx._converted_system.lj_switch_width,
                 neighbor_idx=getattr(ctx, "_neighbor_idx", None),
                 tile_pair_nl=getattr(ctx, "_tile_pair_nl", None),
                 gbsa_tile_list=getattr(ctx, "_gbsa_tile_list", None),
-                use_pallas_pme=bool(ctx._config.use_pallas_pme),
+                use_pallas_pme=ctx._use_pallas_pme,
                 custom_nonbonded_chunk_size=ctx._config.custom_nonbonded_chunk_size,
                 is_triclinic=ctx._is_triclinic,
                 gb_use_neighbor_list=ctx._gb_use_neighbor_list,
@@ -2291,6 +2294,9 @@ class ProlixBatchSimulation:
             self.config = ProlixOpenMMConfig()
 
         self._dtype = jnp.float64 if self.config.precision == "double" else jnp.float32
+        validate_precision_accumulator_mode(
+            self.config.precision, self.config.accumulator_mode
+        )
         self.currentStep: int = 0
         self._seed: int = int(self.config.deterministic_seed)
 
@@ -2524,6 +2530,75 @@ class ProlixBatchSimulation:
 
         self._boxes_match: bool = self._compute_boxes_match()
 
+        if self.config.cutoff_elec_angstrom is not None:
+            c_elec = float(self.config.cutoff_elec_angstrom)
+            for cs in self._converted_systems:
+                if cs.has_nonbonded and math.isfinite(float(cs.nonbonded_cutoff)):
+                    if c_elec > float(cs.nonbonded_cutoff):
+                        raise ValueError(
+                            f"cutoff_elec_angstrom ({c_elec} A) must be <= nonbonded_cutoff ({cs.nonbonded_cutoff} A)."
+                        )
+                    if c_elec < float(cs.nonbonded_cutoff) and str(cs.nonbonded_method).lower() not in (
+                        "pme",
+                        "spme",
+                        "prolate_pme",
+                        "prolate",
+                        "lj_pme",
+                        "ljpme",
+                        "bcc",
+                    ):
+                        raise ValueError(
+                            "Decoupled cutoff_elec_angstrom < cutoff_lj requires split electrostatics, "
+                            f"got nonbonded_method={cs.nonbonded_method!r}."
+                        )
+
+        if self.config.backend == "cuda_ffi":
+            if (
+                self.config.execution_mode == "trajectory"
+                or self.config.precision == "double"
+                or self.config.accumulator_mode == "fltflt"
+                or self.config.deterministic_forces
+                or bool(self.config.use_lj_pme)
+                or self.config.use_pallas is False
+                or any(not cs.has_pbc or cs.has_implicit_solvent for cs in self._converted_systems)
+            ):
+                raise ValueError(
+                    "backend='cuda_ffi' requires periodic explicit-solvent single/mixed inference without trajectory/fltflt/deterministic_forces/use_lj_pme."
+                )
+        elif self.config.backend == "pallas" and (
+            self.config.precision == "double" or self.config.use_pallas is False
+        ):
+            raise ValueError(
+                "backend='pallas' is incompatible with precision='double' or use_pallas=False."
+            )
+        elif self.config.backend == "jax" and (
+            self.config.use_pallas is True
+            or self.config.use_pallas_pme is True
+            or self.config.nonbonded_engine in ("morton_tile_pairs", "gbsa_tile", "ragged_tile_pairs")
+        ):
+            raise ValueError(
+                "backend='jax' cannot be combined with Pallas flags or tile-pair engines."
+            )
+
+        if self.config.nonbonded_engine == "morton_tile_pairs" and (
+            self.config.precision == "double"
+            or any(
+                cs.has_implicit_solvent or not cs.has_pbc or not math.isfinite(float(cs.nonbonded_cutoff))
+                for cs in self._converted_systems
+            )
+        ):
+            raise ValueError(
+                "nonbonded_engine='morton_tile_pairs' requires periodic explicit-solvent systems and single/mixed precision."
+            )
+        if self.config.nonbonded_engine == "gbsa_tile" and (
+            self.config.precision == "double"
+            or self.config.backend == "cuda_ffi"
+            or any(cs.has_pbc or not cs.has_implicit_solvent for cs in self._converted_systems)
+        ):
+            raise ValueError(
+                "nonbonded_engine='gbsa_tile' requires non-periodic OBC2 implicit-solvent systems, non-FFI backend, and single/mixed precision."
+            )
+
         self._contexts: list[ProlixContext] | None = None
         self.plan: Any = None
         if needs_context_fallback:
@@ -2572,29 +2647,52 @@ class ProlixBatchSimulation:
         periodic = all(b.shape_spec.has_pbc for b in self._bundles)
         implicit = any(b.shape_spec.has_implicit_solvent for b in self._bundles)
         any_triclinic = any(cs.is_triclinic for cs in self._converted_systems)
+        backend_l = str(self.config.backend)
         need_morton = bool(
-            periodic
+            backend_l != "jax"
+            and periodic
             and not implicit
             and (
                 self._pressure_atm is not None
                 or self._is_reaction_field
                 or self.config.precision == "mixed"
                 or any_triclinic
+                or backend_l == "cuda_ffi"
             )
             and self.config.nonbonded_engine in ("auto", "morton_tile_pairs")
         )
         eff_engine = "morton_tile_pairs" if need_morton else self.config.nonbonded_engine
-        eff_pallas = bool(
-            self.config.use_pallas
-            or eff_engine == "morton_tile_pairs"
-            or (
-                periodic
-                and not implicit
-                and eff_engine == "auto"
-                and jax.default_backend() != "cpu"
+        if backend_l == "jax":
+            eff_pallas = False
+            eff_pallas_pme = False
+        elif backend_l in ("cuda_ffi", "pallas"):
+            eff_pallas = True
+            eff_pallas_pme = (
+                True
+                if self.config.use_pallas_pme is None
+                else bool(self.config.use_pallas_pme)
             )
-        )
-        eff_pallas_pme = bool(self.config.use_pallas_pme or eff_pallas)
+        else:
+            auto_pallas = bool(
+                eff_engine in ("morton_tile_pairs", "gbsa_tile", "ragged_tile_pairs")
+                or (
+                    periodic
+                    and not implicit
+                    and eff_engine == "auto"
+                    and jax.default_backend() != "cpu"
+                    and self.config.precision in ("single", "mixed")
+                )
+            )
+            eff_pallas = (
+                bool(self.config.use_pallas)
+                if self.config.use_pallas is not None
+                else auto_pallas
+            )
+            eff_pallas_pme = (
+                bool(self.config.use_pallas_pme)
+                if self.config.use_pallas_pme is not None
+                else eff_pallas
+            )
         return eff_engine, eff_pallas, eff_pallas_pme
 
     def _effective_cmm_frequency(self, replica_idx: int = 0) -> int:
@@ -2629,11 +2727,13 @@ class ProlixBatchSimulation:
             cutoff_angstrom=(
                 float(cs0.nonbonded_cutoff)
                 if math.isfinite(float(cs0.nonbonded_cutoff))
-                else 9.0
+                else None
             ),
+            cutoff_elec_angstrom=self.config.cutoff_elec_angstrom,
+            skin_angstrom=float(self.config.nl_skin),
             switch_width_angstrom=float(cs0.lj_switch_width),
             ewald_error_tolerance=float(ewald_tol),
-            pme_alpha=float(eff_alpha) if eff_alpha is not None else 0.0,
+            pme_alpha=float(eff_alpha) if eff_alpha is not None else None,
             pme_grid_dims=cs0.pme_grid_dims,
             pme_order=int(self.config.pme_order),
             dispersion_correction=use_disp,
@@ -2641,18 +2741,56 @@ class ProlixBatchSimulation:
             lj_combining_rule=str(cs0.lj_combining_rule),
             exceptions_use_pbc=bool(cs0.exceptions_use_pbc),
             dispersion_follows_parameters=bool(cs0.dispersion_follows_parameters),
+            use_lj_pme=bool(
+                self.config.use_lj_pme
+                or str(cs0.nonbonded_method).lower() in ("lj_pme", "ljpme")
+            ),
         )
         baro_ctrl = BarostatControls(
             pressure_atm=self._pressure_atm,
             barostat_method="mc",
             barostat_interval=int(self._barostat_interval or 25),
         )
+        ig_scheme = str(self.config.integrator_scheme)
         thermo_ctrl = ThermostatControls(
+            integrator_method=(
+                "settle_langevin"
+                if ig_scheme in ("auto", "baoab", "langevin")
+                else ig_scheme
+            ),
+            temperature_k=float(self._temperature_k),
+            gamma_inv_ps=float(self._gamma_ps),
+            timestep_fs=float(self._dt_fs),
+            seed=int(self._seed),
             cmm_frequency=self._effective_cmm_frequency(replica_idx),
+        )
+        cons_ctrl = ConstraintControls(
+            constraint_mode=(
+                "none" if self.config.solute_constraint_mode == "none" else "hbonds"
+            ),
+            rigid_water=(self.config.water_constraint_mode == "settle"),
+            shake_tolerance=float(self.config.constraint_tolerance),
+            rattle_tolerance=float(self.config.constraint_tolerance),
+            max_shake_iterations=int(self.config.shake_iterations),
+            virtual_site_mode=str(self.config.virtual_site_mode),
+        )
+        imp_ctrl = (
+            ImplicitSolventControls(
+                solvent_model="obc2",
+                solvent_dielectric=float(cs0.solvent_dielectric),
+                solute_dielectric=float(cs0.solute_dielectric),
+                surface_tension_kcal_mol_a2=float(cs0.gbsa_surface_tension),
+            )
+            if cs0.has_implicit_solvent
+            else ImplicitSolventControls()
         )
         pallas_ctrl = PallasControls(
             use_pallas=eff_pallas,
             use_pallas_pme=eff_pallas_pme,
+            backend=str(self.config.backend),
+            accumulator_mode=str(self.config.accumulator_mode),
+            split_coulomb_only_tiles=bool(self.config.split_coulomb_only_tiles),
+            predictive_skin=bool(self.config.predictive_skin),
             gb_use_neighbor_list=bool(self.config.gb_use_neighbor_list),
             precision=str(self.config.precision),
             nonbonded_engine=eff_engine,
@@ -2660,6 +2798,7 @@ class ProlixBatchSimulation:
             nb_k_splits=self.config.nb_k_splits,
             tp_group=self.config.tp_group,
             deterministic_forces=bool(self.config.deterministic_forces),
+            disable_pme_stream=bool(self.config.disable_pme_stream),
             execution_mode=str(self.config.execution_mode),
             use_size_buckets=bool(self.config.use_size_buckets),
             nl_update_every=self.config.nl_update_every,
@@ -2667,6 +2806,8 @@ class ProlixBatchSimulation:
         return KnobSurface(
             thermostat=thermo_ctrl,
             nonbonded=nb_ctrl,
+            implicit_solvent=imp_ctrl,
+            constraints=cons_ctrl,
             barostat=baro_ctrl,
             pallas=pallas_ctrl,
         )
@@ -2698,6 +2839,8 @@ class ProlixBatchSimulation:
             use_pallas_pme=eff_pallas_pme,
             nonbonded_engine=eff_engine,
             precision=self.config.precision,
+            backend=self.config.backend,
+            accumulator_mode=self.config.accumulator_mode,
             nb_k_splits=self.config.nb_k_splits,
             tp_group=self.config.tp_group,
             cmm_frequency=cmm_freq,
@@ -3050,6 +3193,8 @@ class ProlixBatchSimulation:
                         use_pallas_pme=eff_pallas_pme,
                         nonbonded_engine=eff_engine,
                         precision=self.config.precision,
+                        backend=self.config.backend,
+                        accumulator_mode=self.config.accumulator_mode,
                         nb_k_splits=self.config.nb_k_splits,
                         tp_group=self.config.tp_group,
                         cmm_frequency=self._effective_cmm_frequency(i),
@@ -3082,6 +3227,8 @@ class ProlixBatchSimulation:
                     nl_update_every=self.config.nl_update_every,
                     use_flash_forces=False,
                     nonbonded_engine=eff_engine,
+                    backend=self.config.backend,
+                    accumulator_mode=self.config.accumulator_mode,
                     use_pallas=eff_pallas,
                     use_pallas_pme=eff_pallas_pme,
                     **extra_kw_i,
@@ -3102,11 +3249,18 @@ class ProlixBatchSimulation:
                     nl_update_every=self.config.nl_update_every,
                     use_flash_forces=use_flash,
                     nonbonded_engine=eff_engine,
+                    backend=self.config.backend,
+                    accumulator_mode=self.config.accumulator_mode,
                     use_pallas=eff_pallas,
                     use_pallas_pme=eff_pallas_pme,
                     **extra_run_kw,
                 )
             except ValueError:
+                if (
+                    self.config.nonbonded_engine != "auto"
+                    or self.config.backend != "auto"
+                ):
+                    raise
                 trajs = self.plan.run(
                     steps,
                     dt=self._dt_fs,
@@ -3119,6 +3273,8 @@ class ProlixBatchSimulation:
                     use_neighbor_list=False,
                     nl_update_every=self.config.nl_update_every,
                     use_flash_forces=bool(periodic and not implicit),
+                    backend=self.config.backend,
+                    accumulator_mode=self.config.accumulator_mode,
                     use_pallas=eff_pallas,
                     use_pallas_pme=eff_pallas_pme,
                     **extra_run_kw,
@@ -3503,13 +3659,13 @@ class ProlixBatchSimulation:
                     solute_dielectric=_ctx._converted_system.solute_dielectric,
                     nonbonded_engine=_ctx._nonbonded_engine,
                     pme_grid_dims=_ctx._converted_system.pme_grid_dims,
-                    use_pallas=bool(_ctx._config.use_pallas),
+                    use_pallas=_ctx._use_pallas,
                     pallas_interpret=_ctx._config.pallas_interpret,
                     lj_switch_width=_ctx._converted_system.lj_switch_width,
                     neighbor_idx=getattr(_ctx, "_neighbor_idx", None),
                     tile_pair_nl=getattr(_ctx, "_tile_pair_nl", None),
                     gbsa_tile_list=getattr(_ctx, "_gbsa_tile_list", None),
-                    use_pallas_pme=bool(_ctx._config.use_pallas_pme),
+                    use_pallas_pme=_ctx._use_pallas_pme,
                     custom_nonbonded_chunk_size=_ctx._config.custom_nonbonded_chunk_size,
                     is_triclinic=_ctx._is_triclinic,
                     gb_use_neighbor_list=_ctx._gb_use_neighbor_list,
@@ -4559,10 +4715,10 @@ class ProlixBatchSimulation:
                             else "dense"
                         ),
                         pme_grid_dims=cs.pme_grid_dims,
-                        use_pallas=bool(self.config.use_pallas),
+                        use_pallas=self._effective_plan_engine_and_pallas()[1],
                         pallas_interpret=self.config.pallas_interpret,
                         lj_switch_width=cs.lj_switch_width,
-                        use_pallas_pme=bool(self.config.use_pallas_pme),
+                        use_pallas_pme=self._effective_plan_engine_and_pallas()[2],
                         custom_nonbonded_chunk_size=self.config.custom_nonbonded_chunk_size,
                         is_triclinic=cs.is_triclinic,
                         mixed_precision=self.config.precision == "mixed",
@@ -5219,10 +5375,10 @@ class ProlixBatchSimulation:
                     else "dense"
                 ),
                 pme_grid_dims=cs.pme_grid_dims,
-                use_pallas=bool(self.config.use_pallas),
+                use_pallas=self._effective_plan_engine_and_pallas()[1],
                 pallas_interpret=self.config.pallas_interpret,
                 lj_switch_width=cs.lj_switch_width,
-                use_pallas_pme=bool(self.config.use_pallas_pme),
+                use_pallas_pme=self._effective_plan_engine_and_pallas()[2],
                 custom_nonbonded_chunk_size=self.config.custom_nonbonded_chunk_size,
                 is_triclinic=cs.is_triclinic,
                 mixed_precision=self.config.precision == "mixed",
