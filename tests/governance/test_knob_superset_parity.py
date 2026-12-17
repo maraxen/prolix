@@ -39,6 +39,7 @@ from prolix.governance import (  # noqa: E402
     PENDING_EPIC_KNOBS,
     PENDING_EPIC_KNOBS_BY_ITEM,
     SUPERSET_ALIAS_MAP,
+    UNIMPLEMENTED_FAIL_CLOSED_KNOBS,
     adapt_model_to_dataclass,
     check_prolix_reachability,
     check_reachability,
@@ -359,10 +360,14 @@ def test_u1_consumer_only_reachability() -> None:
         f"{scanned_names & DEFAULT_EXCLUDED_DECLARATION_MODULES}"
     )
 
-    unaccounted = set(result.unread_fields) - PENDING_EPIC_KNOBS
+    unaccounted = (
+        set(result.unread_fields)
+        - PENDING_EPIC_KNOBS
+        - UNIMPLEMENTED_FAIL_CLOSED_KNOBS
+    )
     assert unaccounted <= DOCUMENTED_INERT_KNOBS, (
-        f"Untracked unread knobs outside PENDING_EPIC_KNOBS and DOCUMENTED_INERT_KNOBS: "
-        f"{sorted(unaccounted - DOCUMENTED_INERT_KNOBS)}"
+        f"Untracked unread knobs outside PENDING_EPIC_KNOBS, UNIMPLEMENTED_FAIL_CLOSED_KNOBS, "
+        f"and DOCUMENTED_INERT_KNOBS: {sorted(unaccounted - DOCUMENTED_INERT_KNOBS)}"
     )
     assert result.passed
 
@@ -400,8 +405,38 @@ def test_u1_consumer_only_reachability() -> None:
     )
 
 
+def test_alias_map_hygiene_nc_kb_5() -> None:
+    """NC-KB-5: Reject collapsed, wrong-unit, or inverted SUPERSET_ALIAS_MAP entries."""
+    banned_entries = {
+        "switching_distance": "switch_width_angstrom",
+        "switching_distance_nm": "switch_width_angstrom",
+        "switch_distance_angstrom": "switch_width_angstrom",
+        "use_switching_function": "switch_width_angstrom",
+        "skin": "cutoff_angstrom",
+        "nl_skin": "cutoff_angstrom",
+        "k_bond": "r_oh_angstrom",
+        "k_angle": "r_hh_angstrom",
+        "theta_HOH": "r_hh_angstrom",
+        "charge_O": "coulomb_constant",
+        "charge_H": "coulomb_constant",
+        "sigma_O": "cutoff_angstrom",
+        "epsilon_O": "cutoff_angstrom",
+        "remove_cm_motion": "constraint_mode",
+        "remove_linear_com_momentum": "constraint_mode",
+        "use_cpu_pme": "use_pallas_pme",
+        "UseCpuPme": "use_pallas_pme",
+        "use_blocking_sync": "deterministic_forces",
+        "UseBlockingSync": "deterministic_forces",
+    }
+    for alias, bad_target in banned_entries.items():
+        assert SUPERSET_ALIAS_MAP.get(alias) != bad_target, (
+            f"NC-KB-5 regression: banned collapsed/inverted alias {alias!r} -> {bad_target!r} present"
+        )
+
+
 if __name__ == "__main__":
     test_knob_surface_structure_and_flat_roundtrip()
+    test_alias_map_hygiene_nc_kb_5()
     test_knob_surface_zero_cycle_leaf_import_purity()
     test_pydantic_base_model_adapter()
     test_u5_superset_parity_across_all_reference_schemas()

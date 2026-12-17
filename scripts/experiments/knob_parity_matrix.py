@@ -1,9 +1,9 @@
 r"""Tier 3 (#6194 / FR-3): Bathos Knob-Parity Coverage Matrix & Synthetic Negative Control.
 
 Evaluates:
-1. Consumer-only static AST reachability (U1) across all 92 canonical ``KnobSurface``
+1. Consumer-only static AST reachability (U1) across all 99 canonical ``KnobSurface``
    leaf fields, ``NonbondedConfig``, and ``NeighborListConfig``, asserting
-   ``set(unread_fields) - DOCUMENTED_INERT_KNOBS == set()`` and
+   ``set(unread_fields) - DOCUMENTED_INERT_KNOBS - UNIMPLEMENTED_FAIL_CLOSED_KNOBS == set()`` and
    ``PENDING_EPIC_KNOBS == frozenset()``.
 2. Vendor/reference schema superset parity (U5) across all 16 reference config
    schemas (OpenMM, kUPS, ``naurmalade``, and Prolix).
@@ -45,6 +45,7 @@ from prolix.governance import (  # noqa: E402
     DOCUMENTED_INERT_KNOBS,
     PENDING_EPIC_KNOBS,
     SUPERSET_ALIAS_MAP,
+    UNIMPLEMENTED_FAIL_CLOSED_KNOBS,
     check_prolix_reachability,
     check_superset,
     get_reference_config_schemas,
@@ -273,7 +274,10 @@ def evaluate_knob_parity_matrix(*, inject_drop: bool = False) -> dict[str, Any]:
     # 1. Static U1 consumer-only reachability
     u1_res = check_prolix_reachability(_REPO_ROOT)
     unaccounted_u1 = (
-        set(u1_res.unread_fields) - PENDING_EPIC_KNOBS - DOCUMENTED_INERT_KNOBS
+        set(u1_res.unread_fields)
+        - PENDING_EPIC_KNOBS
+        - DOCUMENTED_INERT_KNOBS
+        - UNIMPLEMENTED_FAIL_CLOSED_KNOBS
     )
 
     # 2. Static U5 vendor/schema superset parity across all 16 reference schemas

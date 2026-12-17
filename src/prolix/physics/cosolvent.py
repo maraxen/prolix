@@ -628,3 +628,60 @@ def cosolvent_repulsive_energy(
     mult = jnp.asarray(1.0 if deduplicate_interaction_groups else 2.0, dtype=r.dtype)
     # 0.5 accounts for symmetric (i, j) and (j, i) matrix sum over unordered pairs
     return jnp.asarray(0.5, dtype=r.dtype) * mult * jnp.sum(e_pair)
+
+
+def place_cosolvents_from_knob_surface(
+    protein_positions: Array,
+    box: Array,
+    surface: object,
+    *,
+    post_placement_clash_angstrom: float = 1.8,
+    protein_volume_angstrom3: float = 0.0,
+    seed: int = 0,
+) -> CosolventPlacementResult:
+    """Place multi-component cosolvents configured by ``KnobSurface.cosolvent``."""
+    cosolv = getattr(surface, "cosolvent", surface)
+    raw_entries = tuple(getattr(cosolv, "cosolvent_entries", ()))
+    eps = float(getattr(cosolv, "repulsive_eps_kcal", 0.01))
+    r0 = float(getattr(cosolv, "repulsive_r0_angstrom", 10.0))
+    rcut = float(getattr(cosolv, "repulsive_cutoff_angstrom", 9.0))
+    specs: list[CosolventSpeciesSpec] = []
+    for entry in raw_entries:
+        if isinstance(entry, CosolventSpeciesSpec):
+            specs.append(entry)
+        elif isinstance(entry, dict):
+            specs.append(
+                CosolventSpeciesSpec(
+                    name=str(entry.get("resname") or entry.get("name") or "COS"),
+                    smiles=str(entry.get("smiles", "")),
+                    concentration_molar=float(entry.get("concentration_molar", 0.0)),
+                    copies=entry.get("copies"),
+                    repulsive_eps_kcal=eps,
+                    repulsive_r0_angstrom=r0,
+                    repulsive_cutoff_angstrom=rcut,
+                )
+            )
+        else:
+            specs.append(
+                CosolventSpeciesSpec(
+                    name=str(getattr(entry, "resname", None) or getattr(entry, "name", "COS")),
+                    smiles=str(getattr(entry, "smiles", "")),
+                    concentration_molar=float(getattr(entry, "concentration_molar", 0.0)),
+                    copies=getattr(entry, "copies", None),
+                    repulsive_eps_kcal=eps,
+                    repulsive_r0_angstrom=r0,
+                    repulsive_cutoff_angstrom=rcut,
+                )
+            )
+    return place_cosolvents_halton(
+        protein_positions,
+        box,
+        specs,
+        protein_radius_angstrom=float(getattr(cosolv, "protein_radius_angstrom", 5.5)),
+        cosolvent_placement_radius_angstrom=float(
+            getattr(cosolv, "cosolvent_placement_radius_angstrom", 2.5)
+        ),
+        post_placement_clash_angstrom=post_placement_clash_angstrom,
+        protein_volume_angstrom3=protein_volume_angstrom3,
+        seed=seed,
+    )

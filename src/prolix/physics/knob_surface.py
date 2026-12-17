@@ -6,6 +6,7 @@ from prolix.governance.pending_knobs import (
     DOCUMENTED_INERT_KNOBS,
     PENDING_EPIC_KNOBS,
     PENDING_EPIC_KNOBS_BY_ITEM,
+    UNIMPLEMENTED_FAIL_CLOSED_KNOBS,
 )
 from prolix.knob_surface import (
      SUB_SURFACE_TYPES,
@@ -38,4 +39,5 @@ __all__ = [
     "SUB_SURFACE_TYPES",
     "SoftcoreRestraintControls",
     "ThermostatControls",
+    "UNIMPLEMENTED_FAIL_CLOSED_KNOBS",
 ]

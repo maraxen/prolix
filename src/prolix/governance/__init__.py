@@ -6,6 +6,7 @@ from prolix.governance.pending_knobs import (
     DOCUMENTED_INERT_KNOBS,
     PENDING_EPIC_KNOBS,
     PENDING_EPIC_KNOBS_BY_ITEM,
+    UNIMPLEMENTED_FAIL_CLOSED_KNOBS,
 )
 from prolix.governance.redsox_adapter import (
     DEFAULT_CONSUMER_PATHS,
@@ -38,6 +39,7 @@ __all__ = [
     "OpenMMSystemKnobsSchema",
     "PENDING_EPIC_KNOBS",
     "PENDING_EPIC_KNOBS_BY_ITEM",
+    "UNIMPLEMENTED_FAIL_CLOSED_KNOBS",
     "PMEParams",
     "ReachabilityResult",
     "SUPERSET_ALIAS_MAP",

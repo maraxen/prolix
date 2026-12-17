@@ -676,3 +676,87 @@ def compute_dihedral_restraint_energy(
     m = jnp.ones((idx.shape[0],), dtype=dtype) if mask is None else jnp.asarray(mask, dtype=dtype)
     diff = jnp.arctan2(jnp.sin(phi - phi0), jnp.cos(phi - phi0))
     return jnp.asarray(k_kcal_mol_rad2, dtype=dtype) * jnp.sum(m * diff * diff)
+
+
+def run_softcore_from_knob_surface(
+    energy_stage_fn: Callable[..., Array],
+    initial_positions: Array,
+    reference_positions: Array,
+    restraint_mask: Array | None,
+    displacement_fn: Callable[[Array, Array], Array],
+    surface: object,
+    *,
+    atom_names: Sequence[str] | None = None,
+    residue_names: Sequence[str] | None = None,
+    atom_mask: Array | None = None,
+) -> tuple[Array, list[dict[str, float]]]:
+    """Run staged Beutler soft-core minimization from ``KnobSurface.softcore_restraints``."""
+    softcore = getattr(surface, "softcore_restraints", surface)
+    per_stage_iters = int(getattr(softcore, "per_stage_max_iterations", 500))
+    soft_coul = bool(getattr(softcore, "soft_coulomb", False))
+    raw_schedule = tuple(getattr(softcore, "lambda_schedule", ()))
+    windows: tuple[SoftcoreWindow, ...]
+    if raw_schedule:
+        built: list[SoftcoreWindow] = []
+        for entry in raw_schedule:
+            if isinstance(entry, SoftcoreWindow):
+                built.append(entry)
+            elif isinstance(entry, dict):
+                built.append(
+                    SoftcoreWindow(
+                        lambda_lj=float(entry.get("lambda_lj", 1.0)),
+                        lambda_elec=float(entry.get("lambda_elec", 1.0 if soft_coul else 0.0)),
+                        restraint_scale=float(entry.get("restraint_scale", 1.0)),
+                        max_iterations=int(entry.get("max_iterations", per_stage_iters)),
+                    )
+                )
+            else:
+                lam = float(entry)
+                built.append(
+                    SoftcoreWindow(
+                        lambda_lj=lam,
+                        lambda_elec=lam if soft_coul else (1.0 if lam >= 1.0 else 0.0),
+                        restraint_scale=1.0,
+                        max_iterations=per_stage_iters,
+                    )
+                )
+        windows = tuple(built)
+    else:
+        windows = tuple(
+            SoftcoreWindow(
+                lambda_lj=w.lambda_lj,
+                lambda_elec=w.lambda_elec if not soft_coul else w.lambda_lj,
+                restraint_scale=w.restraint_scale,
+                max_iterations=per_stage_iters,
+            )
+            for w in DEFAULT_NAURMALADE_WINDOWS
+        )
+    sel = str(getattr(softcore, "restraint_selection", "none"))
+    eff_mask = restraint_mask
+    if (
+        eff_mask is None
+        and sel != "none"
+        and atom_names is not None
+    ):
+        eff_mask = select_restraint_mask(
+            atom_names,
+            residue_names,
+            selection=sel,
+            atom_mask=atom_mask,
+        )
+    return run_staged_softcore_minimization(
+        energy_stage_fn,
+        initial_positions,
+        reference_positions,
+        eff_mask,
+        displacement_fn,
+        windows=windows,
+        softcore_alpha=float(getattr(softcore, "softcore_alpha", 0.5)),
+        softcore_exponent=int(getattr(softcore, "softcore_exponent", 2)),
+        soft_coulomb=soft_coul,
+        k_restraint_kcal_mol_a2=float(getattr(softcore, "restraint_k_kcal_mol_a2", 0.0)),
+        flat_bottom_radius_angstrom=float(
+            getattr(softcore, "flat_bottom_radius_angstrom", 0.0)
+        ),
+        max_grad_norm=float(getattr(softcore, "tolerance_kcal_mol_a", 2.390057)),
+    )

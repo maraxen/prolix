@@ -5,7 +5,7 @@ Prolix centralizes every simulation, thermostat, barostat, nonbonded, implicit-s
 Static governance checks in {mod}`prolix.governance.redsox_adapter` (`tests/test_redsox_openmm_knob_governance.py`) enforce two compile-time guarantees across every PR:
 
 - **U5 Superset Guarantee (`check_superset`)**: Every field declared on {class}`~prolix.openmm.ProlixOpenMMConfig`, `NonbondedConfig`, `NeighborListConfig`, and supported OpenMM `Platform`/`System`/`Integrator` properties resolves to a canonical `KnobSurface` leaf (directly or via `SUPERSET_ALIAS_MAP`) with **zero unmapped knobs**.
-- **U1 Consumer Reachability (`check_prolix_reachability`)**: Every non-inert leaf declared on `KnobSurface` is AST-verified to be read inside runtime execution modules (`src/prolix/physics/`, `src/prolix/api/`, `src/prolix/openmm/` excluding declaration-only `config.py`, `src/prolix/pallas_kernels.py`, `src/prolix/batched_energy.py`, and `src/prolix/batched_simulate.py`), preventing dead or silently ignored configuration flags (`PENDING_EPIC_KNOBS == frozenset()`).
+- **U1 Consumer Reachability (`check_prolix_reachability`)**: Every non-inert leaf declared on `KnobSurface` is AST-verified to be read inside runtime execution modules (`src/prolix/physics/`, `src/prolix/api/` excluding `knob_lowering.py`, `src/prolix/openmm/` excluding declaration-only `config.py`, `src/prolix/pallas_kernels.py`, `src/prolix/batched_energy.py`, and `src/prolix/batched_simulate.py`), preventing dead or silently ignored configuration flags (`PENDING_EPIC_KNOBS == frozenset()`; explicitly fail-closed unimplemented controls live in `UNIMPLEMENTED_FAIL_CLOSED_KNOBS`).
 
 ---
 
@@ -41,10 +41,12 @@ Static governance checks in {mod}`prolix.governance.redsox_adapter` (`tests/test
 | Field | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `nonbonded_method` | `str` | `"pme"` | `"pme"`, `"cutoff_periodic"`, `"cutoff_nonperiodic"`, `"no_cutoff"`, `"dsf"` |
-| `cutoff_angstrom` | `float` | `9.0` | Direct-space nonbonded cutoff (`Å`) |
-| `switch_width_angstrom` | `float` | `1.0` | Smooth LJ switching window width (`Å`; `0.0` disables switch) |
+| `cutoff_angstrom` | `float \| None` | `None` | Direct-space LJ / nonbonded cutoff (`Å`; `None` = inherit system/bundle default) |
+| `cutoff_elec_angstrom` | `float \| None` | `None` | Decoupled short-range electrostatics cutoff (`Å`; must be `<= cutoff_angstrom` when set) |
+| `skin_angstrom` | `float \| None` | `None` | Verlet / Morton neighbor-list buffer skin (`Å`; `None` = engine default) |
+| `switch_width_angstrom` | `float` | `0.0` | Smooth LJ switching window width (`Å`; `0.0` disables switch) |
 | `ewald_error_tolerance` | `float` | `5e-4` | Target relative force error determining Ewald $\alpha$ and SPME mesh |
-| `pme_alpha` | `float` | `0.34` | Ewald splitting parameter $\alpha$ (`Å⁻¹`) |
+| `pme_alpha` | `float \| None` | `None` | Ewald splitting parameter $\alpha$ (`Å⁻¹`; `None` = solved from cutoff and tolerance) |
 | `pme_grid_dims` | `tuple[int, int, int] \| None` | `None` | Explicit SPME mesh `(nx, ny, nz)` (`None` = auto smooth $2^a 3^b 5^c$) |
 | `dispersion_correction` | `bool` | `True` | Analytical isotropic long-range Lennard-Jones tail energy & virial |
 | `reaction_field_dielectric` | `float` | `78.3` | Solvent dielectric $\varepsilon_{\text{RF}}$ for `CutoffPeriodic` |
@@ -91,7 +93,11 @@ Static governance checks in {mod}`prolix.governance.redsox_adapter` (`tests/test
 | `use_pallas_pme` | `bool \| None` | `None` | Enable fused SRAM B-spline SPME spread/gather kernels |
 | `gb_use_neighbor_list` | `bool` | `False` | Cutoff neighbor-list mode for implicit solvent (`False` = exact symmetric $32 \times 32$ tiles) |
 | `precision` | `str` | `"single"` | `"single"`, `"mixed"`, or `"double"` |
-| `nonbonded_engine` | `str` | `"auto"` | `"auto"`, `"morton_tile_pairs"`, `"neighbor_list"`, `"gbsa_tile"`, `"flash"`, `"dense"` |
+| `nonbonded_engine` | `str` | `"auto"` | `"auto"`, `"morton_tile_pairs"`, `"ragged_tile_pairs"`, `"neighbor_list"`, `"gbsa_tile"`, `"flash"`, `"dense"` |
+| `backend` | `str` | `"auto"` | Kernel execution tier (`"auto"`, `"cuda_ffi"`, `"pallas"`, `"jax"`; fails closed when pinned) |
+| `accumulator_mode` | `str` | `"auto"` | Integrator internal precision (`"auto"`, `"f32"`, `"fltflt"`, `"f64"`) |
+| `split_coulomb_only_tiles` | `bool` | `False` | Partition Coulomb-only (`eps == 0`) tiles from full LJ+Coulomb tiles |
+| `predictive_skin` | `bool` | `False` | Adaptive displacement-margin predictive neighbor-list skin |
 | `pallas_interpret` | `bool` | `False` | Run Pallas kernels in CPU interpret mode for debugging |
 | `nb_k_splits` | `int \| None` | `None` | Cooperative split-K override (`None` = adaptive per-GPU SM count) |
 | `tp_group` | `int \| None` | `None` | Multi-tile CTA packing factor `1 \| 2 \| 4 \| 8` (`None` = adaptive) |
@@ -103,6 +109,7 @@ Static governance checks in {mod}`prolix.governance.redsox_adapter` (`tests/test
 | `max_steps_per_scan` | `int` | `1000` | Maximum device `lax.scan` chunk length |
 | `execution_mode` | `str` | `"inference"` | `"inference"` (`while_loop` carry) or `"trajectory"` (`scan` stack) |
 | `minimizer_backend` | `str` | `"lbfgs"` | `"lbfgs"`, `"fire"`, or `"openmm_cpu"` |
+| `nl_update_every` | `int \| None` | `None` | Device steps per neighbor-list rebuild (`None` = runner default) |
 
 ---
 
@@ -113,13 +120,18 @@ When creating a `ProlixPlatform`, `ProlixContext`, `ProlixSimulation`, or `Proli
 | `ProlixOpenMMConfig` Field | OpenMM `Platform` Property Key | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `precision` | `"Precision"` | `"single"` | `"single"`, `"mixed"`, or `"double"` |
-| `nonbonded_engine` | `"NonbondedEngine"` | `"auto"` | `"auto"`, `"morton_tile_pairs"`, `"neighbor_list"`, `"gbsa_tile"`, `"flash"`, `"dense"` |
-| `use_pallas` | `"UsePallas"` | `False` / `"true"` | Dispatch Pallas Triton GPU kernels |
-| `use_pallas_pme` | `"UsePallasPme"` | `False` / `"true"` | Dispatch Pallas SRAM SPME spread/gather |
+| `nonbonded_engine` | `"NonbondedEngine"` | `"auto"` | `"auto"`, `"morton_tile_pairs"`, `"ragged_tile_pairs"`, `"neighbor_list"`, `"gbsa_tile"`, `"flash"`, `"dense"` |
+| `backend` | `"Backend"` | `"auto"` | `"auto"`, `"cuda_ffi"`, `"pallas"`, `"jax"` |
+| `accumulator_mode` | `"AccumulatorMode"` | `"auto"` | `"auto"`, `"f32"`, `"fltflt"`, `"f64"` |
+| `split_coulomb_only_tiles` | `"SplitCoulombOnlyTiles"` | `False` | Partition Coulomb-only (`eps == 0`) Morton tiles |
+| `predictive_skin` | `"PredictiveSkin"` | `False` | Enable displacement-margin predictive NL skin |
+| `use_pallas` | `"UsePallas"` | `None` | Auto-dispatch Pallas Triton GPU kernels (`None` = GPU auto) |
+| `use_pallas_pme` | `"UsePallasPme"` | `None` | Auto-dispatch Pallas SRAM SPME spread/gather (`None` = follow `use_pallas`) |
 | `pallas_interpret` | `"PallasInterpret"` | `False` | Run Pallas kernels in JAX CPU interpret mode (debugging) |
-| `pme_grid_spacing` | `"PmeGridSpacing"` | `1.0` | Target SPME mesh spacing (`Å`) when `System` leaves grid unset |
+| `cutoff_elec_angstrom` | `"CutoffElecAngstrom"` | `None` | Decoupled electrostatics cutoff (`Å`; calibrated against `cutoff_elec` when `< cutoff_lj`) |
+| `pme_grid_spacing` | `"PmeGridSpacing"` | `None` | Target SPME mesh spacing (`Å`; `None` = solve from `ewald_error_tolerance`) |
 | `ewald_error_tolerance` | `"EwaldErrorTolerance"` | `5e-4` | Fallback Ewald force tolerance |
-| `lj_switch_width` | `"LjSwitchWidth"` | `1.5` | Fallback LJ switch width (`Å`) |
+| `lj_switch_width` | `"LjSwitchWidth"` | `0.0` | Smooth LJ switching window width (`Å`; `0.0` disables switch) |
 | `use_dispersion_correction` | `"UseDispersionCorrection"` | `True` | Apply analytical continuum LJ tail energy & pressure correction |
 | `nl_skin` | `"NlSkin"` | `2.0` | Verlet / Morton AABB buffer skin (`Å`) |
 | `nl_capacity_multiplier` | `"NlCapacityMultiplier"` | `1.5` | Neighbor-list headroom factor (`> 1.0`) |

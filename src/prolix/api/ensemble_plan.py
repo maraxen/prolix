@@ -94,6 +94,7 @@ from prolix.physics.lj_pme import (
     resolve_ljpme_parameters,
 )
 from prolix.physics.nonbonded_config import (
+    NonbondedEngine,
     engine_flags,
     lj_switch_width_from_config,
     resolve_nonbonded_config,
@@ -1275,6 +1276,25 @@ class EnsemblePlan(Generic[_TrajT_co]):
             else (ks_pallas.gb_use_neighbor_list if ks_pallas is not None else False)
         )
         self.pme_tier_mode = str(pme_tier_mode) if pme_tier_mode is not None else "auto"
+        self.barostat_method = (
+            str(ks_baro.barostat_method).strip().lower()
+            if ks_baro is not None
+            else "mc"
+        )
+        if self.barostat_method not in ("mc", "scr"):
+            raise ValueError(
+                f"Invalid barostat_method={self.barostat_method!r}; allowed: 'mc', 'scr'."
+            )
+        if ks_baro is not None and bool(ks_baro.anisotropic):
+            raise NotImplementedError(
+                "Anisotropic barostat is not supported in EnsemblePlan; use ProlixContext or set anisotropic=False."
+            )
+        self.compressibility_inv_bar = (
+            float(ks_baro.compressibility_inv_bar)
+            if ks_baro is not None
+            else 4.5e-5
+        )
+        self.tau_p_ps = float(ks_baro.tau_p_ps) if ks_baro is not None else 1.0
         self.pressure_atm = (
             float(pressure_atm)
             if pressure_atm is not None
@@ -1614,16 +1634,46 @@ class EnsemblePlan(Generic[_TrajT_co]):
         _ = (split_coulomb_only_tiles, predictive_skin)
         thresh_sq = float((0.5 * eff_skin) ** 2)
         sparse_reb_max = _morton_sparse_rebuild_max(B)
-        lj_sw = float(lj_switch_width_from_config(nb_cfg))
-        if lj_sw <= 0.0:
-            if ks_nb is not None and float(ks_nb.switch_width_angstrom) > 0.0:
-                lj_sw = float(ks_nb.switch_width_angstrom)
-            else:
-                lj_sw = float(getattr(bundles[0], "lj_switch_width", 0.0) or 0.0)
+        nlc_sw_obj = getattr(nb_cfg, "neighbor_list", None) if nb_cfg is not None else None
+        raw_nlc_sw = (
+            getattr(nlc_sw_obj, "switch_width", None)
+            if nlc_sw_obj is not None
+            else None
+        )
+        lj_sw = (
+            float(raw_nlc_sw)
+            if (raw_nlc_sw is not None and float(raw_nlc_sw) > 0.0)
+            else (
+                float(ks_nb.switch_width_angstrom)
+                if (ks_nb is not None and float(ks_nb.switch_width_angstrom) > 0.0)
+                else float(getattr(bundles[0], "lj_switch_width", 0.0) or 0.0)
+            )
+        )
+        if lj_sw < 0.0 or lj_sw >= cutoff:
+            raise ValueError(
+                f"lj_switch_width ({lj_sw} A) must satisfy 0.0 <= lj_switch_width < cutoff ({cutoff} A)."
+            )
         tp_grp = knobs.get("tp_group")
         det_forces = bool(knobs.get("deterministic_forces", False))
         cmm_freq = max(0, int(knobs.get("cmm_frequency", 0) or 0))
         press_atm = knobs.get("pressure_atm")
+        if press_atm is not None:
+            ks_baro_m = self.knob_surface.barostat if self.knob_surface is not None else None
+            if ks_baro_m is not None and bool(ks_baro_m.anisotropic):
+                raise NotImplementedError(
+                    "Anisotropic barostat is not supported in Morton SoA EnsemblePlan."
+                )
+            baro_method = str(
+                getattr(ks_baro_m, "barostat_method", getattr(self, "barostat_method", "mc"))
+            ).strip().lower()
+            if baro_method == "scr":
+                raise NotImplementedError(
+                    "barostat_method='scr' is not supported in Morton SoA EnsemblePlan; use ProlixContext or barostat_method='mc'."
+                )
+            _ = (
+                float(getattr(ks_baro_m, "compressibility_inv_bar", 4.5e-5)),
+                float(getattr(ks_baro_m, "tau_p_ps", 1.0)),
+            )
         baro_int = max(1, int(knobs.get("barostat_interval", 25) or 25))
         chunk_k = max(1, int(nl_update_every) if int(nl_update_every) > 0 else 20)
         if press_atm is not None:
@@ -1653,6 +1703,8 @@ class EnsemblePlan(Generic[_TrajT_co]):
             bundles[0].excl_dense_scales_vdw,
             bundles[0].excl_dense_scales_elec,
             n_act,
+            default_14_vdw=(float(ks_nb.scale_14_lj) if ks_nb is not None else 0.5),
+            default_14_elec=(float(ks_nb.scale_14_elec) if ks_nb is not None else 1.0 / 1.2),
         )
 
         def _stack_or_dedup(attr: str) -> Any:
@@ -2089,7 +2141,11 @@ class EnsemblePlan(Generic[_TrajT_co]):
                         s_q=(n_act_pad if int(q_mf.size) == B * n_act_pad else 0),
                         s_msk=(n_act_pad if int(m_mf.size) == B * n_act_pad else 0),
                         s_box=3,
-                        coulomb_constant=float(COULOMB_CONSTANT),
+                        coulomb_constant=(
+                            float(ks_nb.coulomb_constant)
+                            if ks_nb is not None
+                            else float(COULOMB_CONSTANT)
+                        ),
                         compute_energy=compute_energy,
                     )
                     if compute_energy:
@@ -2111,7 +2167,12 @@ class EnsemblePlan(Generic[_TrajT_co]):
                         order=pme_order,
                     )
                     if compute_energy:
-                        e_rec = 0.5 * float(COULOMB_CONSTANT) * jnp.sum(mesh * theta, axis=(-3, -2, -1)) * n_grid_f + e_self_b
+                        coul_k = (
+                            float(ks_nb.coulomb_constant)
+                            if ks_nb is not None
+                            else float(COULOMB_CONSTANT)
+                        )
+                        e_rec = 0.5 * coul_k * jnp.sum(mesh * theta, axis=(-3, -2, -1)) * n_grid_f + e_self_b
                         e_tot = e_tot + e_rec
             if is_lj_pme:
                 b_disp_m = dispersion_charges(tp_st.sig_m, tp_st.eps_m, tp_st.mask_m > 0)
@@ -2852,8 +2913,22 @@ class EnsemblePlan(Generic[_TrajT_co]):
         )
         pme_alpha = float(_host_float(getattr(bundles[0], "pme_alpha", 0.34), 0.34))
         do_pme = pme_alpha > 0.0
-        lj_sw = float(lj_switch_width_from_config(nb_cfg))
         nlc = getattr(nb_cfg, "neighbor_list", None) if nb_cfg is not None else None
+        raw_nlc_sw = getattr(nlc, "switch_width", None) if nlc is not None else None
+        ks_nb_rk = self.knob_surface.nonbonded if self.knob_surface is not None else None
+        lj_sw = (
+            float(raw_nlc_sw)
+            if (raw_nlc_sw is not None and float(raw_nlc_sw) > 0.0)
+            else (
+                float(ks_nb_rk.switch_width_angstrom)
+                if (ks_nb_rk is not None and float(ks_nb_rk.switch_width_angstrom) > 0.0)
+                else float(getattr(bundles[0], "lj_switch_width", 0.0) or 0.0)
+            )
+        )
+        if lj_sw < 0.0 or lj_sw >= cutoff:
+            raise ValueError(
+                f"lj_switch_width ({lj_sw} A) must satisfy 0.0 <= lj_switch_width < cutoff ({cutoff} A)."
+            )
         skin = float(nlc.skin) if nlc is not None else 0.5
         chunk_len = max(1, int(nl_update_every))
 
@@ -2886,6 +2961,8 @@ class EnsemblePlan(Generic[_TrajT_co]):
                 b.excl_dense_scales_vdw[:N] if getattr(b, "excl_dense_scales_vdw", None) is not None else None,
                 b.excl_dense_scales_elec[:N] if getattr(b, "excl_dense_scales_elec", None) is not None else None,
                 N,
+                default_14_vdw=(float(ks_nb_rk.scale_14_lj) if ks_nb_rk is not None else 0.5),
+                default_14_elec=(float(ks_nb_rk.scale_14_elec) if ks_nb_rk is not None else 1.0 / 1.2),
             )
             for b in bundles
         ]
@@ -3913,6 +3990,18 @@ class EnsemblePlan(Generic[_TrajT_co]):
                 use_flash_forces = False
 
         ks_run = getattr(self, "knob_surface", None)
+        ks_th_run = ks_run.thermostat if ks_run is not None else None
+        if ks_th_run is not None:
+            integ_method = str(ks_th_run.integrator_method).strip().lower()
+            if integ_method not in ("settle_langevin", "baoab", "langevin"):
+                raise NotImplementedError(
+                    f"integrator_method={integ_method!r} is not supported in EnsemblePlan; use ProlixContext."
+                )
+            _ = (float(ks_th_run.timestep_fs), float(ks_th_run.gamma_inv_ps))
+            if save_every is None and ks_th_run.save_interval > 0:
+                save_every = int(ks_th_run.save_interval)
+            if isinstance(seed, int) and seed == 0 and int(ks_th_run.seed) != 0:
+                seed = int(ks_th_run.seed)
         eff_nl_update_every = (
             int(nl_update_every)
             if nl_update_every is not None
@@ -3953,6 +4042,10 @@ class EnsemblePlan(Generic[_TrajT_co]):
                 used_legacy_flags=used_legacy,
             )
             use_neighbor_list, use_flash_forces = engine_flags(nb_cfg)
+            if nb_cfg.engine is NonbondedEngine.DENSE and eff_engine not in ("auto", "dense"):
+                raise ValueError(
+                    f"Contradictory nonbonded.engine={nb_cfg.engine!r} with nonbonded_engine={eff_engine!r}."
+                )
             nlc = nb_cfg.neighbor_list
             if nlc is not None and nlc.nl_update_every is not None:
                 eff_nl_update_every = int(nlc.nl_update_every)
@@ -5367,6 +5460,32 @@ class EnsemblePlan(Generic[_TrajT_co]):
             )
             interpret_gb = jax.default_backend() == "cpu"
 
+            ks_is = self.knob_surface.implicit_solvent if self.knob_surface is not None else None
+            if ks_is is not None:
+                raw_sm = ks_is.solvent_model
+                if raw_sm is not None and str(raw_sm).strip().lower() not in (
+                    "obc2",
+                    "obc",
+                    "gbsa_obc",
+                ):
+                    raise NotImplementedError(
+                        f"solvent_model={raw_sm!r} is not supported in EnsemblePlan GBSA tile path; use 'obc2'."
+                    )
+                gbsa_extra_kw: dict[str, Any] = {
+                    "solvent_dielectric": float(ks_is.solvent_dielectric),
+                    "solute_dielectric": float(ks_is.solute_dielectric),
+                    "dielectric_offset": float(ks_is.dielectric_offset_angstrom),
+                    "probe_radius": float(ks_is.probe_radius_angstrom),
+                    "surface_tension": float(ks_is.surface_tension_kcal_mol_a2),
+                    "obc_alpha": float(ks_is.obc_alpha),
+                    "obc_beta": float(ks_is.obc_beta),
+                    "obc_gamma": float(ks_is.obc_gamma),
+                    "kappa": float(ks_is.kappa_inv_angstrom),
+                    "salt_concentration_m": float(ks_is.salt_concentration_m),
+                }
+            else:
+                gbsa_extra_kw = {}
+
             def _gbsa_tile_force_fn(pos_in: Any, **_kw: Any) -> Any:
                 p_f32 = pos_in.astype(jnp.float32)
                 _, f_b = pallas_bonded_all_fused(
@@ -5418,6 +5537,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
                     cutoff=gb_cutoff,
                     born_cutoff=gb_cutoff,
                     interpret=interpret_gb,
+                    **gbsa_extra_kw,
                 )
                 return (f_b + f_gb).astype(pos_in.dtype)
 
@@ -5458,6 +5578,25 @@ class EnsemblePlan(Generic[_TrajT_co]):
         )
         cmm_freq_int = int(knobs.get("cmm_frequency", 0) or 0)
         w_roh, w_rhh, w_mo, w_mh = _extract_water_settle_params(bundle, self.knob_surface)
+        ks_cons_si = self.knob_surface.constraints if self.knob_surface is not None else None
+        eff_water_indices = (
+            None
+            if (ks_cons_si is not None and not bool(ks_cons_si.rigid_water))
+            else water_indices
+        )
+        eff_constraints_arg = (
+            None
+            if (
+                ks_cons_si is not None
+                and str(ks_cons_si.constraint_mode).strip().lower() == "none"
+            )
+            else constraints_arg
+        )
+        shake_tol_si = float(ks_cons_si.shake_tolerance) if ks_cons_si is not None else 1e-5
+        rattle_tol_si = float(ks_cons_si.rattle_tolerance) if ks_cons_si is not None else 1e-5
+        max_shake_si = (
+            int(ks_cons_si.max_shake_iterations) if ks_cons_si is not None else 25
+        )
 
         init_fn, apply_fn = settle_langevin(
             energy_or_force_fn,
@@ -5466,12 +5605,12 @@ class EnsemblePlan(Generic[_TrajT_co]):
             kT=1.0,
             gamma=gamma_akma,
             mass=masses,
-            water_indices=water_indices,
+            water_indices=eff_water_indices,
             r_OH=w_roh,
             r_HH=w_rhh,
             mass_oxygen=w_mo,
             mass_hydrogen=w_mh,
-            constraints=cast("Any", constraints_arg),
+            constraints=cast("Any", eff_constraints_arg),
             remove_linear_com_momentum=(cmm_freq_int == 1),
             project_ou_momentum_rigid=True,
             water_mask=water_mask,
@@ -5487,6 +5626,9 @@ class EnsemblePlan(Generic[_TrajT_co]):
             box=pbc_box_for_bundle(bundle),
             is_force_shaped=bool(use_flash_forces or initial_neighbor is not None or can_pallas_gbsa),
             use_pallas=(False if _has_ad_tracer else (True if can_use_gbsa_tile else eff_pallas_here)),
+            shake_tol=shake_tol_si,
+            rattle_tol=rattle_tol_si,
+            max_shake_iter=max_shake_si,
             f64_accumulators=f64_acc,
             accumulator_mode=eff_acc_si,
         )
