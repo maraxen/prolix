@@ -9,8 +9,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from prolix.batched_energy import solve_ewald_alpha
 from prolix.constants import COULOMB_CONSTANT
-from prolix.physics.pme import solve_ewald_alpha
 
 
 def lower_knob_surface(

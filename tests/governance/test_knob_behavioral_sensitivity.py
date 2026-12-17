@@ -12,6 +12,7 @@ import pytest
 
 from prolix.api.ensemble_plan import EnsemblePlan
 from prolix.api.knob_lowering import lower_knob_surface
+from prolix.batched_energy import solve_ewald_alpha
 from prolix.export import export_context
 from prolix.governance import (
     DEFAULT_CONSUMER_PATHS,
@@ -33,7 +34,6 @@ from prolix.physics.cosolvent import (
     cosolvent_repulsive_energy,
     place_cosolvents_from_knob_surface,
 )
-from prolix.physics.pme import solve_ewald_alpha
 from prolix.physics.settle import validate_precision_accumulator_mode
 from prolix.physics.softcore_minimizer import (
     compute_beutler_softcore_lj_energy,
@@ -183,8 +183,10 @@ def test_sensitivity_cosolvent_softcore_cv_and_pallas_subsurfaces() -> None:
     e_lam05 = float(
         compute_beutler_softcore_lj_energy(
             r_sc,
+            None,
             jnp.array([3.0], dtype=jnp.float32),
             jnp.array([0.2], dtype=jnp.float32),
+            None,
             lambda_lj=0.5,
             softcore_alpha=0.5,
             softcore_exponent=2,
@@ -193,8 +195,10 @@ def test_sensitivity_cosolvent_softcore_cv_and_pallas_subsurfaces() -> None:
     e_lam10 = float(
         compute_beutler_softcore_lj_energy(
             r_sc,
+            None,
             jnp.array([3.0], dtype=jnp.float32),
             jnp.array([0.2], dtype=jnp.float32),
+            None,
             lambda_lj=1.0,
             softcore_alpha=0.5,
             softcore_exponent=2,
@@ -237,10 +241,13 @@ def test_sensitivity_cosolvent_softcore_cv_and_pallas_subsurfaces() -> None:
     assert len(hist) == 2
 
     # Sub-surface 8: CollectiveVariableBiasControls
-    p_pos = jnp.array([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]], dtype=jnp.float32)
-    l_pos = jnp.array([[5.0, 0.0, 0.0]], dtype=jnp.float32)
-    d_b20 = float(cv_plumed_kd_distance(p_pos, l_pos, beta_nm=20.0))
-    d_b2 = float(cv_plumed_kd_distance(p_pos, l_pos, beta_nm=2.0))
+    cv_pos = jnp.array(
+        [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [4.0, 0.0, 0.0]],
+        dtype=jnp.float32,
+    )
+    cv_pairs = jnp.array([[0, 2], [1, 2]], dtype=jnp.int32)
+    d_b20 = float(cv_plumed_kd_distance(cv_pos, cv_pairs, beta_nm=20.0))
+    d_b2 = float(cv_plumed_kd_distance(cv_pos, cv_pairs, beta_nm=2.0))
     assert abs(d_b20 - d_b2) > 1e-4
 
     # Sub-surface 9: PallasControls
