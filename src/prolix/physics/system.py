@@ -10,8 +10,12 @@ import numpy as np
 from jax_md import space
 from jaxtyping import Array
 
+from prolix.constants import COULOMB_CONSTANT
 from prolix.physics import bonded, cmap, explicit_corrections, generalized_born, neighbor_list, pme
 from prolix.physics.bonded import compute_dihedral_angles
+from prolix.physics.electrostatic_methods import openmm_reaction_field_coefficients
+from prolix.physics.lj_pme import _combine_lj_pair, lj_pme_total_dispersion_energy
+from prolix.physics.lj_switching import lj_switch_weight
 from prolix.physics.neighbor_list import map_exclusions_to_dense_padded, pair_list_to_dense_padded
 from prolix.physics.optimization import (
   chunked_coulomb_energy,
@@ -19,6 +23,7 @@ from prolix.physics.optimization import (
   chunked_lj_energy,
   chunked_lj_energy_nl,
 )
+from prolix.physics.prolate_splitting import prolate_spme_electrostatics
 from prolix.types.bundles import (
   ANGLE_BUCKETS,
   ATOM_BUCKETS,
@@ -591,6 +596,46 @@ def make_energy_fn_pure(
   # Use system's pme_alpha if not provided
   if pme_alpha is None:
     pme_alpha = getattr(physics_system, "pme_alpha", 0.34 if has_pbc else 0.0)
+  pme_alpha_static = float(pme_alpha)
+
+  pme_order = int(kwargs.get("pme_order", getattr(physics_system, "pme_order", 4)))
+  if pme_order not in (3, 4):
+    raise ValueError(f"pme_order must be 3 or 4, got {pme_order!r}")
+  comb_rule = _normalize_lj_combining_rule(
+    kwargs.get(
+      "lj_combining_rule",
+      getattr(physics_system, "lj_combining_rule", "lorentz_berthelot"),
+    )
+  )
+  elec_method = str(
+    kwargs.get(
+      "electrostatic_method",
+      getattr(physics_system, "electrostatic_method", "pme"),
+    )
+  ).lower()
+  rf_dielectric = float(
+    kwargs.get(
+      "reaction_field_dielectric",
+      getattr(physics_system, "reaction_field_dielectric", 78.3),
+    )
+  )
+  splitting = _normalize_electrostatic_splitting(
+    kwargs.get("electrostatic_splitting", kwargs.get("prolate_p1", "ewald"))
+  )
+  use_lj_pme = bool(kwargs.get("lj_pme", kwargs.get("use_lj_pme", False)))
+  exceptions_use_pbc = bool(kwargs.get("exceptions_use_pbc", False))
+  cutoff_lj = float(kwargs.get("cutoff", cutoff_distance))
+  cutoff_elec_kw = kwargs.get("cutoff_elec")
+  cutoff_elec_eff = float(cutoff_lj if cutoff_elec_kw is None else cutoff_elec_kw)
+  use_dispersion_correction = bool(
+    kwargs.get(
+      "use_dispersion_correction",
+      getattr(physics_system, "use_dispersion_correction", True),
+    )
+  )
+  lj_pme_alpha = kwargs.get("lj_pme_alpha", kwargs.get("alpha_lj"))
+  use_prolate = splitting == "prolate_p1"
+  use_rf = elec_method in ("reaction_field", "rf")
 
   def _sba(idx, ic):
     return jnp.asarray(idx if idx is not None else jnp.zeros((0, ic), dtype=jnp.int32))
@@ -622,7 +667,6 @@ def make_energy_fn_pure(
 
   ub_energy_fn = bonded.make_bond_energy_fn(displacement_fn, ub_idx)
 
-  COULOMB_CONSTANT = 332.0637
   n_atoms = int(physics_system.charges.shape[0])
 
   excl_idx = getattr(physics_system, "excl_indices", None)
@@ -640,6 +684,29 @@ def make_energy_fn_pure(
       if excl_se is None:
           excl_se = jnp.zeros_like(excl_idx, dtype=jnp.float32)
 
+  excl_pair_idx, excl_pair_mask = _dense_excl_pair_list(excl_idx)
+  if getattr(physics_system, "excl_pair_indices", None) is not None:
+      pair_idx_sys = physics_system.excl_pair_indices
+      if pair_idx_sys is not None and getattr(pair_idx_sys, "size", 0) > 0:
+          excl_pair_idx = pair_idx_sys
+          excl_pair_mask = jnp.ones((pair_idx_sys.shape[0],), dtype=bool)
+
+  exc_pairs_static = getattr(physics_system, "exception_pairs", None)
+  exc_mask_static = getattr(physics_system, "exception_mask", None)
+  exc_sig_static = getattr(physics_system, "exception_sigmas", None)
+  exc_eps_static = getattr(physics_system, "exception_epsilons", None)
+  exc_q_static = getattr(physics_system, "exception_chargeprods", None)
+  if (
+      exclusion_spec is not None
+      and getattr(exclusion_spec, "exception_pairs", None) is not None
+      and exclusion_spec.exception_pairs.shape[0] > 0
+  ):
+      exc_pairs_static = exclusion_spec.exception_pairs
+      exc_mask_static = None
+      exc_sig_static = exclusion_spec.exception_sigmas
+      exc_eps_static = exclusion_spec.exception_epsilons
+      exc_q_static = exclusion_spec.exception_chargeprods
+
   # SPME Setup - Precompute grid dims from initial box when periodic
   grid_dims = None
   if has_pbc and physics_system.box_size is not None:
@@ -649,27 +716,33 @@ def make_energy_fn_pure(
           initial_box, float(jnp.mean(diag_box)) / float(max(pme_grid_points, 1))
       )
 
-  _lj_sw = float(kwargs.get("lj_switch_width") or 0.0)
+  _lj_sw_raw = kwargs.get("lj_switch_width", getattr(physics_system, "lj_switch_width", 0.0))
+  _lj_sw = float(_lj_sw_raw or 0.0)
 
   def total_energy_pure_impl(params: DifferentiableParams, r: Array, neighbor: Any = None) -> Array:
     charges_p = params.charges
     sigmas_p, epsilons_p = jnp.maximum(params.sigmas, 1e-6), params.epsilons
-    pme_alpha_p = params.pme_alpha
+    pme_alpha_p = jnp.asarray(params.pme_alpha, dtype=r.dtype)
     box_arr = params.box_size
     pallas_box = box_arr if has_pbc else None
     pallas_enabled, _ = resolve_pallas_mode(use_pallas)
 
     # Bonded + 1-4 exception terms
-    exc_pairs = getattr(physics_system, "exception_pairs", None)
-    exc_sig = jnp.maximum(params.exception_sigmas, 1e-6) if params.exception_sigmas is not None else None
+    exc_pairs = exc_pairs_static
+    exc_sig_src = params.exception_sigmas if params.exception_sigmas is not None else exc_sig_static
+    exc_sig = jnp.maximum(exc_sig_src, 1e-6) if exc_sig_src is not None else None
+    exc_eps = params.exception_epsilons if params.exception_epsilons is not None else exc_eps_static
+    exc_qprod = (
+        params.exception_chargeprods if params.exception_chargeprods is not None else exc_q_static
+    )
     has_exc = (
         exc_pairs is not None
         and getattr(exc_pairs, "size", 0) > 0
         and exc_sig is not None
-        and params.exception_epsilons is not None
-        and params.exception_chargeprods is not None
+        and exc_eps is not None
+        and exc_qprod is not None
     )
-    exc_mask = getattr(physics_system, "exception_mask", None) if has_exc else None
+    exc_mask = exc_mask_static if has_exc else None
 
     cmap_src = getattr(params, "cmap_coeffs", None)
     if cmap_src is None or cmap_src.size == 0:
@@ -701,8 +774,8 @@ def make_energy_fn_pure(
             impropers_are_harmonic=(params.improper_params.shape[-1] == 2) if imp_idx.size > 0 else False,
             exception_pairs=exc_pairs if has_exc else None,
             exception_sigmas=exc_sig if has_exc else None,
-            exception_epsilons=params.exception_epsilons if has_exc else None,
-            exception_chargeprods=params.exception_chargeprods if has_exc else None,
+            exception_epsilons=exc_eps if has_exc else None,
+            exception_chargeprods=exc_qprod if has_exc else None,
             exception_mask=exc_mask,
             cmap_torsions=cmap_torsions_p if has_cmap_pure else None,
             cmap_map_indices=physics_system.cmap_indices if has_cmap_pure else None,
@@ -716,18 +789,19 @@ def make_energy_fn_pure(
         )
     else:
         e_exc = jnp.array(0.0, dtype=r.dtype)
-        exc_eps = params.exception_epsilons
-        exc_qprod = params.exception_chargeprods
         if (
-            exc_pairs is not None
-            and getattr(exc_pairs, "size", 0) > 0
+            has_exc
+            and exc_pairs is not None
             and exc_sig is not None
             and exc_eps is not None
             and exc_qprod is not None
         ):
             exc_i = jnp.clip(exc_pairs[:, 0].astype(jnp.int32), 0, max(r.shape[0] - 1, 0))
             exc_j = jnp.clip(exc_pairs[:, 1].astype(jnp.int32), 0, max(r.shape[0] - 1, 0))
-            exc_dr = jax.vmap(displacement_fn)(r[exc_i], r[exc_j])
+            if exceptions_use_pbc:
+                exc_dr = jax.vmap(displacement_fn)(r[exc_i], r[exc_j])
+            else:
+                exc_dr = r[exc_j] - r[exc_i]
             exc_dist = jnp.sqrt(jnp.sum(exc_dr ** 2, axis=-1) + jnp.array(1e-12, dtype=r.dtype))
             exc_inv = exc_sig / exc_dist
             exc_inv6 = exc_inv ** 6
@@ -772,44 +846,126 @@ def make_energy_fn_pure(
     if mask is None:
         mask = jnp.ones(r.shape[-2], dtype=jnp.bool_)
 
-    # Non-bonded terms
-    if neighbor is not None:
-      nb_idx = getattr(neighbor, "idx", neighbor)
-      if pallas_enabled and pallas_nonbonded_nl is not None:
-          e_nb = pallas_nonbonded_nl(
-              r,
-              charges_p,
-              sigmas_p,
-              epsilons_p,
-              mask,
-              nb_idx,
-              excl_idx,
-              excl_sv,
-              excl_se,
-              box=pallas_box,
-              pme_alpha=float(pme_alpha),
-              cutoff=float(cutoff_distance),
-              lj_switch_width=_lj_sw,
-              soft_core_lambda=1.0,
-              include_pme_excl_erf=True,
-          )
-          e_lj, e_direct = e_nb, jnp.array(0.0, dtype=r.dtype)
-      else:
-          e_lj = chunked_lj_energy_nl(r, sigmas_p, epsilons_p, excl_idx, excl_sv, nb_idx, displacement_fn, cutoff_distance, tile_size, _lj_sw)
-          e_direct = chunked_coulomb_energy_nl(r, charges_p, excl_idx, excl_se, nb_idx, displacement_fn, float(pme_alpha), COULOMB_CONSTANT, cutoff_distance, tile_size)
+    # Non-bonded terms. Pallas attrs still require a static Python float for
+    # pme_alpha; the pure-JAX / export path threads params.pme_alpha so
+    # jax.grad sees the differentiable leaf.
+    nb_idx = getattr(neighbor, "idx", neighbor) if neighbor is not None else None
+    use_pallas_nb = (
+        pallas_enabled
+        and pallas_nonbonded_nl is not None
+        and nb_idx is not None
+        and not use_lj_pme
+        and not use_prolate
+        and not use_rf
+        and comb_rule == "lorentz_berthelot"
+    )
+    if use_lj_pme and has_pbc and not is_implicit:
+        lj_nb = nb_idx if nb_idx is not None else _all_pairs_neighbor_idx(int(r.shape[0]))
+        e_lj = lj_pme_total_dispersion_energy(
+            r,
+            sigmas_p,
+            epsilons_p,
+            box_arr,
+            lj_nb,
+            cutoff=cutoff_lj,
+            alpha_lj=None if lj_pme_alpha is None else float(lj_pme_alpha),
+            grid_dims=grid_dims,
+            order=int(kwargs.get("lj_pme_order", 5)),
+            atom_mask=mask,
+            excl_indices=excl_pair_idx,
+            excl_mask=excl_pair_mask,
+            lj_combining_rule=comb_rule,
+            exceptions_use_pbc=exceptions_use_pbc,
+        )
+    elif use_pallas_nb:
+        e_nb = pallas_nonbonded_nl(
+            r,
+            charges_p,
+            sigmas_p,
+            epsilons_p,
+            mask,
+            nb_idx,
+            excl_idx,
+            excl_sv,
+            excl_se,
+            box=pallas_box,
+            pme_alpha=pme_alpha_static,
+            cutoff=float(cutoff_lj),
+            coulomb_constant=COULOMB_CONSTANT,
+            lj_switch_width=_lj_sw,
+            soft_core_lambda=1.0,
+            include_pme_excl_erf=True,
+            rf_dielectric=rf_dielectric if use_rf else None,
+        )
+        e_lj = e_nb
+    elif nb_idx is not None:
+        if comb_rule == "lorentz_berthelot":
+            e_lj = chunked_lj_energy_nl(
+                r, sigmas_p, epsilons_p, excl_idx, excl_sv, nb_idx,
+                displacement_fn, cutoff_lj, tile_size, _lj_sw,
+            )
+        else:
+            e_lj = _pure_lj_nl(
+                r, sigmas_p, epsilons_p, excl_idx, excl_sv, nb_idx,
+                displacement_fn, cutoff_lj, _lj_sw, comb_rule, mask,
+            )
+    elif comb_rule == "lorentz_berthelot" and _lj_sw <= 0.0:
+        e_lj = chunked_lj_energy(
+            r, sigmas_p, epsilons_p, excl_idx, excl_sv, displacement_fn, cutoff_lj, tile_size
+        )
     else:
-      e_lj = chunked_lj_energy(r, sigmas_p, epsilons_p, excl_idx, excl_sv, displacement_fn, cutoff_distance, tile_size)
-      e_direct = chunked_coulomb_energy(r, charges_p, excl_idx, excl_se, displacement_fn, float(pme_alpha), COULOMB_CONSTANT, cutoff_distance, tile_size)
+        e_lj = _pure_lj_dense(
+            r, sigmas_p, epsilons_p, excl_idx, excl_sv, displacement_fn,
+            cutoff_lj, _lj_sw, comb_rule, mask,
+        )
+
+    e_direct = jnp.array(0.0, dtype=r.dtype)
+    if use_prolate and has_pbc and not is_implicit:
+        e_direct = prolate_spme_electrostatics(
+            r,
+            charges_p,
+            box_arr,
+            r_c=cutoff_elec_eff,
+            cutoff=cutoff_elec_eff,
+            grid_dims=grid_dims,
+            order=pme_order,
+            neighbor_idx=nb_idx,
+            atom_mask=mask,
+            excl_indices=excl_pair_idx,
+            excl_mask=excl_pair_mask,
+            exceptions_use_pbc=exceptions_use_pbc,
+            include_background=True,
+            use_pallas_pme=kwargs.get("use_pallas_pme", use_pallas),
+        )
+    elif not use_pallas_nb:
+        if nb_idx is not None:
+            e_direct = _pure_coulomb_nl(
+                r, charges_p, excl_idx, excl_se, nb_idx, displacement_fn,
+                pme_alpha_p, cutoff_elec_eff, mask, elec_method, rf_dielectric,
+            )
+        else:
+            e_direct = _pure_coulomb_dense(
+                r, charges_p, excl_idx, excl_se, displacement_fn,
+                pme_alpha_p, cutoff_elec_eff, mask, elec_method, rf_dielectric,
+            )
 
     # PME Reciprocal (only when periodic explicit solvent with pme_alpha > 0)
     e_recip = jnp.array(0.0, dtype=r.dtype)
-    if has_pbc and not is_implicit and float(pme_alpha) > 0.0 and grid_dims is not None:
+    if (
+        has_pbc
+        and not is_implicit
+        and not use_prolate
+        and not use_rf
+        and pme_alpha_static > 0.0
+        and grid_dims is not None
+    ):
         _pallas_pme = pme.resolve_use_pallas_pme(kwargs.get("use_pallas_pme", use_pallas))
         e_recip = (
-            pme.spme_energy_with_forces(
-                r, charges_p, mask, box_arr, grid_dims, float(pme_alpha), 4, _pallas_pme
+            pme.spme_reciprocal_energy(
+                r, charges_p, mask, box_arr, grid_dims, pme_alpha_p, pme_order, _pallas_pme
             )
-            + pme.spme_background_energy(charges_p, mask, cast("Any", pme_alpha_p), box_arr)
+            + pme.spme_self_energy(charges_p, mask, pme_alpha_p)
+            + pme.spme_background_energy(charges_p, mask, pme_alpha_p, box_arr)
         )
 
     e_solv = jnp.array(0.0, dtype=r.dtype)
@@ -838,16 +994,272 @@ def make_energy_fn_pure(
             e_solv = e_gb + e_ace
 
     e_tail = jnp.array(0.0, dtype=r.dtype)
-    if has_pbc and not is_implicit and bool(getattr(physics_system, "use_dispersion_correction", True)):
+    if (
+        has_pbc
+        and not is_implicit
+        and not use_lj_pme
+        and bool(use_dispersion_correction)
+    ):
         e_tail = explicit_corrections.lj_dispersion_tail_energy(
-            box_arr, sigmas_p, epsilons_p, cutoff_distance, mask
+            box_arr, sigmas_p, epsilons_p, cutoff_lj, mask
         )
     return e_total + e_lj + e_direct + e_recip + e_tail + e_solv
 
   params = DifferentiableParams.from_system(physics_system)
   if pme_alpha is not None:
       params = eqx.tree_at(lambda p: p.pme_alpha, params, jnp.asarray(pme_alpha))
+  if exc_sig_static is not None:
+      params = eqx.tree_at(lambda p: p.exception_sigmas, params, jnp.asarray(exc_sig_static))
+  if exc_eps_static is not None:
+      params = eqx.tree_at(lambda p: p.exception_epsilons, params, jnp.asarray(exc_eps_static))
+  if exc_q_static is not None:
+      params = eqx.tree_at(lambda p: p.exception_chargeprods, params, jnp.asarray(exc_q_static))
   return params, total_energy_pure_impl
+
+
+def _normalize_lj_combining_rule(rule: str | None) -> str:
+  """Canonicalize LJ combining rule names used by the pure energy factory."""
+  raw = "lorentz_berthelot" if rule is None else str(rule)
+  norm = raw.strip().lower().replace("-", "_")
+  if norm not in ("lorentz_berthelot", "geometric"):
+    raise ValueError(
+      f"Unsupported lj_combining_rule={rule!r}; "
+      "expected 'lorentz_berthelot' or 'geometric'."
+    )
+  return norm
+
+
+def _normalize_electrostatic_splitting(splitting: str | bool | None) -> str:
+  """Canonicalize electrostatic splitting to ``'ewald'`` or ``'prolate_p1'``."""
+  if splitting is True:
+    return "prolate_p1"
+  if splitting in (None, False, "", "ewald", "pme"):
+    return "ewald"
+  token = str(splitting).strip().lower().replace("-", "_")
+  if token in ("prolate_p1", "prolate", "prolate_pme"):
+    return "prolate_p1"
+  if token in ("ewald", "pme"):
+    return "ewald"
+  raise ValueError(
+    f"Unsupported electrostatic_splitting={splitting!r}; expected 'ewald' or 'prolate_p1'."
+  )
+
+
+def _pair_exclusion_scales(
+  n_atoms: int,
+  excl_idx: Array,
+  excl_scales: Array,
+  dtype: Any,
+) -> Array:
+  """Dense ``(N, N)`` exclusion scales matching the chunked LJ/Coulomb convention."""
+  if excl_idx is None or getattr(excl_idx, "size", 0) == 0:
+    return jnp.ones((n_atoms, n_atoms), dtype=dtype)
+  excl_i = jnp.asarray(excl_idx)
+  excl_s = jnp.asarray(excl_scales, dtype=dtype)
+  j_idx = jnp.arange(n_atoms)
+  matches = (j_idx[None, None, :] == excl_i[:, :, None]) & (excl_i[:, :, None] >= 0)
+  pair_scale = jnp.sum(jnp.where(matches, excl_s[:, :, None], 0.0), axis=1)
+  return jnp.where(jnp.any(matches, axis=1), pair_scale, 1.0).astype(dtype)
+
+
+def _dense_pair_displacements(
+  r: Array,
+  displacement_fn: space.DisplacementFn,
+) -> tuple[Array, Array]:
+  dr = jax.vmap(lambda ri: jax.vmap(lambda rj: displacement_fn(ri, rj))(r))(r)
+  dist = jnp.sqrt(jnp.sum(dr * dr, axis=-1) + jnp.asarray(1e-30, dtype=r.dtype))
+  return dr, dist
+
+
+def _pure_lj_dense(
+  r: Array,
+  sigmas: Array,
+  epsilons: Array,
+  excl_idx: Array,
+  excl_sv: Array,
+  displacement_fn: space.DisplacementFn,
+  cutoff: float,
+  switch_width: float,
+  combining_rule: str,
+  atom_mask: Array,
+) -> Array:
+  """Dense LJ with optional C2 switch and Lorentz-Berthelot / geometric combining."""
+  n_atoms = int(r.shape[0])
+  _, dist = _dense_pair_displacements(r, displacement_fn)
+  pair_scale = _pair_exclusion_scales(n_atoms, excl_idx, excl_sv, r.dtype)
+  sig_ij, eps_ij = _combine_lj_pair(
+    sigmas[:, None], sigmas[None, :], epsilons[:, None], epsilons[None, :], combining_rule
+  )
+  idx = jnp.arange(n_atoms)
+  mask = (idx[:, None] != idx[None, :]) & atom_mask[:, None] & atom_mask[None, :]
+  if cutoff > 0:
+    mask = mask & (dist < cutoff)
+  inv_ds = 1.0 / jnp.where(dist > 0.0, dist, 1.0)
+  inv_r6 = jnp.where(mask & (dist > 0.0), (sig_ij * inv_ds) ** 6, 0.0)
+  switch = lj_switch_weight(dist, cutoff, None if switch_width <= 0.0 else switch_width)
+  energy = jnp.where(mask & (dist > 0.0), 4.0 * eps_ij * (inv_r6 ** 2 - inv_r6) * switch, 0.0)
+  return 0.5 * jnp.sum(energy * pair_scale)
+
+
+def _pure_lj_nl(
+  r: Array,
+  sigmas: Array,
+  epsilons: Array,
+  excl_idx: Array,
+  excl_sv: Array,
+  neighbor_idx: Array,
+  displacement_fn: space.DisplacementFn,
+  cutoff: float,
+  switch_width: float,
+  combining_rule: str,
+  atom_mask: Array,
+) -> Array:
+  """Neighbor-list LJ with combining-rule support (used when the rule is geometric)."""
+  n_atoms = int(r.shape[0])
+  i_idx = jnp.arange(n_atoms, dtype=jnp.int32)[:, None]
+  nb_clean = jnp.where(neighbor_idx < 0, n_atoms, neighbor_idx)
+  valid = (nb_clean >= 0) & (nb_clean < n_atoms) & (nb_clean != i_idx)
+  j_safe = jnp.clip(nb_clean, 0, max(n_atoms - 1, 0))
+  valid = valid & atom_mask[:, None] & atom_mask[j_safe]
+  dr = jax.vmap(jax.vmap(displacement_fn, (None, 0)), (0, 0))(r, r[j_safe])
+  dist = jnp.sqrt(jnp.sum(dr * dr, axis=-1) + jnp.asarray(1e-30, dtype=r.dtype))
+  if cutoff > 0:
+    valid = valid & (dist < cutoff)
+  pair_scale = _pair_exclusion_scales(n_atoms, excl_idx, excl_sv, r.dtype)
+  scale_ij = jnp.take_along_axis(pair_scale, j_safe, axis=1)
+  sig_ij, eps_ij = _combine_lj_pair(
+    sigmas[:, None], sigmas[j_safe], epsilons[:, None], epsilons[j_safe], combining_rule
+  )
+  inv_ds = 1.0 / jnp.where(dist > 0.0, dist, 1.0)
+  inv_r6 = jnp.where(valid & (dist > 0.0), (sig_ij * inv_ds) ** 6, 0.0)
+  switch = lj_switch_weight(dist, cutoff, None if switch_width <= 0.0 else switch_width)
+  energy = jnp.where(
+    valid & (dist > 0.0), 4.0 * eps_ij * (inv_r6 ** 2 - inv_r6) * switch * scale_ij, 0.0
+  )
+  return 0.5 * jnp.sum(energy)
+
+
+def _pure_coulomb_pair_energy(
+  dist: Array,
+  q_ij: Array,
+  pair_scale: Array,
+  mask: Array,
+  pme_alpha: Array,
+  cutoff: float,
+  electrostatic_method: str,
+  reaction_field_dielectric: float,
+) -> Array:
+  """Direct-space Coulomb pair energies for PME/Ewald, cutoff, or reaction field."""
+  dist_safe = jnp.where(dist > 0.0, dist, 1.0)
+  method = str(electrostatic_method).lower()
+  if method in ("reaction_field", "rf") and cutoff > 0.0:
+    k_rf, c_rf = openmm_reaction_field_coefficients(cutoff, reaction_field_dielectric)
+    e_pair = COULOMB_CONSTANT * q_ij * (1.0 / dist_safe + k_rf * (dist_safe ** 2) - c_rf)
+  else:
+    erf_term = jax.scipy.special.erf(pme_alpha * dist_safe)
+    e_pair = COULOMB_CONSTANT * q_ij * (pair_scale - erf_term) / dist_safe
+    pair_scale = jnp.ones_like(pair_scale)
+  if cutoff > 0:
+    mask = mask & (dist < cutoff)
+  return jnp.where(mask & (dist > 0.0), e_pair * pair_scale, 0.0)
+
+
+def _pure_coulomb_dense(
+  r: Array,
+  charges: Array,
+  excl_idx: Array,
+  excl_se: Array,
+  displacement_fn: space.DisplacementFn,
+  pme_alpha: Array,
+  cutoff: float,
+  atom_mask: Array,
+  electrostatic_method: str,
+  reaction_field_dielectric: float,
+) -> Array:
+  n_atoms = int(r.shape[0])
+  _, dist = _dense_pair_displacements(r, displacement_fn)
+  pair_scale = _pair_exclusion_scales(n_atoms, excl_idx, excl_se, r.dtype)
+  q_ij = charges[:, None] * charges[None, :]
+  idx = jnp.arange(n_atoms)
+  mask = (idx[:, None] != idx[None, :]) & atom_mask[:, None] & atom_mask[None, :]
+  e_pair = _pure_coulomb_pair_energy(
+    dist,
+    q_ij,
+    pair_scale,
+    mask,
+    pme_alpha,
+    cutoff,
+    electrostatic_method,
+    reaction_field_dielectric,
+  )
+  return 0.5 * jnp.sum(e_pair)
+
+
+def _pure_coulomb_nl(
+  r: Array,
+  charges: Array,
+  excl_idx: Array,
+  excl_se: Array,
+  neighbor_idx: Array,
+  displacement_fn: space.DisplacementFn,
+  pme_alpha: Array,
+  cutoff: float,
+  atom_mask: Array,
+  electrostatic_method: str,
+  reaction_field_dielectric: float,
+) -> Array:
+  n_atoms = int(r.shape[0])
+  i_idx = jnp.arange(n_atoms, dtype=jnp.int32)[:, None]
+  nb_clean = jnp.where(neighbor_idx < 0, n_atoms, neighbor_idx)
+  valid = (nb_clean >= 0) & (nb_clean < n_atoms) & (nb_clean != i_idx)
+  j_safe = jnp.clip(nb_clean, 0, max(n_atoms - 1, 0))
+  valid = valid & atom_mask[:, None] & atom_mask[j_safe]
+  dr = jax.vmap(jax.vmap(displacement_fn, (None, 0)), (0, 0))(r, r[j_safe])
+  dist = jnp.sqrt(jnp.sum(dr * dr, axis=-1) + jnp.asarray(1e-30, dtype=r.dtype))
+  pair_scale = _pair_exclusion_scales(n_atoms, excl_idx, excl_se, r.dtype)
+  scale_ij = jnp.take_along_axis(pair_scale, j_safe, axis=1)
+  q_ij = charges[:, None] * charges[j_safe]
+  e_pair = _pure_coulomb_pair_energy(
+    dist,
+    q_ij,
+    scale_ij,
+    valid,
+    pme_alpha,
+    cutoff,
+    electrostatic_method,
+    reaction_field_dielectric,
+  )
+  return 0.5 * jnp.sum(e_pair)
+
+
+def _dense_excl_pair_list(excl_idx: Array | None) -> tuple[Array | None, Array | None]:
+  """Convert per-atom ``(N, M)`` exclusions to a unique undirected pair list."""
+  if excl_idx is None or getattr(excl_idx, "size", 0) == 0:
+    return None, None
+  idx = np.asarray(excl_idx)
+  if idx.ndim != 2:
+    return None, None
+  pairs: list[list[int]] = []
+  seen: set[tuple[int, int]] = set()
+  n_atoms, n_slots = idx.shape
+  for i in range(n_atoms):
+    for k in range(n_slots):
+      j = int(idx[i, k])
+      if j < 0:
+        continue
+      a, b = (i, j) if i < j else (j, i)
+      if (a, b) in seen:
+        continue
+      seen.add((a, b))
+      pairs.append([a, b])
+  if not pairs:
+    return None, None
+  pair_arr = jnp.asarray(pairs, dtype=jnp.int32)
+  return pair_arr, jnp.ones((pair_arr.shape[0],), dtype=bool)
+
+
+def _all_pairs_neighbor_idx(n_atoms: int) -> Array:
+  return jnp.broadcast_to(jnp.arange(n_atoms, dtype=jnp.int32), (n_atoms, n_atoms))
 
 
 # ---------------------------------------------------------------------------
