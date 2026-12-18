@@ -51,11 +51,10 @@ def resolve_pallas_compiler_params(
 ) -> Any:
   """Resolve Triton ``CompilerParams`` across GPU architectures (Ampere, Ada, Hopper, Blackwell).
 
-  Adapts ``num_warps`` and ``num_stages`` based on ``kernel_kind``, total launched CTAs
-  (``grid_blocks``), and GPU architecture so kernels neither over-allocate pipeline stages
-  on small-grid buckets nor under-utilize warp schedulers on large multi-replica batches.
-  Supports explicit environment overrides via ``PROLIX_PALLAS_NUM_WARPS`` and
-  ``PROLIX_PALLAS_NUM_STAGES``.
+  Adapts ``num_warps`` based on ``kernel_kind``. Pointer-loop / nonbonded / PME /
+  megakernel launches use ``num_stages=1`` to avoid register spilling; other kinds
+  keep the historical stage count. Supports explicit environment overrides via
+  ``PROLIX_PALLAS_NUM_WARPS`` and ``PROLIX_PALLAS_NUM_STAGES``.
   """
   env_warps = os.environ.get("PROLIX_PALLAS_NUM_WARPS", "").strip()
   env_stages = os.environ.get("PROLIX_PALLAS_NUM_STAGES", "").strip()
@@ -90,13 +89,11 @@ def resolve_pallas_compiler_params(
     num_warps = 4
     num_stages = 1
   elif kernel_kind in ("nonbonded_nl", "explicit_megakernel", "cell_prune", "pme"):
+    # Pointer-loop / NL / PME kernels spill registers when Triton software-
+    # pipelines with num_stages=2 (Hopper/Blackwell doubling, sm_120 .local
+    # stack overflow). Keep a single stage unless the env override is set.
     num_warps = 4
-    if 0 < grid_blocks < 256 or cc >= 10.0:
-      num_stages = 1
-    elif cc >= 9.0:
-      num_stages = 2
-    else:
-      num_stages = 2
+    num_stages = 1
   else:
     num_warps = 4
     num_stages = 2
@@ -106,6 +103,8 @@ def resolve_pallas_compiler_params(
   if env_stages:
     num_stages = max(1, int(env_stages))
 
+  # grid_blocks / cc stay on the public signature for architecture-aware callers.
+  _ = (grid_blocks, cc)
   return plt.CompilerParams(num_warps=num_warps, num_stages=num_stages)
 
 

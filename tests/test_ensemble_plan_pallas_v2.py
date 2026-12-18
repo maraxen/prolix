@@ -1333,9 +1333,8 @@ def test_pallas_v24_multi_gpu_compiler_params_resolution(monkeypatch):
 
         cp_large = resolve_pallas_compiler_params("nonbonded_nl", grid_blocks=1024, device_kind=gpu_name)
         assert cp_large.num_warps == 4
-        # Blackwell (B300 / RTX PRO 6000 Blackwell) uses num_stages=1 across all grid sizes (MK-43/MK-45)
-        expected_stages = 1 if ("B300" in gpu_name or "Blackwell" in gpu_name) else 2
-        assert cp_large.num_stages == expected_stages
+        # Pointer-loop / nonbonded / PME / megakernel kinds use num_stages=1 across all GPUs (#4075)
+        assert cp_large.num_stages == 1
 
     cp_bonded = resolve_pallas_compiler_params("bonded_fused", grid_blocks=128, device_kind="NVIDIA B300")
     assert cp_bonded.num_warps == 2
