@@ -86,6 +86,9 @@ class BaselineParityDeclaration:
     timestep_fs: float | None = None
     nl_update_every: int | None = None
     ensemble: str = "NVT"
+    cmm_frequency: int | None = None
+    dispersion_correction: bool | None = None
+    hmr: bool | None = None
     extra: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
@@ -102,6 +105,8 @@ class BaselineParityDeclaration:
             raise ValueError(f"timestep_fs must be finite and > 0, got {self.timestep_fs!r}")
         if self.nl_update_every is not None and self.nl_update_every < 1:
             raise ValueError(f"nl_update_every must be >= 1, got {self.nl_update_every!r}")
+        if self.cmm_frequency is not None and self.cmm_frequency < 0:
+            raise ValueError(f"cmm_frequency must be >= 0, got {self.cmm_frequency!r}")
         if self.pme_grid is not None:
             if len(self.pme_grid) != 3 or any(int(dim) <= 0 for dim in self.pme_grid):
                 raise ValueError(f"pme_grid must be 3 positive ints, got {self.pme_grid!r}")
@@ -113,6 +118,9 @@ class BaselineParityDeclaration:
 
         def _fmt_opt_int(val: int | None) -> str:
             return "none" if val is None else str(val)
+
+        def _fmt_opt_bool(val: bool | None) -> str:
+            return "none" if val is None else ("true" if val else "false")
 
         grid_str = (
             "none"
@@ -131,6 +139,9 @@ class BaselineParityDeclaration:
             "baseline_parity.timestep_fs": _fmt_opt_float(self.timestep_fs),
             "baseline_parity.nl_update_every": _fmt_opt_int(self.nl_update_every),
             "baseline_parity.ensemble": self.ensemble,
+            "baseline_parity.cmm_frequency": _fmt_opt_int(self.cmm_frequency),
+            "baseline_parity.dispersion_correction": _fmt_opt_bool(self.dispersion_correction),
+            "baseline_parity.hmr": _fmt_opt_bool(self.hmr),
         }
         for key, val in self.extra:
             out[f"baseline_parity.extra.{key}"] = str(val)
@@ -154,6 +165,11 @@ class BaselineParityDeclaration:
             "timestep_fs": None if self.timestep_fs is None else float(self.timestep_fs),
             "nl_update_every": None if self.nl_update_every is None else int(self.nl_update_every),
             "ensemble": self.ensemble,
+            "cmm_frequency": None if self.cmm_frequency is None else int(self.cmm_frequency),
+            "dispersion_correction": (
+                None if self.dispersion_correction is None else bool(self.dispersion_correction)
+            ),
+            "hmr": None if self.hmr is None else bool(self.hmr),
             "extra": {str(k): str(v) for k, v in self.extra},
         }
 
@@ -176,6 +192,9 @@ def diff_baseline_parity(
         "timestep_fs",
         "nl_update_every",
         "ensemble",
+        "cmm_frequency",
+        "dispersion_correction",
+        "hmr",
     )
     for name in core_fields:
         va = getattr(a, name)

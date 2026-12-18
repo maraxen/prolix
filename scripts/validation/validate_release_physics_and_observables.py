@@ -103,6 +103,7 @@ from prolix.physics.bonded_masked import (
 from prolix.physics.optimization import chunked_coulomb_energy_nl, chunked_lj_energy_nl
 from prolix.physics.pallas_gbsa_tile import build_gbsa_tile_pair_list, pallas_gbsa_tile
 from prolix.physics.settle import settle_langevin
+from prolix.profiling.tier_a import OpenMMDecomposedForces, decompose_openmm_system_forces
 from prolix.simulate import AKMA_TIME_UNIT_FS, BOLTZMANN_KCAL
 from scripts.benchmarks.openmm_cuda_guard import (
     all_floats_finite,
@@ -342,6 +343,26 @@ def _eval_openmm_decomposed(
         "total": e_total,
     }
     return terms, forces_A, prov
+
+
+def _eval_openmm_two_context_forces(
+    spec: ValidatedSystemSpec,
+    *,
+    precision: str,
+    allow_cpu_smoke: bool,
+) -> OpenMMDecomposedForces:
+    """Evaluate 2-context OpenMM per-term forces (`bonded`, `lj`, `coulomb_direct`, `coulomb_recip`, `exceptions_14`)."""
+    return decompose_openmm_system_forces(
+        spec.omm_system,
+        spec.positions_A,
+        open_context_fn=lambda sys_obj, integ: _open_openmm_context(
+            sys_obj,
+            integ,
+            precision=precision,
+            allow_cpu_smoke=allow_cpu_smoke,
+            caller=f"tier1_two_ctx_{precision}_{spec.name}",
+        ),
+    )
 
 
 def _rf_direct_coulomb_nl_energy(
