@@ -22,6 +22,7 @@ namespace {
 constexpr uint32_t kFullMask = 0xFFFFFFFFu;
 constexpr int32_t kBlockSize = 256;
 constexpr int32_t kWarpsPerBlock = kBlockSize / 32;  // 8
+constexpr int32_t kMaxSpmePlansPerDevice = 4;
 
 // C2OSpline<3> coefficients (matching prolix.constants.C2OSPLINE3_S_COEFFS).
 constexpr float kC2oS3C3 = 8.12993714f;
@@ -83,6 +84,7 @@ struct CachedSpmePlan {
   void* work_area = nullptr;
   float* mesh_buf = nullptr;
   cufftComplex* qhat_buf = nullptr;
+  uint64_t last_used = 0;
 };
 
 std::mutex& GetSpmeMutex() {
@@ -99,6 +101,90 @@ std::unordered_map<SpmePlanKey, std::unique_ptr<CachedSpmePlan>, SpmePlanKeyHash
   static auto* map =
       new std::unordered_map<SpmePlanKey, std::unique_ptr<CachedSpmePlan>, SpmePlanKeyHash>();
   return *map;
+}
+
+uint64_t& GetSpmeLruClock() {
+  static auto* clock = new uint64_t(0);
+  return *clock;
+}
+
+void TouchSpmePlanLocked(CachedSpmePlan* plan) {
+  if (plan != nullptr) {
+    plan->last_used = ++GetSpmeLruClock();
+  }
+}
+
+int32_t CountSpmePlansForDeviceLocked(int32_t eff_dev) {
+  int32_t n = 0;
+  for (const auto& kv : GetPlanMap()) {
+    if (kv.first.device_ordinal == eff_dev) {
+      ++n;
+    }
+  }
+  return n;
+}
+
+void DestroyCachedSpmePlanLocked(int32_t eff_dev, CachedSpmePlan* plan) {
+  if (plan == nullptr) {
+    return;
+  }
+  int prev_dev = 0;
+  const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+  if (!have_prev || prev_dev != static_cast<int>(eff_dev)) {
+    (void)cudaSetDevice(static_cast<int>(eff_dev));
+  }
+  const CufftApi& cufft = GetCufftApi();
+  if (cufft.destroy != nullptr) {
+    (void)cufft.destroy(plan->r2c_plan);
+    (void)cufft.destroy(plan->c2r_plan);
+  }
+  plan->r2c_plan = 0;
+  plan->c2r_plan = 0;
+  if (plan->work_area != nullptr) {
+    (void)cudaFree(plan->work_area);
+    plan->work_area = nullptr;
+  }
+  if (plan->mesh_buf != nullptr) {
+    (void)cudaFree(plan->mesh_buf);
+    plan->mesh_buf = nullptr;
+  }
+  if (plan->qhat_buf != nullptr) {
+    (void)cudaFree(plan->qhat_buf);
+    plan->qhat_buf = nullptr;
+  }
+  if (have_prev && prev_dev != static_cast<int>(eff_dev)) {
+    (void)cudaSetDevice(prev_dev);
+  }
+}
+
+void EvictLruSpmePlanForDeviceLocked(int32_t eff_dev) {
+  auto& map = GetPlanMap();
+  auto victim = map.end();
+  uint64_t oldest = ~uint64_t{0};
+  for (auto it = map.begin(); it != map.end(); ++it) {
+    if (it->first.device_ordinal != eff_dev) {
+      continue;
+    }
+    if (victim == map.end() || it->second->last_used < oldest) {
+      oldest = it->second->last_used;
+      victim = it;
+    }
+  }
+  if (victim == map.end()) {
+    return;
+  }
+  DestroyCachedSpmePlanLocked(eff_dev, victim->second.get());
+  map.erase(victim);
+}
+
+void EvictSpmePlansToCapLocked(int32_t eff_dev) {
+  while (CountSpmePlansForDeviceLocked(eff_dev) >= kMaxSpmePlansPerDevice) {
+    const int32_t before = CountSpmePlansForDeviceLocked(eff_dev);
+    EvictLruSpmePlanForDeviceLocked(eff_dev);
+    if (CountSpmePlansForDeviceLocked(eff_dev) >= before) {
+      break;
+    }
+  }
 }
 
 template <typename FnPtr>
@@ -182,7 +268,11 @@ CachedSpmePlan* FindSpmePlan(
   std::lock_guard<std::mutex> lock(GetSpmeMutex());
   auto& map = GetPlanMap();
   auto it = map.find(SpmePlanKey{eff_dev, B, kx, ky, kz});
-  return (it != map.end()) ? it->second.get() : nullptr;
+  if (it == map.end()) {
+    return nullptr;
+  }
+  TouchSpmePlanLocked(it->second.get());
+  return it->second.get();
 }
 
 ffi::Error GetOrCreateSpmePlan(
@@ -198,6 +288,7 @@ ffi::Error GetOrCreateSpmePlan(
   const SpmePlanKey key{eff_dev, B, kx, ky, kz};
   auto it = map.find(key);
   if (it != map.end()) {
+    TouchSpmePlanLocked(it->second.get());
     *out_plan = it->second.get();
     return ffi::Error::Success();
   }
@@ -333,7 +424,9 @@ ffi::Error GetOrCreateSpmePlan(
     return ffi::Error::Internal("cufftSetWorkArea(c2r) failed with code " + std::to_string(res));
   }
 
+  EvictSpmePlansToCapLocked(eff_dev);
   CachedSpmePlan* raw_ptr = plan.get();
+  TouchSpmePlanLocked(raw_ptr);
   map.emplace(key, std::move(plan));
   *out_plan = raw_ptr;
   return ffi::Error::Success();
@@ -834,6 +927,28 @@ ffi::Error SpmeFusedExecuteImpl(
 }
 
 }  // namespace
+
+extern "C" int32_t ProlixSpmeCacheSize(int32_t device_ordinal) {
+  const int32_t eff_dev = ResolveEffectiveDeviceOrdinal(device_ordinal);
+  std::lock_guard<std::mutex> lock(GetSpmeMutex());
+  return CountSpmePlansForDeviceLocked(eff_dev);
+}
+
+extern "C" int32_t ProlixSpmeReleaseCaches(void) {
+  std::lock_guard<std::mutex> lock(GetSpmeMutex());
+  auto& map = GetPlanMap();
+  const int32_t released = static_cast<int32_t>(map.size());
+  int prev_dev = 0;
+  const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+  for (auto& kv : map) {
+    DestroyCachedSpmePlanLocked(kv.first.device_ordinal, kv.second.get());
+  }
+  map.clear();
+  if (have_prev) {
+    (void)cudaSetDevice(prev_dev);
+  }
+  return released;
+}
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
     ProlixSpmeFusedInstantiateF32,

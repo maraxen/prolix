@@ -30,6 +30,7 @@ from prolix.ffi.spme import (
     ffi_spme_enabled,
     ffi_spme_fused_f32,
     ffi_spme_last_error,
+    prolix_ffi_release_caches,
     require_ffi_spme,
 )
 
@@ -58,6 +59,7 @@ __all__ = [
     "ffi_spme_enabled",
     "ffi_spme_fused_f32",
     "ffi_spme_last_error",
+    "prolix_ffi_release_caches",
     "require_ffi_nonbonded",
     "require_ffi_spme",
 ]

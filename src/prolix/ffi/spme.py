@@ -18,6 +18,7 @@ import numpy as np
 FFI_SPME_TARGET_NAME: str = "prolix_spme_fused_f32"
 _FFI_SPME_INSTANTIATE_SYMBOL: str = "ProlixSpmeFusedInstantiateF32"
 _FFI_SPME_EXECUTE_SYMBOL: str = "ProlixSpmeFusedExecuteF32"
+_FFI_SPME_RELEASE_CACHES_SYMBOL: str = "ProlixSpmeReleaseCaches"
 
 _SPME_FFI_LOCK = threading.Lock()
 _SPME_FFI_STATE: dict[str, Any] = {
@@ -54,6 +55,28 @@ def ffi_spme_last_error() -> str | None:
     """Return the most recent SPME FFI shared-library load/registration error, if any."""
     err = _SPME_FFI_STATE.get("last_error")
     return str(err) if err is not None else None
+
+
+def prolix_ffi_release_caches() -> int:
+    """Release cached CUDA SPME plans and return the number of plans destroyed.
+
+    Returns 0 when ``_prolix_ffi_cuda*.so`` is not loaded or ``ProlixSpmeReleaseCaches``
+    is absent, so CPU-only and non-FFI environments can call this unconditionally.
+    """
+    lib = _SPME_FFI_STATE.get("cdll")
+    if lib is None:
+        lib = _load_cuda_ffi_cdll()
+    if lib is None:
+        return 0
+    fn = getattr(lib, _FFI_SPME_RELEASE_CACHES_SYMBOL, None)
+    if fn is None:
+        return 0
+    try:
+        fn.argtypes = []
+        fn.restype = ctypes.c_int32
+        return int(fn())
+    except Exception:
+        return 0
 
 
 def _load_cuda_ffi_cdll() -> ctypes.CDLL | None:
