@@ -623,7 +623,7 @@ def make_energy_fn_pure(
     kwargs.get("electrostatic_splitting", kwargs.get("prolate_p1", "ewald"))
   )
   use_lj_pme = bool(kwargs.get("lj_pme", kwargs.get("use_lj_pme", False)))
-  exceptions_use_pbc = bool(kwargs.get("exceptions_use_pbc", False))
+  exceptions_use_pbc = bool(kwargs.get("exceptions_use_pbc", True))
   cutoff_lj = float(kwargs.get("cutoff", cutoff_distance))
   cutoff_elec_kw = kwargs.get("cutoff_elec")
   cutoff_elec_eff = float(cutoff_lj if cutoff_elec_kw is None else cutoff_elec_kw)
@@ -960,12 +960,13 @@ def make_energy_fn_pure(
         and grid_dims is not None
     ):
         _pallas_pme = pme.resolve_use_pallas_pme(kwargs.get("use_pallas_pme", use_pallas))
+        pme_alpha_arg = cast("Any", pme_alpha_p)
         e_recip = (
             pme.spme_reciprocal_energy(
-                r, charges_p, mask, box_arr, grid_dims, pme_alpha_p, pme_order, _pallas_pme
+                r, charges_p, mask, box_arr, grid_dims, pme_alpha_arg, pme_order, _pallas_pme
             )
-            + pme.spme_self_energy(charges_p, mask, pme_alpha_p)
-            + pme.spme_background_energy(charges_p, mask, pme_alpha_p, box_arr)
+            + pme.spme_self_energy(charges_p, mask, pme_alpha_arg)
+            + pme.spme_background_energy(charges_p, mask, pme_alpha_arg, box_arr)
         )
 
     e_solv = jnp.array(0.0, dtype=r.dtype)
@@ -1006,14 +1007,23 @@ def make_energy_fn_pure(
     return e_total + e_lj + e_direct + e_recip + e_tail + e_solv
 
   params = DifferentiableParams.from_system(physics_system)
+  is_none_leaf = lambda x: x is None
   if pme_alpha is not None:
-      params = eqx.tree_at(lambda p: p.pme_alpha, params, jnp.asarray(pme_alpha))
+      params = eqx.tree_at(
+          lambda p: p.pme_alpha, params, jnp.asarray(pme_alpha), is_leaf=is_none_leaf
+      )
   if exc_sig_static is not None:
-      params = eqx.tree_at(lambda p: p.exception_sigmas, params, jnp.asarray(exc_sig_static))
+      params = eqx.tree_at(
+          lambda p: p.exception_sigmas, params, jnp.asarray(exc_sig_static), is_leaf=is_none_leaf
+      )
   if exc_eps_static is not None:
-      params = eqx.tree_at(lambda p: p.exception_epsilons, params, jnp.asarray(exc_eps_static))
+      params = eqx.tree_at(
+          lambda p: p.exception_epsilons, params, jnp.asarray(exc_eps_static), is_leaf=is_none_leaf
+      )
   if exc_q_static is not None:
-      params = eqx.tree_at(lambda p: p.exception_chargeprods, params, jnp.asarray(exc_q_static))
+      params = eqx.tree_at(
+          lambda p: p.exception_chargeprods, params, jnp.asarray(exc_q_static), is_leaf=is_none_leaf
+      )
   return params, total_energy_pure_impl
 
 
