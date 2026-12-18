@@ -91,7 +91,7 @@ def _create_openmm_context(
 def _extract_group_state(ctx: Any, groups: set[int] | None = None) -> tuple[float, np.ndarray]:
     from openmm import unit as _omm_unit
 
-    unit = _omm_unit
+    unit: Any = _omm_unit
     st = (
         ctx.getState(getEnergy=True, getForces=True)
         if groups is None
@@ -175,7 +175,7 @@ def decompose_openmm_system_forces(
     import openmm as mm
     from openmm import unit as _omm_unit
 
-    unit = _omm_unit
+    unit: Any = _omm_unit
     pos_arr = np.asarray(positions_angstrom, dtype=np.float64)
     if pos_arr.ndim != 2 or pos_arr.shape[1] != 3:
         raise ValueError(f"positions_angstrom must have shape (N, 3), got {pos_arr.shape}")

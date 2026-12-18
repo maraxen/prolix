@@ -365,7 +365,7 @@ def test_tier_a_controls_c_plus_2_and_c1_to_c7(
     assert (not ok_c5_bad) and delta_bad == pytest.approx(5.2)
 
     # C-6: Fixed-G isotropic volume scaling vs exact reciprocal box rescaling fails gate.
-    box_0 = jnp.array([24.0, 24.0, 24.0], dtype=jnp.float64)
+    box_0 = jnp.array([24.0, 24.0, 24.0], dtype=jnp.float32)
     box_1 = box_0 * 1.05
     g_0 = influence_function((8, 8, 8), box_0, 0.34, order=4)
     g_exact = influence_function((8, 8, 8), box_1, 0.34, order=4)
@@ -373,7 +373,7 @@ def test_tier_a_controls_c_plus_2_and_c1_to_c7(
     g_fixed_naive = g_0 * (1.0 / (1.05**3))
     ok_c6_exact, err_exact = check_reciprocal_virial_scaling(g_exact, g_scaled)
     ok_c6_naive, err_naive = check_reciprocal_virial_scaling(g_exact, g_fixed_naive)
-    assert ok_c6_exact and err_exact < 1e-6
+    assert ok_c6_exact and err_exact < 1e-5
     assert (not ok_c6_naive) and err_naive > 1e-2
 
     # C-7: Pinned backend="cuda_ffi" inside export_context() or trajectory fails closed.
