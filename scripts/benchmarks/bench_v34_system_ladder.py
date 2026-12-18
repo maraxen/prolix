@@ -99,6 +99,12 @@ def _clear_all_caches() -> None:
     _SINGLE_INFERENCE_CACHE.clear()
     _STACKED_INFERENCE_CACHE.clear()
     _STACKED_JIT_FN_CACHE.clear()
+    try:
+        from prolix.ffi import prolix_ffi_release_caches
+
+        prolix_ffi_release_caches()
+    except Exception:
+        pass
 
 
 def build_holo_protein_ligand_bundle(

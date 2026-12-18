@@ -351,6 +351,12 @@ def _init_jax_and_dhfr_bundle():
         _STACKED_JIT_FN_CACHE.clear()
         if clear_jax:
             jax.clear_caches()
+            try:
+                from prolix.ffi import prolix_ffi_release_caches
+
+                prolix_ffi_release_caches()
+            except Exception:
+                pass
         gc.collect()
 
     return (
