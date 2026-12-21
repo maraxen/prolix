@@ -54,9 +54,10 @@ def _make_waterish_system(*, n_lj: int = 32, n_h: int = 32, box_len: float = 28.
     rng = np.random.default_rng(seed)
     n_atoms = n_lj + n_h
     pos = np.zeros((n_atoms, 3), dtype=np.float64)
-    # LJ tile clustered near origin; Coulomb-only H clustered nearby but distinct.
-    pos[:n_lj] = rng.uniform(2.0, 8.0, size=(n_lj, 3))
-    pos[n_lj:] = rng.uniform(10.0, 16.0, size=(n_h, 3))
+    # Space atoms on a jittered 3D lattice so LJ overlaps never swamp float32 Coulomb differences.
+    grid = np.array([(i, j, k) for i in range(4) for j in range(4) for k in range(4)], dtype=np.float64)
+    pos[:n_lj] = 2.0 + 3.2 * grid[:n_lj] + rng.uniform(-0.15, 0.15, size=(n_lj, 3))
+    pos[n_lj:] = 2.0 + 3.2 * grid[n_lj : n_lj + n_h] + rng.uniform(-0.15, 0.15, size=(n_h, 3))
     q = rng.uniform(-0.4, 0.4, size=n_atoms)
     q = q - np.mean(q)
     sig = np.full(n_atoms, 3.1, dtype=np.float64)

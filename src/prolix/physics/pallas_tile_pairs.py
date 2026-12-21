@@ -1984,11 +1984,11 @@ def _discover_pairs_gpu(  # noqa: PLR0913
             jax.ShapeDtypeStruct((B * out_stride,), jnp.int32),
         ]
         emit_specs = [any_spec, any_spec]
-        emit_aliases: dict[int, int] = {32: 0, 33: 1}
+        emit_aliases: dict[int, int] = {30: 0, 31: 1}
         if fuse_cmask:
             emit_shapes.append(jax.ShapeDtypeStruct((B * out_stride,), jnp.int32))
             emit_specs.append(any_spec)
-            emit_aliases[34] = 2
+            emit_aliases[32] = 2
 
         emit_out = pl.pallas_call(
             _pair_kernel,
