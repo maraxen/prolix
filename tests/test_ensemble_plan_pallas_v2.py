@@ -1648,9 +1648,10 @@ def test_pallas_v25_spme_active_ad_charge_gradient_gating(monkeypatch):
 
 def test_pallas_v26_spme_float32_fft_and_single_megakernel_store_and_grid_points(monkeypatch):
     """MK-36, MK-41, MK-42:
-    1. Under jax_enable_x64=True and use_pallas_pme=True, _spme_fwd and _spme_cached_fwd run 3D FFTs
-       in float32/complex64 (theta_norm.dtype == float32) while returning float64 energy and forces,
-       for both 1D (3,) and 2D batched orthorhombic (B, 3) boxes (including B=3).
+    1. Under jax_enable_x64=True and use_pallas_pme=True, float64 positions skip the
+       float32-only Pallas PME path so _spme_fwd and _spme_cached_fwd keep float64
+       theta_norm and return float64 energy and forces, for both 1D (3,) and 2D
+       batched orthorhombic (B, 3) boxes (including B=3).
     2. pallas_bonded_and_nonbonded_nl_fused with total_bonded_blocks == 0 and with mixed bonded
        protein blocks + pure-solvent blocks (blk_has_bonded direct _pl_store fast path) matches
        separate kernels to float32 precision.
@@ -1683,16 +1684,16 @@ def test_pallas_v26_spme_float32_fft_and_single_megakernel_store_and_grid_points
         box_f64 = jnp.array([20.0, 20.0, 20.0], dtype=jnp.float64)
         grid_dims = (16, 16, 16)
 
-        # 1a. Verify _spme_fwd and _spme_cached_fwd produce float32 theta_norm when use_pallas_pme=True
+        # 1a. float64 positions skip float32 Pallas PME; theta_norm stays float64
         e_fwd, res_fwd = _spme_fwd(pos_f64, q_f64, mask, box_f64, grid_dims, 0.34, 4, True)
         theta_norm_fwd = res_fwd[4]
-        assert theta_norm_fwd.dtype == jnp.float32
+        assert theta_norm_fwd.dtype == jnp.float64
         assert e_fwd.dtype == jnp.float64
 
         G_dummy = jnp.ones((16, 16, 9), dtype=jnp.float64)
         e_cfwd, res_cfwd = _spme_cached_fwd(pos_f64, q_f64, mask, G_dummy, box_f64, grid_dims, 0.34, 4, True)
         theta_norm_cfwd = res_cfwd[4]
-        assert theta_norm_cfwd.dtype == jnp.float32
+        assert theta_norm_cfwd.dtype == jnp.float64
         assert e_cfwd.dtype == jnp.float64
 
         # Verify end-to-end energy and force parity against XLA float64 reference
@@ -1716,7 +1717,7 @@ def test_pallas_v26_spme_float32_fft_and_single_megakernel_store_and_grid_points
                 axis=0,
             )
             e_b_fwd, res_b_fwd = _spme_fwd(pos_b, q_b, mask_b, box_b, grid_dims, 0.34, 4, True)
-            assert res_b_fwd[4].dtype == jnp.float32
+            assert res_b_fwd[4].dtype == jnp.float64
             assert e_b_fwd.shape == (B_test,) and e_b_fwd.dtype == jnp.float64
 
             g_b = jax.grad(

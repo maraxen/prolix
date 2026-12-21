@@ -57,10 +57,10 @@ def _force_float32():
 
     This test guards the actual float32 production path debt 761 wires
     into ``EnsemblePlan`` (matching this session's own benchmark
-    measurements), not a from-scratch x64 parity claim. (Under x64 this
-    test also surfaces an unrelated, separate float32/float64 mixing bug
-    in ``pme.py``'s ``spme_energy_with_forces`` -- filed as its own debt
-    item rather than fixed here, out of debt 761's scope.)
+    measurements), not a from-scratch x64 parity claim. The ``pme.py``
+    x64 float32/float64 mixing bug in ``spme_energy_with_forces`` (debts
+    832/835) is fixed; this fixture still forces ``_force_float32``
+    because the slow test specifically guards the float32 production path.
     """
     previous = jax.config.jax_enable_x64
     jax.config.update("jax_enable_x64", False)
