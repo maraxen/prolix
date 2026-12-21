@@ -1749,7 +1749,17 @@ def make_bundle_from_system(
     else:
         raw_coeffs = jnp.zeros((1, 24, 24, 16), dtype=jnp.float32)
 
+    cmap_g_n = (
+        int(cmap_g.shape[0])
+        if cmap_g is not None and getattr(cmap_g, "size", 0) > 0
+        else 0
+    )
     n_maps = int(raw_coeffs.shape[0])
+    # Unique map tables are indexed by cmap_indices and can outnumber torsion
+    # rows (1UAO + ff19SB: nc=8, n_maps=16). Per-torsion expanded grids have
+    # axis-0 == nc; do not treat that length as a unique-map count.
+    if cmap_g_n > n_maps and (nc == 0 or cmap_g_n != nc):
+        n_maps = cmap_g_n
     mb = _nb(max(n_maps, 1), CMAP_MAP_BUCKETS)
     grid_dim_1 = int(raw_coeffs.shape[1]) if raw_coeffs.ndim == 4 else 24
     grid_dim_2 = int(raw_coeffs.shape[2]) if raw_coeffs.ndim == 4 else 24
@@ -1925,7 +1935,7 @@ def make_bundle_from_system(
         cmap_torsion_idx=_pad_2d(cmap_t, cb, 8 if (cmap_t is not None and getattr(cmap_t, "ndim", 0) == 2 and cmap_t.shape[-1] == 8) else 5, dtype=jnp.int32),
         cmap_energy_grids=_pad_3d(
             cmap_g,
-            cb,
+            mb,
             int(cmap_g.shape[1]) if cmap_g is not None and getattr(cmap_g, "size", 0) else grid_dim_1,
             int(cmap_g.shape[2]) if cmap_g is not None and getattr(cmap_g, "size", 0) else grid_dim_2,
             dtype=jnp.float32,

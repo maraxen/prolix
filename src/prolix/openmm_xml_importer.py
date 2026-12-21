@@ -1091,18 +1091,12 @@ def bundle_from_openmm_system_xml(
         excl_dense_scales_vdw = jnp.ones((a, _EXCL_DENSE_MAX), dtype=jnp.float32)
         excl_dense_scales_elec = jnp.ones((a, _EXCL_DENSE_MAX), dtype=jnp.float32)
 
-    # Expand per-torsion CMAP energy grids to (cb, G, G)
+    # Unique CMAP energy grids pad to the map bucket (mb), matching cmap_coeffs.
     g_size = int(data.cmap_coeffs.shape[1]) if data.cmap_coeffs.ndim == 4 else 24
-    if nc > 0 and n_maps > 0:
-        safe_m = jnp.clip(data.cmap_indices, 0, max(n_maps - 1, 0))
-        per_torsion_grids = data.cmap_energy_grids[safe_m]
-        cmap_energy_grids_padded = _pad_3d(
-            per_torsion_grids, cb, g_size, g_size, dtype=jnp.float32
-        )
-    else:
-        cmap_energy_grids_padded = jnp.zeros(
-            (cb, g_size, g_size), dtype=jnp.float32
-        )
+    mb = _nb(max(n_maps, 1), CMAP_MAP_BUCKETS)
+    cmap_energy_grids_padded = _pad_3d(
+        data.cmap_energy_grids, mb, g_size, g_size, dtype=jnp.float32
+    )
 
     bc: Literal["free", "periodic"] = (
         boundary_condition

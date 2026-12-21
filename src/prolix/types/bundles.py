@@ -216,9 +216,10 @@ class MolecularBundle(eqx.Module):
     urey_bradley_mask: Bool[Array, "U"]  # noqa: UP037
     n_urey_bradley: Int[Array, ""]  # Real count
 
-    # CMAP cross-term tables (padded to CMAP_BUCKETS)
+    # CMAP cross-term tables. Torsion rows pad to CMAP_BUCKETS; unique energy
+    # grids pad to CMAP_MAP_BUCKETS and are indexed by cmap_indices.
     cmap_torsion_idx: Int[Array, "CM 8"]
-    cmap_energy_grids: Float[Array, "CM G G"]
+    cmap_energy_grids: Float[Array, "M G G"]
     cmap_mask: Bool[Array, "CM"]  # noqa: UP037
     n_cmap: Int[Array, ""]  # Real count
 

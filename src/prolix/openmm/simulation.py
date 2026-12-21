@@ -1356,7 +1356,7 @@ def _re_pad_bundle_to_spec(bundle: MolecularBundle, target_spec: MolecularShapeS
         urey_bradley_params=_pad_axis0(bundle.urey_bradley_params, ab, 0.0),
         urey_bradley_mask=_pad_axis0(bundle.urey_bradley_mask, ab, False),
         cmap_torsion_idx=_pad_axis0(bundle.cmap_torsion_idx, cb, 0),
-        cmap_energy_grids=_pad_axis0(bundle.cmap_energy_grids, cb, 0.0),
+        cmap_energy_grids=_pad_axis0(bundle.cmap_energy_grids, mb, 0.0),
         cmap_mask=_pad_axis0(bundle.cmap_mask, cb, False),
         cmap_indices=_pad_axis0(bundle.cmap_indices, cb, 0),
         cmap_coeffs=_pad_axis0(bundle.cmap_coeffs, mb, 0.0),
