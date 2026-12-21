@@ -1,10 +1,13 @@
 """Fast synthetic x64 VJP parity for SPME + FlashMD (debts 832/835).
 
-Under ``jax_enable_x64=True``, float64 positions must keep SPME and
-``flash_explicit_forces`` in float64 end-to-end, including ``jax.grad``,
-even when ``use_pallas_pme=True``. The float32-only Pallas PME path is
-skipped for float64 so it cannot mix dtypes with the float64 direct-space
-cotangents.
+Under ``jax_enable_x64=True``:
+- Pure-JAX SPME and FlashMD (``use_pallas=False``) stay strictly ``float64``
+  end-to-end, including ``jax.grad``, and match the dense x64 reference to
+  ``rtol=1e-10, atol=1e-10``.
+- Mixed-precision Pallas SPME and FlashMD (``use_pallas=True``) dispatch the
+  float32-internal GPU Pallas kernels without dtype-mix crashes, return
+  ``float64`` outputs, and match the dense x64 reference within float32
+  tolerance (``rtol=1e-4, atol=1.0``).
 """
 
 from __future__ import annotations
@@ -14,6 +17,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax.scipy.special import erfc
+
+from proxide.physics.constants import COULOMB_CONSTANT
 
 from prolix.padding import PaddedSystem
 from prolix.physics import explicit_corrections, pbc
@@ -25,7 +30,6 @@ from prolix.physics.pme import (
     spme_energy_with_forces,
 )
 
-COULOMB_CONSTANT = 332.06371329919216
 _N = 8
 _BOX = 20.0
 _ALPHA = 0.34
@@ -214,61 +218,94 @@ def _dense_explicit_energy(positions: jnp.ndarray, sys: PaddedSystem) -> jnp.nda
 
 
 def test_spme_and_flash_x64_vjp_matches_dense_reference(enable_x64):
-    """PME + FlashMD stay float64 under x64 and match the dense x64 reference."""
+    """Pure-JAX x64 stays float64 at 1e-10; Pallas mixed x64 matches at f32 tolerance."""
     sys = _tiny_periodic_system()
     pos = sys.positions
     box = jnp.asarray(sys.box_size, dtype=jnp.float64)
-    grid_dims = compute_pme_grid_dims(
-        sys.box_size, float(np.mean(np.asarray(sys.box_size))) / float(_GRID_POINTS)
-    )
+    grid_spacing = float(np.mean(np.asarray(sys.box_size))) / float(_GRID_POINTS)
+    grid_dims = compute_pme_grid_dims(sys.box_size, grid_spacing)
 
-    e_pme, g_pme = jax.value_and_grad(
-        lambda r: spme_energy_with_forces(
-            r, sys.charges, sys.atom_mask, box, grid_dims, _ALPHA, 4, True
-        )
-    )(pos)
+    # 1. Pure-JAX x64 path (use_pallas=False): strict float64 end-to-end parity.
     e_pme_ref, g_pme_ref = jax.value_and_grad(
         lambda r: spme_energy_with_forces(
             r, sys.charges, sys.atom_mask, box, grid_dims, _ALPHA, 4, False
         )
     )(pos)
-    assert e_pme.dtype == jnp.float64
-    assert g_pme.dtype == jnp.float64
-    np.testing.assert_allclose(np.asarray(e_pme), np.asarray(e_pme_ref), rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(np.asarray(g_pme), np.asarray(g_pme_ref), rtol=1e-12, atol=1e-12)
+    assert e_pme_ref.dtype == jnp.float64
+    assert g_pme_ref.dtype == jnp.float64
 
-    recip_fn = make_spme_energy_fn(
+    recip_fn_x64 = make_spme_energy_fn(
         box_size=sys.box_size,
         alpha=_ALPHA,
-        grid_spacing=float(np.mean(np.asarray(sys.box_size))) / float(_GRID_POINTS),
-        use_pallas_pme=True,
+        grid_spacing=grid_spacing,
+        use_pallas_pme=False,
     )
-    e_cached = recip_fn(pos, sys.charges, sys.atom_mask)
-    g_cached = jax.grad(lambda r: recip_fn(r, sys.charges, sys.atom_mask))(pos)
-    assert e_cached.dtype == jnp.float64
-    assert g_cached.dtype == jnp.float64
+    e_cached_x64 = recip_fn_x64(pos, sys.charges, sys.atom_mask)
+    g_cached_x64 = jax.grad(lambda r: recip_fn_x64(r, sys.charges, sys.atom_mask))(pos)
+    assert e_cached_x64.dtype == jnp.float64
+    assert g_cached_x64.dtype == jnp.float64
 
-    e_flash = flash_explicit_energy(sys, T=_T, remat=False, use_pallas=True)
-    f_flash = flash_explicit_forces(sys, T=_T, remat=False, use_pallas=True)
-    assert e_flash.dtype == jnp.float64
-    assert f_flash.dtype == jnp.float64
-    assert jnp.all(jnp.isfinite(f_flash))
+    e_flash_x64 = flash_explicit_energy(sys, T=_T, remat=False, use_pallas=False)
+    f_flash_x64 = flash_explicit_forces(sys, T=_T, remat=False, use_pallas=False)
+    assert e_flash_x64.dtype == jnp.float64
+    assert f_flash_x64.dtype == jnp.float64
+    assert jnp.all(jnp.isfinite(f_flash_x64))
 
     e_dense = _dense_explicit_energy(pos, sys)
     f_dense = -jax.grad(lambda r: _dense_explicit_energy(r, sys))(pos)
-    g_flash = jax.grad(
+    g_flash_x64 = jax.grad(
         lambda r: flash_explicit_energy(
-            sys.replace(positions=r), T=_T, remat=False, use_pallas=True
+            sys.replace(positions=r), T=_T, remat=False, use_pallas=False
         )
     )(pos)
     assert e_dense.dtype == jnp.float64
     assert f_dense.dtype == jnp.float64
-    assert g_flash.dtype == jnp.float64
+    assert g_flash_x64.dtype == jnp.float64
 
-    np.testing.assert_allclose(np.asarray(e_flash), np.asarray(e_dense), rtol=1e-8, atol=1e-8)
     np.testing.assert_allclose(
-        np.asarray(f_flash), np.asarray(f_dense), rtol=1e-8, atol=1e-8
+        np.asarray(e_flash_x64), np.asarray(e_dense), rtol=1e-10, atol=1e-10
     )
     np.testing.assert_allclose(
-        np.asarray(-g_flash), np.asarray(f_flash), rtol=1e-10, atol=1e-10
+        np.asarray(f_flash_x64), np.asarray(f_dense), rtol=1e-10, atol=1e-10
     )
+    np.testing.assert_allclose(
+        np.asarray(-g_flash_x64), np.asarray(f_flash_x64), rtol=1e-10, atol=1e-10
+    )
+
+    # 2. Mixed-precision Pallas path under x64 (use_pallas=True): no dtype-mix crash,
+    #    returns float64 outputs, matches dense x64 within float32 kernel tolerance.
+    e_pme_p, g_pme_p = jax.value_and_grad(
+        lambda r: spme_energy_with_forces(
+            r, sys.charges, sys.atom_mask, box, grid_dims, _ALPHA, 4, True
+        )
+    )(pos)
+    assert e_pme_p.dtype == jnp.float64
+    assert g_pme_p.dtype == jnp.float64
+    np.testing.assert_allclose(np.asarray(e_pme_p), np.asarray(e_pme_ref), rtol=1e-4, atol=1.0)
+    np.testing.assert_allclose(np.asarray(g_pme_p), np.asarray(g_pme_ref), rtol=1e-4, atol=1.0)
+
+    recip_fn_p = make_spme_energy_fn(
+        box_size=sys.box_size,
+        alpha=_ALPHA,
+        grid_spacing=grid_spacing,
+        use_pallas_pme=True,
+    )
+    e_cached_p = recip_fn_p(pos, sys.charges, sys.atom_mask)
+    g_cached_p = jax.grad(lambda r: recip_fn_p(r, sys.charges, sys.atom_mask))(pos)
+    assert e_cached_p.dtype == jnp.float64
+    assert g_cached_p.dtype == jnp.float64
+
+    e_flash_p = flash_explicit_energy(sys, T=_T, remat=False, use_pallas=True)
+    f_flash_p = flash_explicit_forces(sys, T=_T, remat=False, use_pallas=True)
+    g_flash_p = jax.grad(
+        lambda r: flash_explicit_energy(
+            sys.replace(positions=r), T=_T, remat=False, use_pallas=True
+        )
+    )(pos)
+    assert e_flash_p.dtype == jnp.float64
+    assert f_flash_p.dtype == jnp.float64
+    assert g_flash_p.dtype == jnp.float64
+    assert jnp.all(jnp.isfinite(f_flash_p))
+    np.testing.assert_allclose(np.asarray(e_flash_p), np.asarray(e_dense), rtol=1e-4, atol=1.0)
+    np.testing.assert_allclose(np.asarray(f_flash_p), np.asarray(f_dense), rtol=1e-4, atol=1.0)
+    np.testing.assert_allclose(np.asarray(-g_flash_p), np.asarray(f_flash_p), rtol=1e-4, atol=1.0)

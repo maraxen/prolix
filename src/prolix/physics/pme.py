@@ -514,25 +514,6 @@ def _pallas_interpret() -> bool:
     return not _triton_gpu_available()
 
 
-def _pallas_pme_float32_path(
-    use_pallas_pme: bool,
-    positions: jnp.ndarray,
-    box_size: jnp.ndarray | np.ndarray,
-) -> bool:
-    """True when the float32-only GPU Pallas PME kernels may run.
-
-    GPU Pallas PME is a float32 production path. Under ``jax_enable_x64=True``
-    with ``positions.dtype == float64``, skip it so SPME forward/backward stay
-    float64 end-to-end (debts 832/835). Float32 GPU Pallas is unchanged.
-    """
-    return (
-        bool(use_pallas_pme)
-        and not in_export_context()
-        and positions.dtype == jnp.float32
-        and _is_ortho_box(positions, box_size)
-    )
-
-
 def spread_charges(
     positions: jnp.ndarray,
     charges: jnp.ndarray,
@@ -544,7 +525,7 @@ def spread_charges(
 ) -> jnp.ndarray:
     """Spread charges onto FFT grid using B-spline interpolation."""
 
-    if _pallas_pme_float32_path(use_pallas_pme, positions, box_size):
+    if use_pallas_pme and not in_export_context() and _is_ortho_box(positions, box_size):
         backend = "gpu" if not _pallas_interpret() else "cpu"
         spread_op = make_spread_op(
             grid_dims, order, context=Context(kernels=True, backend=backend)
@@ -682,8 +663,7 @@ def spme_reciprocal_energy(
 ) -> jnp.ndarray:
     orig_dtype = positions.dtype
     is_ortho = _is_ortho_box(positions, box_size)
-    use_pallas_f32 = _pallas_pme_float32_path(use_pallas_pme, positions, box_size)
-    if use_pallas_f32:
+    if use_pallas_pme and not in_export_context() and is_ortho:
         pos_w = positions.astype(jnp.float32)
         q_w = charges.astype(jnp.float32)
         box_w = jnp.asarray(box_size, dtype=jnp.float32)
@@ -692,9 +672,9 @@ def spme_reciprocal_energy(
         q_w = jnp.asarray(charges, dtype=orig_dtype)
         box_w = jnp.asarray(box_size, dtype=orig_dtype)
     Q = spread_charges(
-        pos_w, q_w, atom_mask, box_w, grid_dims, order, use_pallas_f32
+        pos_w, q_w, atom_mask, box_w, grid_dims, order, use_pallas_pme
     )
-    if use_pallas_f32:
+    if use_pallas_pme and not in_export_context() and is_ortho:
         Q = jnp.asarray(Q, dtype=jnp.float32)
     Q_hat = jnp.fft.rfftn(Q, s=grid_dims, axes=(-3, -2, -1))
     if is_ortho and box_w.ndim == 2:
@@ -805,8 +785,7 @@ def _spme_fwd(
     Kx, Ky, Kz = grid_dims
     orig_dtype = positions_v.dtype
     is_ortho = _is_ortho_box(positions_v, box_size_v)
-    use_pallas_f32 = _pallas_pme_float32_path(use_pallas_pme, positions_v, box_size_v)
-    if use_pallas_f32:
+    if use_pallas_pme and not in_export_context() and is_ortho:
         pos_w = positions_v.astype(jnp.float32)
         q_w = charges_v.astype(jnp.float32)
         box_w = jnp.asarray(box_size_v, dtype=jnp.float32)
@@ -815,9 +794,9 @@ def _spme_fwd(
         q_w = jnp.asarray(charges_v, dtype=orig_dtype)
         box_w = jnp.asarray(box_size_v, dtype=orig_dtype)
     Q = spread_charges(
-        pos_w, q_w, atom_mask_v, box_w, grid_dims, order, use_pallas_f32
+        pos_w, q_w, atom_mask_v, box_w, grid_dims, order, use_pallas_pme
     )
-    if use_pallas_f32:
+    if use_pallas_pme and not in_export_context() and is_ortho:
         Q = jnp.asarray(Q, dtype=jnp.float32)
     with jax.named_scope("pme_fft_forward"):
         Q_hat = jnp.fft.rfftn(Q, s=grid_dims, axes=(-3, -2, -1))
@@ -875,7 +854,7 @@ def _spme_bwd(grid_dims, alpha, order, use_pallas_pme, deconv_mode, residuals, g
         )
 
     # StableHLO guardrail: export_context() must force pure XLA in the backward pass too.
-    if _pallas_pme_float32_path(use_pallas_pme, positions, box_arr):
+    if use_pallas_pme and not in_export_context() and _is_ortho_box(positions, box_arr):
         backend = "gpu" if not _pallas_interpret() else "cpu"
         gather_op = make_gather_op(
             grid_dims,
@@ -965,8 +944,8 @@ def _spme_energy_with_forces_cached(
 ) -> jnp.ndarray:
     Kx, Ky, Kz = grid_dims
     orig_dtype = positions.dtype
-    use_pallas_f32 = _pallas_pme_float32_path(use_pallas_pme, positions, box_size)
-    if use_pallas_f32:
+    is_ortho = _is_ortho_box(positions, box_size)
+    if use_pallas_pme and not in_export_context() and is_ortho:
         pos_w = positions.astype(jnp.float32)
         q_w = charges.astype(jnp.float32)
         box_w = jnp.asarray(box_size, dtype=jnp.float32)
@@ -975,9 +954,9 @@ def _spme_energy_with_forces_cached(
         q_w = jnp.asarray(charges, dtype=orig_dtype)
         box_w = jnp.asarray(box_size, dtype=orig_dtype)
     Q = spread_charges(
-        pos_w, q_w, atom_mask, box_w, grid_dims, order, use_pallas_f32
+        pos_w, q_w, atom_mask, box_w, grid_dims, order, use_pallas_pme
     )
-    if use_pallas_f32:
+    if use_pallas_pme and not in_export_context() and is_ortho:
         Q = jnp.asarray(Q, dtype=jnp.float32)
     Q_hat = jnp.fft.rfftn(Q, s=grid_dims, axes=(-3, -2, -1))
     G = G_cached.astype(Q.dtype)
@@ -1009,8 +988,8 @@ def _spme_cached_fwd(
 
     Kx, Ky, Kz = grid_dims
     orig_dtype = positions_v.dtype
-    use_pallas_f32 = _pallas_pme_float32_path(use_pallas_pme, positions_v, box_size_v)
-    if use_pallas_f32:
+    is_ortho = _is_ortho_box(positions_v, box_size_v)
+    if use_pallas_pme and not in_export_context() and is_ortho:
         pos_w = positions_v.astype(jnp.float32)
         q_w = charges_v.astype(jnp.float32)
         box_w = jnp.asarray(box_size_v, dtype=jnp.float32)
@@ -1019,9 +998,9 @@ def _spme_cached_fwd(
         q_w = jnp.asarray(charges_v, dtype=orig_dtype)
         box_w = jnp.asarray(box_size_v, dtype=orig_dtype)
     Q = spread_charges(
-        pos_w, q_w, atom_mask_v, box_w, grid_dims, order, use_pallas_f32
+        pos_w, q_w, atom_mask_v, box_w, grid_dims, order, use_pallas_pme
     )
-    if use_pallas_f32:
+    if use_pallas_pme and not in_export_context() and is_ortho:
         Q = jnp.asarray(Q, dtype=jnp.float32)
     with jax.named_scope("pme_fft_forward"):
         Q_hat = jnp.fft.rfftn(Q, s=grid_dims, axes=(-3, -2, -1))
@@ -1083,7 +1062,7 @@ def _spme_forces_from_theta(
 ) -> jnp.ndarray:
     dtype = positions.dtype
     box_arr = jnp.asarray(box_size, dtype=dtype)
-    if _pallas_pme_float32_path(use_pallas_pme, positions, box_arr):
+    if use_pallas_pme and not in_export_context() and _is_ortho_box(positions, box_arr):
         backend = "gpu" if not _pallas_interpret() else "cpu"
         gather_op = make_gather_op(
             grid_dims,
@@ -1260,8 +1239,7 @@ def spme_forces(
     Kx, Ky, Kz = grid_dims
     orig_dtype = positions.dtype
     is_ortho = _is_ortho_box(positions, box_size)
-    use_pallas_f32 = _pallas_pme_float32_path(use_pallas_pme, positions, box_size)
-    if use_pallas_f32:
+    if use_pallas_pme and not in_export_context() and is_ortho:
         pos_w = positions.astype(jnp.float32)
         q_w = charges.astype(jnp.float32)
         box_w = jnp.asarray(box_size, dtype=jnp.float32)
@@ -1270,9 +1248,9 @@ def spme_forces(
         q_w = jnp.asarray(charges, dtype=orig_dtype)
         box_w = jnp.asarray(box_size, dtype=orig_dtype)
     Q = spread_charges(
-        pos_w, q_w, atom_mask, box_w, grid_dims, order, use_pallas_f32
+        pos_w, q_w, atom_mask, box_w, grid_dims, order, use_pallas_pme
     )
-    if use_pallas_f32:
+    if use_pallas_pme and not in_export_context() and is_ortho:
         Q = jnp.asarray(Q, dtype=jnp.float32)
     with jax.named_scope("pme_fft_forward"):
         Q_hat = jnp.fft.rfftn(Q, s=grid_dims, axes=(-3, -2, -1))
@@ -1297,7 +1275,7 @@ def spme_forces(
         theta,
         grid_dims,
         order,
-        use_pallas_f32,
+        use_pallas_pme,
         force_scale=force_scale,
     ).astype(orig_dtype)
 
@@ -1314,8 +1292,8 @@ def _spme_forces_cached(
 ) -> jnp.ndarray:
     Kx, Ky, Kz = grid_dims
     orig_dtype = positions.dtype
-    use_pallas_f32 = _pallas_pme_float32_path(use_pallas_pme, positions, box_size)
-    if use_pallas_f32:
+    is_ortho = _is_ortho_box(positions, box_size)
+    if use_pallas_pme and not in_export_context() and is_ortho:
         pos_w = positions.astype(jnp.float32)
         q_w = charges.astype(jnp.float32)
         box_w = jnp.asarray(box_size, dtype=jnp.float32)
@@ -1324,9 +1302,9 @@ def _spme_forces_cached(
         q_w = jnp.asarray(charges, dtype=orig_dtype)
         box_w = jnp.asarray(box_size, dtype=orig_dtype)
     Q = spread_charges(
-        pos_w, q_w, atom_mask, box_w, grid_dims, order, use_pallas_f32
+        pos_w, q_w, atom_mask, box_w, grid_dims, order, use_pallas_pme
     )
-    if use_pallas_f32:
+    if use_pallas_pme and not in_export_context() and is_ortho:
         Q = jnp.asarray(Q, dtype=jnp.float32)
     with jax.named_scope("pme_fft_forward"):
         Q_hat = jnp.fft.rfftn(Q, s=grid_dims, axes=(-3, -2, -1))
@@ -1343,7 +1321,7 @@ def _spme_forces_cached(
         theta,
         grid_dims,
         order,
-        use_pallas_f32,
+        use_pallas_pme,
         force_scale=force_scale,
     ).astype(orig_dtype)
 
@@ -1387,11 +1365,7 @@ def make_spme_energy_fn(
         if return_forces:
             def _cached_force_fn(positions, charges, atom_mask, box=None):
                 use_p = pallas and not in_export_context()
-                g_dtype = (
-                    jnp.float32
-                    if (use_p and is_ortho_host and positions.dtype == jnp.float32)
-                    else positions.dtype
-                )
+                g_dtype = jnp.float32 if (use_p and is_ortho_host) else positions.dtype
                 g_np = G_cached_f32_np if g_dtype == jnp.float32 else G_cached_np
                 g_dev = jnp.asarray(g_np, dtype=g_dtype)
                 if box is not None:
@@ -1423,11 +1397,7 @@ def make_spme_energy_fn(
 
         def _cached_fn(positions, charges, atom_mask, box=None):
             use_p = pallas and not in_export_context()
-            g_dtype = (
-                jnp.float32
-                if (use_p and is_ortho_host and positions.dtype == jnp.float32)
-                else positions.dtype
-            )
+            g_dtype = jnp.float32 if (use_p and is_ortho_host) else positions.dtype
             g_np = G_cached_f32_np if g_dtype == jnp.float32 else G_cached_np
             g_dev = jnp.asarray(g_np, dtype=g_dtype)
             if box is not None:
