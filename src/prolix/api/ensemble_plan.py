@@ -991,6 +991,7 @@ def _compute_morton_npt_vol_constants(
     do_pme: bool = True,
     pme_alpha: float = 0.34,
     is_prolate_pme: bool = False,
+    cutoff_elec: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Precompute volume-invariant NPT barostat constants ``(c_tail_b, c_net_q_b)``.
 
@@ -1014,7 +1015,12 @@ def _compute_morton_npt_vol_constants(
     alpha_f = float(pme_alpha)
     if is_prolate_pme:
         bg_prefactor = (
-            float(COULOMB_CONSTANT) * float(prolate_p1_dc_coeff(float(cutoff)))
+            float(COULOMB_CONSTANT)
+            * float(
+                prolate_p1_dc_coeff(
+                    float(cutoff if cutoff_elec is None else cutoff_elec)
+                )
+            )
             if do_pme
             else 0.0
         )
@@ -1618,7 +1624,22 @@ class EnsemblePlan(Generic[_TrajT_co]):
                     f"cutoff_elec_angstrom ({cutoff_elec} A) must be <= cutoff ({cutoff} A)."
                 )
         else:
-            cutoff_elec = cutoff
+            nlc_elec_obj = getattr(nb_cfg, "neighbor_list", None) if nb_cfg is not None else None
+            raw_nlc_elec = (
+                getattr(nlc_elec_obj, "cutoff_elec", None) if nlc_elec_obj is not None else None
+            )
+            if raw_nlc_elec is not None:
+                cutoff_elec = float(raw_nlc_elec)
+                if not math.isfinite(cutoff_elec) or cutoff_elec <= 0.0:
+                    raise ValueError(
+                        f"NeighborListConfig.cutoff_elec must be positive and finite, got {raw_nlc_elec!r}."
+                    )
+                if cutoff_elec > cutoff:
+                    raise ValueError(
+                        f"NeighborListConfig.cutoff_elec ({cutoff_elec} A) must be <= cutoff ({cutoff} A)."
+                    )
+            else:
+                cutoff_elec = cutoff
         raw_skin_ks = (
             getattr(ks_nb, "skin_angstrom", None)
             if ks_nb is not None
@@ -1637,8 +1658,12 @@ class EnsemblePlan(Generic[_TrajT_co]):
                 nb_cfg,
                 explicit_nb_cfg=bool(knobs.get("explicit_nb_cfg", True)),
             )
-        _ = (split_coulomb_only_tiles, predictive_skin)
+        atom_skin_class = soa_plan.get("atom_skin_class")
+        split_eff = bool(split_coulomb_only_tiles)
         thresh_sq = float((0.5 * eff_skin) ** 2)
+        skin_b0 = 0.25 * float(eff_skin)
+        skin_b1 = 0.45 * float(eff_skin)
+        skin_b2 = 0.55 * float(eff_skin)
         sparse_reb_max = _morton_sparse_rebuild_max(B)
         nlc_sw_obj = getattr(nb_cfg, "neighbor_list", None) if nb_cfg is not None else None
         raw_nlc_sw = (
@@ -1702,7 +1727,11 @@ class EnsemblePlan(Generic[_TrajT_co]):
         _pre_tri_kw: dict[str, Any] = {"is_triclinic": is_triclinic} if "is_triclinic" in _pre_sig else {}
         _has_post_box = "box" in _post_sig and "is_triclinic" in _post_sig
         max_pairs = estimate_max_tile_pairs(
-            n_act_blocks, cutoff=cutoff, skin=eff_skin, box_safety=box_safety
+            n_act_blocks,
+            cutoff=cutoff,
+            skin=eff_skin,
+            box_safety=box_safety,
+            split_coulomb_only_tiles=split_eff,
         )
         dedup_excl = precompute_dedup_excl_edges(
             bundles[0].excl_dense_indices,
@@ -1838,6 +1867,33 @@ class EnsemblePlan(Generic[_TrajT_co]):
             pme_alpha = pme_alpha_raw
             do_pme = pme_alpha > 0.0
             rf_diel = None
+            user_set_pme_alpha = ks_nb_elec is not None and ks_nb_elec.pme_alpha is not None
+            if (
+                cutoff_elec < cutoff
+                and do_pme
+                and (not is_prolate_pme)
+                and (not user_set_pme_alpha)
+            ):
+                box_for_alpha_np = box0_can_mat if is_triclinic else box0_np
+                eff_ewald_tol_a = float(
+                    getattr(ks_nb, "ewald_error_tolerance", 5e-4)
+                    if ks_nb is not None
+                    else getattr(bundles[0], "ewald_error_tolerance", 5e-4)
+                )
+                pme_alpha, _ = compute_openmm_pme_params(
+                    box_for_alpha_np,
+                    cutoff=cutoff_elec,
+                    ewald_error_tolerance=eff_ewald_tol_a,
+                )
+                pme_alpha = float(pme_alpha)
+        split_eff = bool(split_coulomb_only_tiles) and (not is_lj_pme)
+        max_pairs = estimate_max_tile_pairs(
+            n_act_blocks,
+            cutoff=cutoff,
+            skin=eff_skin,
+            box_safety=box_safety,
+            split_coulomb_only_tiles=split_eff,
+        )
         use_disp_raw = bool(
             ks_nb.dispersion_correction
             if ks_nb is not None
@@ -1919,7 +1975,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
                             box_g_tuple,
                             box_g_shape,
                             "float32",
-                            float(cutoff),
+                            float(cutoff_elec),
                             pme_order,
                             "ik_rms16",
                             is_triclinic,
@@ -1930,7 +1986,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
                 )
                 n_grid_f = float(grid_dims[0] * grid_dims[1] * grid_dims[2])
                 pme_force_scale = -float(COULOMB_CONSTANT) * n_grid_f
-                c_self_p1 = prolate_p1_self_energy_coeff(jnp.asarray(cutoff, dtype=jnp.float32))
+                c_self_p1 = prolate_p1_self_energy_coeff(jnp.asarray(cutoff_elec, dtype=jnp.float32))
                 q_m_p1 = q_b * am_b.astype(jnp.float32)
                 e_self_b = (
                     jnp.asarray(COULOMB_CONSTANT, dtype=jnp.float32)
@@ -2097,6 +2153,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
                     else tp_st.pair_chunk_mask.reshape(B * max_pairs)
                 ),
                 electrostatic_splitting=electrostatic_splitting,
+                cutoff_elec=cutoff_elec,
                 sig_eff_m_pre=(
                     None if tp_st.sig_half_m is None else tp_st.sig_half_m.reshape(-1)
                 ),
@@ -2206,6 +2263,8 @@ class EnsemblePlan(Generic[_TrajT_co]):
             pos_init_b, q_b, sig_b, eps_b, am_b, box_init_b, dedup_excl,
             n_act=n_act, max_pairs=max_pairs, cutoff=cutoff, skin=eff_skin,
             host_min_box=eff_host_min_box, is_triclinic=is_triclinic, interpret=interpret,
+            cutoff_elec=cutoff_elec, split_coulomb_only_tiles=split_eff,
+            predictive_skin=predictive_skin, atom_skin_class=atom_skin_class,
         )
         pad_tail = n_act_pad - n_act
         pos_act0 = pos_init_b[:, :n_act, :].astype(jnp.float32)
@@ -2237,6 +2296,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
                 do_pme=do_pme,
                 pme_alpha=pme_alpha,
                 is_prolate_pme=is_prolate_pme,
+                cutoff_elec=cutoff_elec,
             )
         else:
             c_tail_np = np.zeros((B,), dtype=np.float64)
@@ -2296,6 +2356,8 @@ class EnsemblePlan(Generic[_TrajT_co]):
                         pos_full, q_b, sig_b, eps_b, am_b, bx_r, dedup_excl,
                         n_act=n_act, max_pairs=max_pairs, cutoff=cutoff, skin=eff_skin,
                         host_min_box=eff_host_min_box, is_triclinic=is_triclinic, interpret=interpret,
+                        cutoff_elec=cutoff_elec, split_coulomb_only_tiles=split_eff,
+                        predictive_skin=predictive_skin, atom_skin_class=atom_skin_class,
                     )
                     remap = jnp.take_along_axis(tp_old.inv_perm, tp_new.perm, axis=1)
                     fx_n = jnp.take_along_axis(fx_r.reshape(B, n_act_pad), remap, axis=1).reshape(B * n_act_pad)
@@ -2331,6 +2393,8 @@ class EnsemblePlan(Generic[_TrajT_co]):
                             pos_1, q_1, sig_1, eps_1, am_1, bx_1, dedup_excl,
                             n_act=n_act, max_pairs=max_pairs, cutoff=cutoff, skin=eff_skin,
                             host_min_box=eff_host_min_box, is_triclinic=is_triclinic, interpret=interpret,
+                            cutoff_elec=cutoff_elec, split_coulomb_only_tiles=split_eff,
+                            predictive_skin=predictive_skin, atom_skin_class=atom_skin_class,
                         )
                         inv_old_1 = jax.lax.dynamic_slice(tp_a.inv_perm, (b_idx, jnp.int32(0)), (1, n_act_pad))
                         remap_1 = jnp.take_along_axis(inv_old_1, tp_1.perm, axis=1)
@@ -2391,7 +2455,23 @@ class EnsemblePlan(Generic[_TrajT_co]):
                             dx * dx + dy * dy + dz * dz,
                             jnp.asarray(0.0, dtype=jnp.float32),
                         )
-                    reb_mask_b = jnp.max(dr_sq, axis=-1) > jnp.asarray(thresh_sq, dtype=jnp.float32)
+                    if predictive_skin and atom_skin_class is not None:
+                        cls_act = jnp.asarray(atom_skin_class, dtype=jnp.int32)[:, :n_act]
+                        dr_abs = jnp.sqrt(jnp.maximum(dr_sq, jnp.asarray(0.0, dtype=jnp.float32)))
+                        neg_inf = jnp.asarray(-1.0, dtype=jnp.float32)
+                        d0 = jnp.max(jnp.where(cls_act == jnp.int32(0), dr_abs, neg_inf), axis=-1)
+                        d1 = jnp.max(jnp.where(cls_act == jnp.int32(1), dr_abs, neg_inf), axis=-1)
+                        d2 = jnp.max(jnp.where(cls_act == jnp.int32(2), dr_abs, neg_inf), axis=-1)
+                        d0 = jnp.maximum(d0, jnp.asarray(0.0, dtype=jnp.float32))
+                        d1 = jnp.maximum(d1, jnp.asarray(0.0, dtype=jnp.float32))
+                        d2 = jnp.maximum(d2, jnp.asarray(0.0, dtype=jnp.float32))
+                        reb_mask_b = (
+                            (d0 * d0 > jnp.asarray(skin_b0 * skin_b0, dtype=jnp.float32))
+                            | (d1 * d1 > jnp.asarray(skin_b1 * skin_b1, dtype=jnp.float32))
+                            | (d2 * d2 > jnp.asarray(skin_b2 * skin_b2, dtype=jnp.float32))
+                        )
+                    else:
+                        reb_mask_b = jnp.max(dr_sq, axis=-1) > jnp.asarray(thresh_sq, dtype=jnp.float32)
                     if B == 1:
                         return jax.lax.cond(reb_mask_b[0], _do_full_rebuild, _keep_reb, ops)
                     n_dirty = jnp.sum(reb_mask_b.astype(jnp.int32))
@@ -2412,7 +2492,66 @@ class EnsemblePlan(Generic[_TrajT_co]):
                     _keep_reb,
                     (px, py, pz, fx_m, fy_m, fz_m, tp_c, box_c),
                 )
-                k_cur = jnp.minimum(jnp.int32(chunk_k), n_steps_i32 - step_i)
+                if predictive_skin and atom_skin_class is not None:
+                    chunk_k_max = max(int(chunk_k), 40)
+                    cls_act = jnp.asarray(atom_skin_class, dtype=jnp.int32)[:, :n_act]
+                    ref_act = tp_c.ref_positions[:, :n_act, :].astype(jnp.float32)
+                    px_a = px.reshape(B, N)[:, :n_act].astype(jnp.float32)
+                    py_a = py.reshape(B, N)[:, :n_act].astype(jnp.float32)
+                    pz_a = pz.reshape(B, N)[:, :n_act].astype(jnp.float32)
+                    if is_triclinic:
+                        dr_k = jnp.stack(
+                            [px_a - ref_act[:, :, 0], py_a - ref_act[:, :, 1], pz_a - ref_act[:, :, 2]],
+                            axis=-1,
+                        )
+                        dr_k = _seq_mic_triclinic_ep(dr_k, box_c.astype(jnp.float32))
+                        dr_abs = jnp.sqrt(
+                            jnp.maximum(jnp.sum(dr_k * dr_k, axis=-1), jnp.asarray(0.0, dtype=jnp.float32))
+                        )
+                    else:
+                        bx_f = box_c.astype(jnp.float32)
+                        inv_bx = jnp.asarray(1.0, dtype=jnp.float32) / bx_f
+                        dxk = px_a - ref_act[:, :, 0]
+                        dyk = py_a - ref_act[:, :, 1]
+                        dzk = pz_a - ref_act[:, :, 2]
+                        dxk = dxk - bx_f[:, 0:1] * jnp.round(dxk * inv_bx[:, 0:1])
+                        dyk = dyk - bx_f[:, 1:2] * jnp.round(dyk * inv_bx[:, 1:2])
+                        dzk = dzk - bx_f[:, 2:3] * jnp.round(dzk * inv_bx[:, 2:3])
+                        dr_abs = jnp.sqrt(jnp.maximum(dxk * dxk + dyk * dyk + dzk * dzk, 0.0))
+                    dr_abs = jnp.where(am_act, dr_abs, jnp.asarray(0.0, dtype=jnp.float32))
+                    mx_a = mx.reshape(B, N)[:, :n_act].astype(jnp.float32)
+                    my_a = my.reshape(B, N)[:, :n_act].astype(jnp.float32)
+                    mz_a = mz.reshape(B, N)[:, :n_act].astype(jnp.float32)
+                    mass_a = jnp.maximum(mass_b[:, :n_act].astype(jnp.float32), jnp.asarray(1e-8, dtype=jnp.float32))
+                    speed = jnp.sqrt(mx_a * mx_a + my_a * my_a + mz_a * mz_a) / mass_a
+                    speed = jnp.where(am_act, speed, jnp.asarray(0.0, dtype=jnp.float32))
+                    neg_inf = jnp.asarray(-1.0, dtype=jnp.float32)
+                    d0 = jnp.maximum(jnp.max(jnp.where(cls_act == 0, dr_abs, neg_inf), axis=-1), 0.0)
+                    d1 = jnp.maximum(jnp.max(jnp.where(cls_act == 1, dr_abs, neg_inf), axis=-1), 0.0)
+                    d2 = jnp.maximum(jnp.max(jnp.where(cls_act == 2, dr_abs, neg_inf), axis=-1), 0.0)
+                    v0 = jnp.maximum(jnp.max(jnp.where(cls_act == 0, speed, neg_inf), axis=-1), 0.0)
+                    v1 = jnp.maximum(jnp.max(jnp.where(cls_act == 1, speed, neg_inf), axis=-1), 0.0)
+                    v2 = jnp.maximum(jnp.max(jnp.where(cls_act == 2, speed, neg_inf), axis=-1), 0.0)
+                    kappa = jnp.asarray(1.5 if float(gamma_akma) > 0.0 else 0.0, dtype=jnp.float32)
+                    kT_f = kT_b.astype(jnp.float32)
+                    sig0 = kappa * jnp.sqrt(jnp.maximum(3.0 * kT_f / 12.0, 0.0))
+                    sig1 = kappa * jnp.sqrt(jnp.maximum(3.0 * kT_f / 1.008, 0.0))
+                    h0 = jnp.maximum(jnp.asarray(skin_b0, dtype=jnp.float32) - d0, 0.0)
+                    h1 = jnp.maximum(jnp.asarray(skin_b1, dtype=jnp.float32) - d1, 0.0)
+                    h2 = jnp.maximum(jnp.asarray(skin_b2, dtype=jnp.float32) - d2, 0.0)
+                    dt_f = jnp.maximum(dt_b.astype(jnp.float32), jnp.asarray(1e-12, dtype=jnp.float32))
+                    k0 = jnp.floor(0.85 * h0 / (dt_f * jnp.maximum(v0 + sig0, 1e-6)))
+                    k1 = jnp.floor(0.85 * h1 / (dt_f * jnp.maximum(v1 + sig1, 1e-6)))
+                    k2 = jnp.floor(0.85 * h2 / (dt_f * jnp.maximum(v2 + sig1, 1e-6)))
+                    k_pred = jnp.min(jnp.stack([k0, k1, k2], axis=0), axis=0)
+                    k_safe = jnp.clip(
+                        jnp.min(k_pred).astype(jnp.int32),
+                        jnp.int32(1),
+                        jnp.int32(chunk_k_max),
+                    )
+                    k_cur = jnp.minimum(k_safe, n_steps_i32 - step_i)
+                else:
+                    k_cur = jnp.minimum(jnp.int32(chunk_k), n_steps_i32 - step_i)
                 if press_atm is not None:
                     next_baro = ((step_i // jnp.int32(baro_int)) + jnp.int32(1)) * jnp.int32(baro_int)
                     k_cur = jnp.minimum(k_cur, next_baro - step_i)
@@ -2634,6 +2773,8 @@ class EnsemblePlan(Generic[_TrajT_co]):
                             pos_prop, q_b, sig_b, eps_b, am_b, bx_prop, dedup_excl,
                             n_act=n_act, max_pairs=max_pairs, cutoff=cutoff, skin=eff_skin,
                             host_min_box=eff_host_min_box, is_triclinic=is_triclinic, interpret=interpret,
+                            cutoff_elec=cutoff_elec, split_coulomb_only_tiles=split_eff,
+                            predictive_skin=predictive_skin, atom_skin_class=atom_skin_class,
                         )
                         p_ap = pos_prop[:, :n_act, :].astype(jnp.float32)
                         if pad_tail > 0:
@@ -2936,6 +3077,15 @@ class EnsemblePlan(Generic[_TrajT_co]):
                 f"lj_switch_width ({lj_sw} A) must satisfy 0.0 <= lj_switch_width < cutoff ({cutoff} A)."
             )
         skin = float(nlc.skin) if nlc is not None else 0.5
+        ks_pal_rk = self.knob_surface.pallas if self.knob_surface is not None else None
+        split_coulomb_only_tiles = bool(
+            getattr(ks_pal_rk, "split_coulomb_only_tiles", False)
+            if ks_pal_rk is not None
+            else False
+        )
+        predictive_skin = bool(
+            getattr(ks_pal_rk, "predictive_skin", False) if ks_pal_rk is not None else False
+        )
         chunk_len = max(1, int(nl_update_every))
 
         n_reals = [
@@ -2954,7 +3104,12 @@ class EnsemblePlan(Generic[_TrajT_co]):
         eps_b = jnp.stack([jnp.asarray(b.epsilons[:N], dtype=jnp.float32) for b in bundles], axis=0)
 
         m_caps = [
-            estimate_max_tile_pairs(max(1, (max(1, n_reals[i]) + 31) // 32), cutoff, skin)
+            estimate_max_tile_pairs(
+                max(1, (max(1, n_reals[i]) + 31) // 32),
+                cutoff,
+                skin,
+                split_coulomb_only_tiles=split_coulomb_only_tiles,
+            )
             for i in range(B)
         ]
         m_max_all = max(*m_caps, 1)
@@ -3014,6 +3169,13 @@ class EnsemblePlan(Generic[_TrajT_co]):
                     skin=skin,
                     host_min_box=host_min_boxes[i],
                     interpret=interpret,
+                    split_coulomb_only_tiles=split_coulomb_only_tiles,
+                    predictive_skin=predictive_skin,
+                    atom_skin_class=(
+                        None
+                        if atom_skin_class is None
+                        else atom_skin_class[i : i + 1]
+                    ),
                 )
                 pm_i = tpi.perm[0]
                 iv_i = jnp.clip(tpi.inv_perm[0, :N], 0, int(pm_i.shape[0]) - 1)
@@ -3200,6 +3362,10 @@ class EnsemblePlan(Generic[_TrajT_co]):
             atom_mask_b=am_bool_b, constraint_pairs_b=cp_b, constraint_lengths_b=cl_b, constraint_mask_b=cm_b,
             n_active_atoms=n_act, n_active_waters=n_waters_real,
         )
+        atom_skin_class = soa_plan.get("atom_skin_class")
+        skin_b0 = 0.25 * float(skin)
+        skin_b1 = 0.45 * float(skin)
+        skin_b2 = 0.55 * float(skin)
         w_roh, w_rhh, w_mo, w_mh = _extract_water_settle_params(bundles[0], self.knob_surface)
         gamma_akma = float(gamma_ps_to_akma(float(gamma)))
         in_b_pre = (True,) * (12 + (3 if has_cons else 0))
@@ -3247,14 +3413,63 @@ class EnsemblePlan(Generic[_TrajT_co]):
                 dr = pos_cur - tp_c[9]
                 dr = dr - bx_f * jnp.round(dr / bx_f)
                 dr_sq = jnp.where(am_bool_b, jnp.sum(dr * dr, axis=-1), 0.0)
-                need_reb = (step_i > 0) & jnp.any(jnp.max(dr_sq, axis=-1) > thresh_sq)
+                if predictive_skin and atom_skin_class is not None:
+                    cls_act = jnp.asarray(atom_skin_class, dtype=jnp.int32)[:, :N]
+                    dr_abs = jnp.sqrt(jnp.maximum(dr_sq, jnp.asarray(0.0, dtype=jnp.float32)))
+                    neg_inf = jnp.asarray(-1.0, dtype=jnp.float32)
+                    d0 = jnp.maximum(jnp.max(jnp.where(cls_act == 0, dr_abs, neg_inf), axis=-1), 0.0)
+                    d1 = jnp.maximum(jnp.max(jnp.where(cls_act == 1, dr_abs, neg_inf), axis=-1), 0.0)
+                    d2 = jnp.maximum(jnp.max(jnp.where(cls_act == 2, dr_abs, neg_inf), axis=-1), 0.0)
+                    need_reb = (step_i > 0) & jnp.any(
+                        (d0 * d0 > jnp.asarray(skin_b0 * skin_b0, dtype=jnp.float32))
+                        | (d1 * d1 > jnp.asarray(skin_b1 * skin_b1, dtype=jnp.float32))
+                        | (d2 * d2 > jnp.asarray(skin_b2 * skin_b2, dtype=jnp.float32))
+                    )
+                else:
+                    need_reb = (step_i > 0) & jnp.any(jnp.max(dr_sq, axis=-1) > thresh_sq)
                 tp_c = jax.lax.cond(
                     need_reb,
                     lambda p_in: _build_tp_all(p_in, box_in.astype(jnp.float32)),
                     lambda _p_in: tp_c,
                     pos_cur,
                 )
-                k_cur = jnp.minimum(jnp.int32(chunk_len), n_steps_i32 - step_i)
+                if predictive_skin and atom_skin_class is not None:
+                    chunk_k_max = max(int(chunk_len), 40)
+                    cls_act = jnp.asarray(atom_skin_class, dtype=jnp.int32)[:, :N]
+                    dr_abs = jnp.sqrt(jnp.maximum(dr_sq, jnp.asarray(0.0, dtype=jnp.float32)))
+                    mx_a = mx.reshape(B, N).astype(jnp.float32)
+                    my_a = my.reshape(B, N).astype(jnp.float32)
+                    mz_a = mz.reshape(B, N).astype(jnp.float32)
+                    mass_a = jnp.maximum(mass_b.astype(jnp.float32), jnp.asarray(1e-8, dtype=jnp.float32))
+                    speed = jnp.sqrt(mx_a * mx_a + my_a * my_a + mz_a * mz_a) / mass_a
+                    speed = jnp.where(am_bool_b, speed, jnp.asarray(0.0, dtype=jnp.float32))
+                    neg_inf = jnp.asarray(-1.0, dtype=jnp.float32)
+                    d0 = jnp.maximum(jnp.max(jnp.where(cls_act == 0, dr_abs, neg_inf), axis=-1), 0.0)
+                    d1 = jnp.maximum(jnp.max(jnp.where(cls_act == 1, dr_abs, neg_inf), axis=-1), 0.0)
+                    d2 = jnp.maximum(jnp.max(jnp.where(cls_act == 2, dr_abs, neg_inf), axis=-1), 0.0)
+                    v0 = jnp.maximum(jnp.max(jnp.where(cls_act == 0, speed, neg_inf), axis=-1), 0.0)
+                    v1 = jnp.maximum(jnp.max(jnp.where(cls_act == 1, speed, neg_inf), axis=-1), 0.0)
+                    v2 = jnp.maximum(jnp.max(jnp.where(cls_act == 2, speed, neg_inf), axis=-1), 0.0)
+                    kappa = jnp.asarray(1.5 if float(gamma_akma) > 0.0 else 0.0, dtype=jnp.float32)
+                    kT_f = kT_b.astype(jnp.float32)
+                    sig0 = kappa * jnp.sqrt(jnp.maximum(3.0 * kT_f / 12.0, 0.0))
+                    sig1 = kappa * jnp.sqrt(jnp.maximum(3.0 * kT_f / 1.008, 0.0))
+                    h0 = jnp.maximum(jnp.asarray(skin_b0, dtype=jnp.float32) - d0, 0.0)
+                    h1 = jnp.maximum(jnp.asarray(skin_b1, dtype=jnp.float32) - d1, 0.0)
+                    h2 = jnp.maximum(jnp.asarray(skin_b2, dtype=jnp.float32) - d2, 0.0)
+                    dt_f = jnp.maximum(dt_b.astype(jnp.float32), jnp.asarray(1e-12, dtype=jnp.float32))
+                    k0 = jnp.floor(0.85 * h0 / (dt_f * jnp.maximum(v0 + sig0, 1e-6)))
+                    k1 = jnp.floor(0.85 * h1 / (dt_f * jnp.maximum(v1 + sig1, 1e-6)))
+                    k2 = jnp.floor(0.85 * h2 / (dt_f * jnp.maximum(v2 + sig1, 1e-6)))
+                    k_pred = jnp.min(jnp.stack([k0, k1, k2], axis=0), axis=0)
+                    k_safe = jnp.clip(
+                        jnp.min(k_pred).astype(jnp.int32),
+                        jnp.int32(1),
+                        jnp.int32(chunk_k_max),
+                    )
+                    k_cur = jnp.minimum(k_safe, n_steps_i32 - step_i)
+                else:
+                    k_cur = jnp.minimum(jnp.int32(chunk_len), n_steps_i32 - step_i)
                 seeds_0 = jax.vmap(lambda k: jax.random.fold_in(k, step_i))(keys_b)
                 px, py, pz, mxh, myh, mzh, px_f32, py_f32, pz_f32 = _pallas_baoab_pre_force_batch(
                     B, in_b_pre, pos_init_b, pos_init_b, pos_init_b, mass_b, seeds_0,

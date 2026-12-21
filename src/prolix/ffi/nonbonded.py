@@ -32,9 +32,11 @@ FLAG_HAS_CHUNK_MASK: int = 1 << 5
 FLAG_HAS_LJPME: int = 1 << 6
 FLAG_INC_LJPME_EX: int = 1 << 7
 
-# pair_chunk_mask bit layout: bits 0..3 = 8-atom j-quarter active flags, bit 4 = any exclusion.
+# pair_chunk_mask bit layout: bits 0..3 = 8-atom j-quarter active flags, bit 4 = any exclusion,
+# bit 5 = pair has LJ (both tiles contain at least one epsilon>0 atom).
 CHUNK_MASK_QUARTER_BITS: int = 0xF
 CHUNK_MASK_HAS_EXCL: int = 1 << 4
+CHUNK_MASK_HAS_LJ: int = 1 << 5
 
 _FFI_LOCK = threading.Lock()
 _FFI_STATE: dict[str, Any] = {
@@ -288,6 +290,7 @@ def ffi_nonbonded_tile_pairs_fwd(  # noqa: PLR0913
     scale_14_elec: float,
     k_rf: float,
     c_rf: float,
+    cutoff_elec: float | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Invoke the CUDA XLA FFI warp-shuffle 32x32 nonbonded forward kernel."""
     if not ffi_available():
@@ -337,6 +340,7 @@ def ffi_nonbonded_tile_pairs_fwd(  # noqa: PLR0913
         flags=np.int32(flags),
         pme_alpha=np.float32(pme_alpha),
         cutoff=np.float32(cutoff),
+        cutoff_elec=np.float32(cutoff_elec if cutoff_elec is not None else cutoff),
         coulomb_constant=np.float32(coulomb_constant),
         lj_switch_width=np.float32(lj_switch_width),
         softcore_alpha=np.float32(softcore_alpha),
