@@ -29,7 +29,7 @@ from prolix.ffi import (
     ffi_last_error,
     ffi_nonbonded_tile_pairs_fwd,
 )
-from prolix.ffi.nonbonded import CHUNK_MASK_HAS_EXCL, CHUNK_MASK_QUARTER_BITS
+from prolix.ffi.nonbonded import CHUNK_MASK_HAS_EXCL, CHUNK_MASK_HAS_LJ, CHUNK_MASK_QUARTER_BITS
 from prolix.physics.pallas_tile_pairs import (
     pallas_bonded_and_tile_pairs_fused,
     pallas_build_morton_tile_pairs_gpu,
@@ -392,8 +392,8 @@ def test_pair_chunk_mask_bit4_has_excl_packing():
     # Multi-tile system should have BOTH exclusion-bearing (bit 4 = 1) and exclusion-free (bit 4 = 0) valid pairs.
     assert np.any(bit4_set[:nv]), "Expected at least one exclusion-bearing tile pair"
     assert np.any(~bit4_set[:nv]), "Expected at least one exclusion-free tile pair"
-    # No unexpected bits above bit 4.
-    assert np.all((cm & ~(CHUNK_MASK_QUARTER_BITS | CHUNK_MASK_HAS_EXCL)) == 0)
+    # No unexpected bits above bit 5 (HAS_LJ).
+    assert np.all((cm & ~(CHUNK_MASK_QUARTER_BITS | CHUNK_MASK_HAS_EXCL | CHUNK_MASK_HAS_LJ)) == 0)
 
     # Energy and forces with packed pair_chunk_mask must match pair_chunk_mask=None.
     kw: dict[str, Any] = {

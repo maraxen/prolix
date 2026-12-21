@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import warnings
 from dataclasses import dataclass
 from enum import Enum
@@ -31,6 +32,7 @@ class NeighborListConfig:
 
     cutoff: float
     skin: float = 1.0
+    cutoff_elec: float | None = None
     switch_width: float | None = None
     capacity_multiplier: float = 1.25
     safety_factor: float = 1.5
@@ -46,6 +48,16 @@ class NeighborListConfig:
     on_overflow: OverflowPolicy = "reallocate"
 
     def __post_init__(self) -> None:
+        if self.cutoff_elec is not None:
+            c_elec = float(self.cutoff_elec)
+            if not math.isfinite(c_elec) or c_elec <= 0.0:
+                raise ValueError(
+                    f"NeighborListConfig.cutoff_elec must be positive and finite, got {self.cutoff_elec!r}."
+                )
+            if c_elec > float(self.cutoff):
+                raise ValueError(
+                    f"NeighborListConfig.cutoff_elec ({c_elec} A) must be <= cutoff ({self.cutoff} A)."
+                )
         inert = {
             "safety_factor": (self.safety_factor, 1.5),
             "max_exclusions": (self.max_exclusions, 32),

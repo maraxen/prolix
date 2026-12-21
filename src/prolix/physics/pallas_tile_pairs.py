@@ -22,6 +22,7 @@ from prolix.constants import PROLATE_P1_BETAS
 from prolix.export import in_export_context, resolve_pallas_compiler_params
 from prolix.ffi.nonbonded import (
     CHUNK_MASK_HAS_EXCL,
+    CHUNK_MASK_HAS_LJ,
     ELEC_MODE_COULOMB,
     ELEC_MODE_EWALD,
     ELEC_MODE_PROLATE_P1,
@@ -174,6 +175,13 @@ def _normalize_lj_combining_rule(lj_combining_rule: str) -> str:
             "expected 'lorentz_berthelot' or 'geometric'."
         )
     return rule
+
+
+def _eff_cutoff_elec(cutoff: float, cutoff_elec: float | None) -> float:
+    """Return the direct-space electrostatic cutoff, defaulting to ``cutoff``."""
+    if cutoff_elec is None:
+        return float(cutoff)
+    return float(cutoff_elec)
 
 
 def _normalize_electrostatic_splitting(electrostatic_splitting: str) -> str:
@@ -336,12 +344,15 @@ def estimate_max_tile_pairs(
     skin: float = 2.0,
     *,
     box_safety: float = 1.0,
+    split_coulomb_only_tiles: bool = False,
 ) -> int:
     """Conservative upper-triangular 32x32 tile-pair capacity per replica.
 
     ``box_safety`` (default ``1.0`` for NVT, ``DEFAULT_NPT_BOX_SAFETY = 1.15`` for NPT)
     scales estimated density headroom by ``box_safety ** 3`` to guard against isotropic
     or anisotropic box compression between host allocations.
+    When ``split_coulomb_only_tiles`` is True, apply a conservative ``1.20×`` multiplier
+    on ``est_per_tile`` so water-O tiles with larger spatial AABBs cannot overflow.
     """
     nb = max(1, int(n_act_blocks))
     upper_all = nb * (nb + 1) // 2
@@ -350,6 +361,8 @@ def estimate_max_tile_pairs(
     safety_vol = safety * safety * safety
     # ~0.10 atoms/A^3 -> 1 tile ~ 320 A^3 (~6.8 A); sphere of (r_eff + 7.5 A)
     est_per_tile = int(max(96.0 * safety_vol, 0.5 * (4.189 * ((r_eff + 7.5) ** 3) / 320.0) * 2.8 * safety_vol))
+    if bool(split_coulomb_only_tiles):
+        est_per_tile = math.ceil(1.20 * float(est_per_tile))
     cap = max(math.ceil(2048 * safety_vol), nb * est_per_tile)
     cap = ((min(upper_all, cap) + 63) // 64) * 64
     return max(64, cap)
@@ -691,9 +704,10 @@ def _serpentine_grid2d_encode_jax(
     """Compute continuous serpentine 2D ``X×Y + Z`` keys packed as ``(col_id << 19) | z_q19``.
 
     Uses near-cubic grid columns ``nx = max(1, round(lx / target_w))``,
-    ``ny = max(1, round(ly / target_w))`` clamped so ``nx * ny <= 4096`` (12-bit
+    ``ny = max(1, round(ly / target_w))`` clamped so ``nx * ny <= 2048`` (11-bit
     ``col_id``), serpentine ``X`` ordering across rows ``iy``, and alternating ``Z``
-    direction on odd ``(ix + iy)`` columns (19-bit quantized ``z_q19``).
+    direction on odd ``(ix + iy)`` columns (19-bit quantized ``z_q19``). The packed
+    key occupies 30 bits so bit 30 remains free for the Coulomb-only bucket.
     """
     tw_f = max(float(target_w), 1e-4)
     if (
@@ -704,10 +718,10 @@ def _serpentine_grid2d_encode_jax(
     ):
         nx_i = max(1, round(max(float(lx), 1e-4) / tw_f))
         ny_i = max(1, round(max(float(ly), 1e-4) / tw_f))
-        if nx_i * ny_i > 4096:
-            scale = math.sqrt(4096.0 / float(nx_i * ny_i))
-            nx_i = max(1, min(4096, math.floor(nx_i * scale)))
-            ny_i = max(1, min(4096 // nx_i, math.floor(ny_i * scale)))
+        if nx_i * ny_i > 2048:
+            scale = math.sqrt(2048.0 / float(nx_i * ny_i))
+            nx_i = max(1, min(2048, math.floor(nx_i * scale)))
+            ny_i = max(1, min(2048 // nx_i, math.floor(ny_i * scale)))
         nx = jnp.int32(nx_i)
         ny = jnp.int32(ny_i)
     else:
@@ -716,14 +730,14 @@ def _serpentine_grid2d_encode_jax(
         nx = jnp.maximum(jnp.int32(1), jnp.round(lx_a / jnp.float32(tw_f)).astype(jnp.int32))
         ny = jnp.maximum(jnp.int32(1), jnp.round(ly_a / jnp.float32(tw_f)).astype(jnp.int32))
         prod = nx * ny
-        over = prod > jnp.int32(4096)
-        scale = jnp.sqrt(jnp.float32(4096.0) / jnp.maximum(prod, jnp.int32(1)).astype(jnp.float32))
+        over = prod > jnp.int32(2048)
+        scale = jnp.sqrt(jnp.float32(2048.0) / jnp.maximum(prod, jnp.int32(1)).astype(jnp.float32))
         nx = jnp.where(
             over,
             jnp.maximum(jnp.int32(1), jnp.floor(nx.astype(jnp.float32) * scale).astype(jnp.int32)),
             nx,
         )
-        ny = jnp.where(over, jnp.maximum(jnp.int32(1), jnp.int32(4096) // nx), ny)
+        ny = jnp.where(over, jnp.maximum(jnp.int32(1), jnp.int32(2048) // nx), ny)
 
     lx_f = jnp.maximum(jnp.asarray(lx, dtype=jnp.float32), jnp.float32(1e-4))
     ly_f = jnp.maximum(jnp.asarray(ly, dtype=jnp.float32), jnp.float32(1e-4))
@@ -759,6 +773,23 @@ def _resolve_spatial_order(spatial_order: str = "auto") -> str:
     return eff_order
 
 
+def _pack_spatial_sort_keys(
+    code: jax.Array,
+    mask_bool: jax.Array,
+    *,
+    eps_mask: jax.Array | None = None,
+    split_coulomb_only: bool = False,
+) -> jax.Array:
+    """Mask spatial codes to 30 bits and optionally set bit 30 for Coulomb-only atoms."""
+    base_code = code & jnp.int32(0x3FFFFFFF)
+    if bool(split_coulomb_only) and eps_mask is not None:
+        is_coul_only = mask_bool & (jnp.asarray(eps_mask, dtype=jnp.float32) <= jnp.float32(0.0))
+        bucketed_code = base_code | jnp.where(is_coul_only, jnp.int32(0x40000000), jnp.int32(0))
+    else:
+        bucketed_code = base_code
+    return jnp.where(mask_bool, bucketed_code, jnp.int32(0x7FFFFFFF))
+
+
 def _compute_spatial_sort_keys(
     pos: jax.Array,
     box: jax.Array | None,
@@ -766,13 +797,17 @@ def _compute_spatial_sort_keys(
     *,
     is_triclinic: bool = False,
     spatial_order: str = "auto",
+    eps_mask: jax.Array | None = None,
+    split_coulomb_only: bool = False,
 ) -> jax.Array:
     """Compute 32-bit spatial sort keys for ``(B, N_pad, 3)``; inactive atoms get ``0x7FFFFFFF``."""
     eff_order = _resolve_spatial_order(spatial_order)
     if eff_order == "morton3d":
         q = _quantize_coords_10bit(pos, box, mask_bool, is_triclinic=is_triclinic)
         code = _spread_bits_10(q[..., 0]) | (_spread_bits_10(q[..., 1]) << 1) | (_spread_bits_10(q[..., 2]) << 2)
-        return jnp.where(mask_bool, code, jnp.int32(0x7FFFFFFF))
+        return _pack_spatial_sort_keys(
+            code, mask_bool, eps_mask=eps_mask, split_coulomb_only=split_coulomb_only
+        )
 
     B = int(pos.shape[0])
     if box is None:
@@ -795,7 +830,9 @@ def _compute_spatial_sort_keys(
             code = _serpentine_grid2d_encode_jax(
                 rel[..., 0], rel[..., 1], rel[..., 2], span[..., 0], span[..., 1], span[..., 2]
             )
-        return jnp.where(mask_bool, code, jnp.int32(0x7FFFFFFF))
+        return _pack_spatial_sort_keys(
+            code, mask_bool, eps_mask=eps_mask, split_coulomb_only=split_coulomb_only
+        )
 
     eff_tri = _infer_is_triclinic_tp(box, B, is_triclinic)
     if eff_tri:
@@ -813,7 +850,9 @@ def _compute_spatial_sort_keys(
             code = _serpentine_grid2d_encode_jax(
                 s_w[..., 0] * ax, s_w[..., 1] * by, s_w[..., 2] * cz, ax, by, cz
             )
-        return jnp.where(mask_bool, code, jnp.int32(0x7FFFFFFF))
+        return _pack_spatial_sort_keys(
+            code, mask_bool, eps_mask=eps_mask, split_coulomb_only=split_coulomb_only
+        )
 
     safe_box = _normalize_tp_box_batch(box, B, pos.dtype, is_triclinic=False)
 
@@ -860,7 +899,9 @@ def _compute_spatial_sort_keys(
     else:
         use_serp_b = (safe_box[:, 0] >= 12.0) & (safe_box[:, 1] >= 12.0)
         code = jnp.where(use_serp_b[:, None], _run_serpentine(), _run_hilbert())
-    return jnp.where(mask_bool, code, jnp.int32(0x7FFFFFFF))
+    return _pack_spatial_sort_keys(
+        code, mask_bool, eps_mask=eps_mask, split_coulomb_only=split_coulomb_only
+    )
 
 
 def _compute_tile_aabbs(
@@ -1045,7 +1086,47 @@ def _stamp_excl_bitmasks_jax(
     return jax.vmap(_one)(pair_ti, pair_tj, n_valid, inv_perm)
 
 
-def _build_tile_pairs_jax_fallback(
+def _tile_has_lj_from_eps(
+    eps_m: jax.Array,
+    mask_m: jax.Array,
+    n_act_blocks: int,
+) -> jax.Array:
+    """Per-tile LJ flag: True iff any active lane has ``epsilon > 0``."""
+    B = int(eps_m.shape[0])
+    eps_t = eps_m.reshape(B, n_act_blocks, _NB_BLOCK_N)
+    msk_t = mask_m.reshape(B, n_act_blocks, _NB_BLOCK_N)
+    return jnp.any(
+        (eps_t > jnp.float32(0.0)) & (msk_t > 0),
+        axis=-1,
+    ).astype(jnp.int32)
+
+
+def _pair_r_eff_sq(
+    pair_lj: jax.Array,
+    r_eff_lj_sq: jax.Array | float,
+    r_eff_elec_sq: jax.Array | float,
+    b_i: jax.Array | None = None,
+    b_j: jax.Array | None = None,
+    cutoff_lj: float | None = None,
+    cutoff_elec: float | None = None,
+) -> jax.Array:
+    """Per-pair squared discovery radius, optionally using per-tile skin budgets."""
+    if b_i is not None and b_j is not None and cutoff_lj is not None and cutoff_elec is not None:
+        r_cut = jnp.where(
+            pair_lj,
+            jnp.asarray(float(cutoff_lj), dtype=jnp.float32),
+            jnp.asarray(float(cutoff_elec), dtype=jnp.float32),
+        )
+        r_eff = r_cut + b_i + b_j + jnp.float32(1e-3)
+        return r_eff * r_eff
+    return jnp.where(
+        pair_lj,
+        jnp.asarray(r_eff_lj_sq, dtype=jnp.float32),
+        jnp.asarray(r_eff_elec_sq, dtype=jnp.float32),
+    )
+
+
+def _build_tile_pairs_jax_fallback(  # noqa: PLR0913
     center: jax.Array,
     half_ext: jax.Array,
     has_tile: jax.Array,
@@ -1059,13 +1140,25 @@ def _build_tile_pairs_jax_fallback(
     max_pairs: int,
     *,
     is_triclinic: bool = False,
+    tile_has_lj: jax.Array | None = None,
+    r_eff_elec_sq: float | None = None,
+    tile_b: jax.Array | None = None,
+    cutoff_lj: float | None = None,
+    cutoff_elec: float | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Pure-JAX tile-pair & bitmask builder for CPU ``interpret=True`` and StableHLO export."""
     B_in, nb, _ = center.shape
     eff_tri = _infer_is_triclinic_tp(safe_box, B_in, is_triclinic)
     box_in = _normalize_tp_box_batch(safe_box, B_in, center.dtype, is_triclinic=eff_tri)
+    r_eff_elec_sq_f = float(r_eff_sq if r_eff_elec_sq is None else r_eff_elec_sq)
+    thlj = (
+        jnp.ones((B_in, nb), dtype=jnp.int32)
+        if tile_has_lj is None
+        else jnp.asarray(tile_has_lj, dtype=jnp.int32)
+    )
+    tb = None if tile_b is None else jnp.asarray(tile_b, dtype=jnp.float32)
 
-    def _discover_one(c_b, h_b, has_b, sc_b, sh_b, shas_b, box_b):
+    def _discover_one(c_b, h_b, has_b, sc_b, sh_b, shas_b, box_b, th_b, tb_b):
         if eff_tri:
             ax, bx_t, by = box_b[0, 0], box_b[1, 0], box_b[1, 1]
             cx_t, cy_t, cz = box_b[2, 0], box_b[2, 1], box_b[2, 2]
@@ -1083,11 +1176,28 @@ def _build_tile_pairs_jax_fallback(
             gap = jnp.maximum(0.0, dc - (h_b[:, None, :] + h_b[None, :, :]))
             dist_sq = jnp.sum(gap * gap, axis=-1)
         idx_i = jnp.arange(nb, dtype=jnp.int32)
+        pair_lj = (th_b[:, None] > 0) & (th_b[None, :] > 0)
+        if tb is not None and cutoff_lj is not None and cutoff_elec is not None:
+            r2_lim = _pair_r_eff_sq(
+                pair_lj,
+                r_eff_sq,
+                r_eff_elec_sq_f,
+                tb_b[:, None],
+                tb_b[None, :],
+                cutoff_lj,
+                cutoff_elec,
+            )
+        else:
+            r2_lim = jnp.where(
+                pair_lj,
+                jnp.asarray(r_eff_sq, dtype=jnp.float32),
+                jnp.asarray(r_eff_elec_sq_f, dtype=jnp.float32),
+            )
         coarse_valid = (
             (has_b[:, None] > 0)
             & (has_b[None, :] > 0)
             & (idx_i[:, None] <= idx_i[None, :])
-            & (dist_sq <= r_eff_sq)
+            & (dist_sq <= r2_lim)
         )
         sub_any = idx_i[:, None] == idx_i[None, :]
         for sa in range(_SUB_TILES):
@@ -1111,7 +1221,7 @@ def _build_tile_pairs_jax_fallback(
                     sdc = jnp.minimum(sdc, box_b[None, None, :] - sdc)
                     sgap = jnp.maximum(0.0, sdc - (ha + hb))
                     sd2 = jnp.sum(sgap * sgap, axis=-1)
-                sub_any = sub_any | (ma & mb & (sd2 <= r_eff_sq))
+                sub_any = sub_any | (ma & mb & (sd2 <= r2_lim))
         valid = coarse_valid & sub_any
         flat_v = valid.reshape(-1)
         n_val = jnp.minimum(
@@ -1131,8 +1241,9 @@ def _build_tile_pairs_jax_fallback(
         tj = jnp.where(keep, order % jnp.int32(nb), jnp.int32(-1)).astype(jnp.int32)
         return ti, tj, n_val
 
+    tb_in = jnp.zeros((B_in, nb), dtype=jnp.float32) if tb is None else tb
     pair_ti, pair_tj, n_valid = jax.vmap(_discover_one)(
-        center, half_ext, has_tile, sub_center, sub_half_ext, sub_has, box_in
+        center, half_ext, has_tile, sub_center, sub_half_ext, sub_has, box_in, thlj, tb_in
     )
     ef_bits, e14_bits = _stamp_excl_bitmasks_jax(
         nb, max_pairs, inv_perm, pair_ti, pair_tj, n_valid, dedup_excl
@@ -1394,6 +1505,11 @@ def _discover_pairs_gpu(
     q_center: None = None,
     q_half_ext: None = None,
     q_has: None = None,
+    r_eff_elec: float | None = None,
+    tile_has_lj: jax.Array | None = None,
+    tile_b: jax.Array | None = None,
+    cutoff_lj: float | None = None,
+    cutoff_elec: float | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]: ...
 
 
@@ -1417,6 +1533,11 @@ def _discover_pairs_gpu(
     q_center: jax.Array,
     q_half_ext: jax.Array,
     q_has: jax.Array,
+    r_eff_elec: float | None = None,
+    tile_has_lj: jax.Array | None = None,
+    tile_b: jax.Array | None = None,
+    cutoff_lj: float | None = None,
+    cutoff_elec: float | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]: ...
 
 
@@ -1439,6 +1560,11 @@ def _discover_pairs_gpu(  # noqa: PLR0913
     q_center: jax.Array | None = None,
     q_half_ext: jax.Array | None = None,
     q_has: jax.Array | None = None,
+    r_eff_elec: float | None = None,
+    tile_has_lj: jax.Array | None = None,
+    tile_b: jax.Array | None = None,
+    cutoff_lj: float | None = None,
+    cutoff_elec: float | None = None,
 ) -> (
     tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]
     | tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]
@@ -1446,8 +1572,33 @@ def _discover_pairs_gpu(  # noqa: PLR0913
     """Two-pass GPU Pallas tile-pair discovery with optional fused quarter-tile cmask."""
     eff_tri = _infer_is_triclinic_tp(safe_box, B, is_triclinic)
     fuse_cmask = (q_center is not None) and (q_half_ext is not None) and (q_has is not None)
+    r_eff_elec_f = float(r_eff if r_eff_elec is None else r_eff_elec)
     r_eff_pad = float(r_eff) + 1e-3
     r_eff_sq = float(r_eff_pad * r_eff_pad)
+    r_eff_elec_pad = r_eff_elec_f + 1e-3
+    r_eff_elec_sq = float(r_eff_elec_pad * r_eff_elec_pad)
+    r_eff_grid = max(float(r_eff), r_eff_elec_f)
+    use_tile_b = tile_b is not None and cutoff_lj is not None and cutoff_elec is not None
+    if use_tile_b and tile_b is not None:
+        # Conservative grid radius: LJ cutoff plus twice the largest per-tile build budget.
+        tb_host = 0.0
+        if not isinstance(tile_b, jax.core.Tracer):
+            tb_host = float(np.max(np.asarray(tile_b)))
+        r_eff_grid = max(r_eff_grid, float(cutoff_lj if cutoff_lj is not None else r_eff) + 2.0 * tb_host)
+    thlj_in = (
+        jnp.ones((B, nb), dtype=jnp.int32)
+        if tile_has_lj is None
+        else jnp.asarray(tile_has_lj, dtype=jnp.int32)
+    )
+    tb_in = (
+        jnp.zeros((B, nb), dtype=jnp.float32)
+        if tile_b is None
+        else jnp.asarray(tile_b, dtype=jnp.float32)
+    )
+    thlj_f = thlj_in.reshape(-1).astype(jnp.int32)
+    tb_f = tb_in.reshape(-1).astype(jnp.float32)
+    cut_lj_f = float(r_eff if cutoff_lj is None else cutoff_lj)
+    cut_elec_f = float(r_eff_elec_f if cutoff_elec is None else cutoff_elec)
     cx_f = center[:, :, 0].reshape(-1).astype(jnp.float32)
     cy_f = center[:, :, 1].reshape(-1).astype(jnp.float32)
     cz_f = center[:, :, 2].reshape(-1).astype(jnp.float32)
@@ -1481,14 +1632,15 @@ def _discover_pairs_gpu(  # noqa: PLR0913
     chunk_w = 64
     n_chunks = (nb + chunk_w - 1) // chunk_w
 
-    use_cell_grid = (not eff_tri) and (nb >= 64) and (host_min_box >= 3.0 * (r_eff + 1.0))
-    g_cell = int(np.clip(int(host_min_box // max(r_eff + 7.0, 14.0)), 3, 20)) if use_cell_grid else 1
+    use_cell_grid = (not eff_tri) and (nb >= 64) and (host_min_box >= 3.0 * (r_eff_grid + 1.0))
+    g_cell = int(np.clip(int(host_min_box // max(r_eff_grid + 7.0, 14.0)), 3, 20)) if use_cell_grid else 1
     n_cells = g_cell * g_cell * g_cell
 
     if use_cell_grid:
         cell_len = norm_box / float(g_cell)
-        h_lim = 0.5 * jnp.maximum(cell_len - float(r_eff_pad), 0.0)
-        cell_too_small = jnp.any(cell_len <= float(r_eff_pad) + 1e-3, axis=-1)
+        r_eff_grid_pad = float(r_eff_grid) + 1e-3
+        h_lim = 0.5 * jnp.maximum(cell_len - float(r_eff_grid_pad), 0.0)
+        cell_too_small = jnp.any(cell_len <= float(r_eff_grid_pad) + 1e-3, axis=-1)
         is_wide = (has_tile > 0) & (cell_too_small[:, None] | jnp.any(half_ext > h_lim[:, None, :], axis=-1))
         is_narrow = (has_tile > 0) & (~is_wide)
         g_coord = jnp.clip(
@@ -1533,7 +1685,8 @@ def _discover_pairs_gpu(  # noqa: PLR0913
             cx_r, cy_r, cz_r, hx_r, hy_r, hz_r, has_r,
             scx_r, scy_r, scz_r, shx_r, shy_r, shz_r, shas_r,
             qcx_r, qcy_r, qcz_r, qhx_r, qhy_r, qhz_r, qhas_r,
-            box_r, cs_r, ce_r, ns_r, ws_r, nw_r, iw_r, cid_r, rs_r, ti_in_r, tj_in_r, cm_in_r, *out_refs
+            box_r, cs_r, ce_r, ns_r, ws_r, nw_r, iw_r, cid_r, rs_r, ti_in_r, tj_in_r, cm_in_r,
+            thlj_r, tb_r, *out_refs
         ):
             del ti_in_r, tj_in_r, cm_in_r
             b_id = pl.program_id(0)
@@ -1570,11 +1723,31 @@ def _discover_pairs_gpu(  # noqa: PLR0913
             hyi = _pl_load(hy_r, (base_t + ti + z0,))[0]
             hzi = _pl_load(hz_r, (base_t + ti + z0,))[0]
             rs_i = _pl_load(rs_r, (base_t + ti + z0,))[0]
-            r2_lim = jnp.asarray(r_eff_sq, dtype=jnp.float32)
+            has_lj_i = _pl_load(thlj_r, (base_t + ti + z0,))[0] > 0
+            b_i = _pl_load(tb_r, (base_t + ti + z0,))[0]
+
+            def _pair_r2_lim(tj_v, ok_j, stj):
+                has_lj_j = _pl_load(thlj_r, (base_t + stj,), mask=ok_j, other=1) > 0
+                pair_lj = has_lj_i & has_lj_j
+                if use_tile_b:
+                    b_j = _pl_load(tb_r, (base_t + stj,), mask=ok_j, other=zf)
+                    r_cut = jnp.where(
+                        pair_lj,
+                        jnp.asarray(cut_lj_f, dtype=jnp.float32),
+                        jnp.asarray(cut_elec_f, dtype=jnp.float32),
+                    )
+                    r_eff_p = r_cut + b_i + b_j + jnp.asarray(1e-3, dtype=jnp.float32)
+                    return r_eff_p * r_eff_p
+                return jnp.where(
+                    pair_lj,
+                    jnp.asarray(r_eff_sq, dtype=jnp.float32),
+                    jnp.asarray(r_eff_elec_sq, dtype=jnp.float32),
+                )
 
             def _test_vec(tj_v, in_m):
                 ok_j = in_m & (tj_v >= ti) & (tj_v < nb)
                 stj = jnp.where(ok_j, tj_v, 0)
+                r2_lim = _pair_r2_lim(tj_v, ok_j, stj)
                 hj = _pl_load(has_r, (base_t + stj,), mask=ok_j, other=0) > 0
                 cxj = _pl_load(cx_r, (base_t + stj,), mask=ok_j, other=zf)
                 cyj = _pl_load(cy_r, (base_t + stj,), mask=ok_j, other=zf)
@@ -1672,6 +1845,9 @@ def _discover_pairs_gpu(  # noqa: PLR0913
 
                         def _emit_cmask(_):
                             stj_w = jnp.where(w_ok, tj_v, jnp.int32(0)).astype(jnp.int32)
+                            r2_lim_w = _pair_r2_lim(tj_v, w_ok, stj_w)
+                            has_lj_j_w = _pl_load(thlj_r, (base_t + stj_w,), mask=w_ok, other=1) > 0
+                            pair_lj_w = has_lj_i & has_lj_j_w
 
                             def _q_step(qk, cm_acc):
                                 q_idx = (base_t + stj_w) * _SUB_TILES + qk
@@ -1699,7 +1875,7 @@ def _discover_pairs_gpu(  # noqa: PLR0913
                                     qgy = jnp.maximum(zf, qdcy - (hyi + qhy))
                                     qgz = jnp.maximum(zf, qdcz - (hzi + qhz))
                                     q_d2 = qgx * qgx + qgy * qgy + qgz * qgz
-                                q_act = w_ok & qh & (q_d2 < r2_lim)
+                                q_act = w_ok & qh & (q_d2 < r2_lim_w)
                                 return cm_acc | jnp.where(q_act, jnp.int32(1) << qk, jnp.int32(0))
 
                             cm_v = jax.lax.fori_loop(
@@ -1708,6 +1884,7 @@ def _discover_pairs_gpu(  # noqa: PLR0913
                                 _q_step,
                                 jnp.zeros(tj_v.shape, dtype=jnp.int32),
                             )
+                            cm_v = cm_v | jnp.where(pair_lj_w, jnp.int32(CHUNK_MASK_HAS_LJ), jnp.int32(0))
                             _pl_store(out_refs[2], (s_dst,), cm_v.astype(jnp.int32), mask=w_ok)
 
                         jax.lax.cond(
@@ -1786,13 +1963,14 @@ def _discover_pairs_gpu(  # noqa: PLR0913
             scx_f, scy_f, scz_f, shx_f, shy_f, shz_f, shas_f,
             qcx_f, qcy_f, qcz_f, qhx_f, qhy_f, qhz_f, qhas_f,
             box_f, c_start, c_end, ns_flat, wide_sorted, n_wide, is_wide_flat, cid_flat, rs_arg, ti_init, tj_init, cm_init,
+            thlj_f, tb_f,
         )
         cp_disc = plt.CompilerParams(num_warps=2, num_stages=1) if not interpret else None
         if not emit:
             rl = pl.pallas_call(
                 _pair_kernel,
                 out_shape=jax.ShapeDtypeStruct((B * nb,), jnp.int32),
-                in_specs=[any_spec] * 33,
+                in_specs=[any_spec] * 35,
                 out_specs=any_spec,
                 grid=(B, nb),
                 interpret=interpret,
@@ -1806,16 +1984,16 @@ def _discover_pairs_gpu(  # noqa: PLR0913
             jax.ShapeDtypeStruct((B * out_stride,), jnp.int32),
         ]
         emit_specs = [any_spec, any_spec]
-        emit_aliases: dict[int, int] = {30: 0, 31: 1}
+        emit_aliases: dict[int, int] = {32: 0, 33: 1}
         if fuse_cmask:
             emit_shapes.append(jax.ShapeDtypeStruct((B * out_stride,), jnp.int32))
             emit_specs.append(any_spec)
-            emit_aliases[32] = 2
+            emit_aliases[34] = 2
 
         emit_out = pl.pallas_call(
             _pair_kernel,
             out_shape=emit_shapes,
-            in_specs=[any_spec] * 33,
+            in_specs=[any_spec] * 35,
             out_specs=emit_specs,
             grid=(B, nb),
             interpret=interpret,
@@ -1863,7 +2041,36 @@ def _discover_pairs_gpu(  # noqa: PLR0913
     return pair_ti, pair_tj, row_start, row_len, n_valid
 
 
-def pallas_build_morton_tile_pairs_gpu(
+_SKIN_HYSTERESIS_A: float = 0.05
+
+
+def _class_skin_build_budgets(skin: float) -> tuple[float, float, float]:
+    """Per-class build budgets ``b_c + 0.05 Å`` for heavy, RATTLE-H, and water-H."""
+    s = float(skin)
+    return (0.25 * s + _SKIN_HYSTERESIS_A, 0.45 * s + _SKIN_HYSTERESIS_A, 0.55 * s + _SKIN_HYSTERESIS_A)
+
+
+def _tile_build_budget(
+    atom_skin_class_m: jax.Array,
+    mask_m: jax.Array,
+    n_act_blocks: int,
+    skin: float,
+) -> jax.Array:
+    """Per-tile ``b_tile = max b_c^build`` over active lanes."""
+    B = int(mask_m.shape[0])
+    b0, b1, b2 = _class_skin_build_budgets(skin)
+    cls = atom_skin_class_m.reshape(B, n_act_blocks, _NB_BLOCK_N)
+    msk = mask_m.reshape(B, n_act_blocks, _NB_BLOCK_N)
+    b_atom = jnp.where(
+        cls == jnp.int32(2),
+        jnp.float32(b2),
+        jnp.where(cls == jnp.int32(1), jnp.float32(b1), jnp.float32(b0)),
+    )
+    b_atom = jnp.where(msk > 0, b_atom, jnp.float32(0.0))
+    return jnp.max(b_atom, axis=-1)
+
+
+def pallas_build_morton_tile_pairs_gpu(  # noqa: PLR0913
     positions: jax.Array,
     charges: jax.Array,
     sigmas: jax.Array,
@@ -1880,6 +2087,10 @@ def pallas_build_morton_tile_pairs_gpu(
     is_triclinic: bool = False,
     interpret: bool = False,
     spatial_order: str = "auto",
+    cutoff_elec: float | None = None,
+    split_coulomb_only_tiles: bool = False,
+    predictive_skin: bool = False,
+    atom_skin_class: jax.Array | None = None,
 ) -> MortonTilePairState:
     """MK-52 / MK-65: GPU spatial sort + O(N_tiles) tile-pair & O(N) bitmask rebuild."""
     single_in = positions.ndim == 2
@@ -1909,8 +2120,18 @@ def pallas_build_morton_tile_pairs_gpu(
         eps_f32 = jnp.pad(eps_f32, ((0, 0), (0, pad)))
         msk_bool = jnp.pad(msk_bool, ((0, 0), (0, pad)), constant_values=False)
 
+    cutoff_elec_f = float(cutoff) if cutoff_elec is None else float(cutoff_elec)
+    split_eff = bool(split_coulomb_only_tiles)
+    if split_eff and (not isinstance(eps_f32, jax.core.Tracer)):
+        split_eff = bool(np.any(np.asarray(msk_bool) & (np.asarray(eps_f32) <= 0.0)))
     codes = _compute_spatial_sort_keys(
-        pos_f32, safe_box, msk_bool, is_triclinic=eff_tri, spatial_order=spatial_order
+        pos_f32,
+        safe_box,
+        msk_bool,
+        is_triclinic=eff_tri,
+        spatial_order=spatial_order,
+        eps_mask=eps_f32,
+        split_coulomb_only=split_eff,
     )
     perm = jnp.argsort(codes, axis=-1).astype(jnp.int32)
     inv_perm = jnp.argsort(perm, axis=-1).astype(jnp.int32)
@@ -1928,6 +2149,27 @@ def pallas_build_morton_tile_pairs_gpu(
         pos_m, mask_m, safe_box, n_act_blocks, is_triclinic=eff_tri
     )
     r_eff = float(cutoff) + float(skin)
+    r_eff_elec = float(cutoff_elec_f) + float(skin)
+    tile_has_lj = _tile_has_lj_from_eps(eps_m, mask_m, n_act_blocks)
+    tile_b = None
+    if bool(predictive_skin):
+        if atom_skin_class is None:
+            cls_act = jnp.zeros((B, n_act_eff), dtype=jnp.int32)
+        else:
+            cls_in = jnp.asarray(atom_skin_class, dtype=jnp.int32)
+            cls_b = jnp.broadcast_to(cls_in[None, :] if cls_in.ndim == 1 else cls_in, (B, n_atoms))
+            cls_act = cls_b[:, :n_act_eff]
+        if pad > 0:
+            cls_act = jnp.pad(cls_act, ((0, 0), (0, pad)), constant_values=0)
+        cls_m = jnp.take_along_axis(cls_act, perm, axis=1)
+        tile_b = _tile_build_budget(cls_m, mask_m, n_act_blocks, float(skin))
+    dual_kw = {
+        "r_eff_elec": r_eff_elec,
+        "tile_has_lj": tile_has_lj,
+        "tile_b": tile_b,
+        "cutoff_lj": float(cutoff),
+        "cutoff_elec": cutoff_elec_f,
+    }
 
     use_gpu = (not interpret) and (not in_export_context()) and _triton_gpu_available()
     if use_gpu:
@@ -1936,6 +2178,7 @@ def pallas_build_morton_tile_pairs_gpu(
             sub_center, sub_half_ext, sub_has, safe_box, r_eff, host_min_box,
             is_triclinic=eff_tri, interpret=False,
             q_center=q_center, q_half_ext=q_half_ext, q_has=q_has,
+            **dual_kw,
         )
         pair_ti, pair_tj, row_start, row_len, n_valid, pair_chunk_mask_q = disc_out
         stamp_out = _stamp_excl_bitmasks_gpu(
@@ -1951,6 +2194,7 @@ def pallas_build_morton_tile_pairs_gpu(
             sub_center, sub_half_ext, sub_has, safe_box, r_eff, host_min_box,
             is_triclinic=eff_tri, interpret=True,
             q_center=q_center, q_half_ext=q_half_ext, q_has=q_has,
+            **dual_kw,
         )
         pair_ti, pair_tj, _row_start, _row_len, n_valid, pair_chunk_mask_q = disc_out
         ef_bits, e14_bits = _stamp_excl_bitmasks_jax(
@@ -1969,10 +2213,16 @@ def pallas_build_morton_tile_pairs_gpu(
         )
     else:
         r_eff_pad = r_eff + 1e-3
+        r_eff_elec_pad = r_eff_elec + 1e-3
         pair_ti, pair_tj, ef_bits, e14_bits, n_valid = _build_tile_pairs_jax_fallback(
             center, half_ext, has_tile, sub_center, sub_half_ext, sub_has,
             safe_box, inv_perm, dedup_excl, r_eff_pad * r_eff_pad, max_pairs,
             is_triclinic=eff_tri,
+            tile_has_lj=tile_has_lj,
+            r_eff_elec_sq=r_eff_elec_pad * r_eff_elec_pad,
+            tile_b=tile_b,
+            cutoff_lj=float(cutoff),
+            cutoff_elec=cutoff_elec_f,
         )
         b_idx = jnp.arange(B, dtype=jnp.int32)[:, None]
         ti_safe = jnp.clip(pair_ti, 0, n_act_blocks - 1)
@@ -2011,8 +2261,24 @@ def pallas_build_morton_tile_pairs_gpu(
             dc = jnp.minimum(dc, safe_box[:, None, None, :] - dc)
             gap = jnp.maximum(0.0, dc - (h_i[:, :, None, :] + qh_j))
             q_d2 = jnp.sum(gap * gap, axis=-1)
-        r_eff_pad_sq = jnp.asarray((r_eff + 1e-3) * (r_eff + 1e-3), dtype=jnp.float32)
-        ck_active = valid_pair[:, :, None] & (qhas_j > 0) & (q_d2 < r_eff_pad_sq)
+        pair_lj = (tile_has_lj[b_idx, ti_safe] > 0) & (tile_has_lj[b_idx, tj_safe] > 0)
+        if tile_b is not None:
+            r2_pair = _pair_r_eff_sq(
+                pair_lj,
+                (r_eff + 1e-3) * (r_eff + 1e-3),
+                (r_eff_elec + 1e-3) * (r_eff_elec + 1e-3),
+                tile_b[b_idx, ti_safe],
+                tile_b[b_idx, tj_safe],
+                float(cutoff),
+                cutoff_elec_f,
+            )
+        else:
+            r2_pair = jnp.where(
+                pair_lj,
+                jnp.asarray((r_eff + 1e-3) * (r_eff + 1e-3), dtype=jnp.float32),
+                jnp.asarray((r_eff_elec + 1e-3) * (r_eff_elec + 1e-3), dtype=jnp.float32),
+            )
+        ck_active = valid_pair[:, :, None] & (qhas_j > 0) & (q_d2 < r2_pair[:, :, None])
         ck_bits = jnp.arange(_SUB_TILES, dtype=jnp.int32)[None, None, :]
         pair_chunk_mask = jnp.sum(
             jnp.where(ck_active, jnp.int32(1) << ck_bits, jnp.int32(0)),
@@ -2022,6 +2288,9 @@ def pallas_build_morton_tile_pairs_gpu(
         has_excl = valid_pair & jnp.any((ef_bits | e14_bits) != jnp.int32(0), axis=-1)
         pair_chunk_mask = pair_chunk_mask | jnp.where(
             has_excl, jnp.int32(CHUNK_MASK_HAS_EXCL), jnp.int32(0)
+        )
+        pair_chunk_mask = pair_chunk_mask | jnp.where(
+            valid_pair & pair_lj, jnp.int32(CHUNK_MASK_HAS_LJ), jnp.int32(0)
         )
 
     sig_half_m = (0.5 * sig_m).astype(jnp.float32)
@@ -2072,6 +2341,10 @@ def build_tile_pair_neighbor_list(  # noqa: PLR0913
     is_triclinic: bool = False,
     interpret: bool = False,
     spatial_order: str = "auto",
+    cutoff_elec: float | None = None,
+    split_coulomb_only_tiles: bool = False,
+    predictive_skin: bool = False,
+    atom_skin_class: jax.Array | None = None,
 ) -> MortonTilePairState:
     """Build an orthorhombic or reduced-triclinic 32x32 spatially sorted tile-pair neighbor list."""
     pos_b = positions[None, ...] if positions.ndim == 2 else positions
@@ -2082,7 +2355,11 @@ def build_tile_pair_neighbor_list(  # noqa: PLR0913
         int(max_pairs)
         if max_pairs is not None
         else estimate_max_tile_pairs(
-            n_act_blocks, cutoff=cutoff, skin=skin, box_safety=box_safety
+            n_act_blocks,
+            cutoff=cutoff,
+            skin=skin,
+            box_safety=box_safety,
+            split_coulomb_only_tiles=split_coulomb_only_tiles,
         )
     )
     eff_excl = (
@@ -2124,6 +2401,10 @@ def build_tile_pair_neighbor_list(  # noqa: PLR0913
         is_triclinic=is_triclinic,
         interpret=interpret,
         spatial_order=spatial_order,
+        cutoff_elec=cutoff_elec,
+        split_coulomb_only_tiles=split_coulomb_only_tiles,
+        predictive_skin=predictive_skin,
+        atom_skin_class=atom_skin_class,
     )
 
 
@@ -2146,6 +2427,10 @@ def update_tile_pair_neighbor_list_if_needed(  # noqa: PLR0913
     is_triclinic: bool = False,
     interpret: bool = False,
     spatial_order: str = "auto",
+    cutoff_elec: float | None = None,
+    split_coulomb_only_tiles: bool = False,
+    predictive_skin: bool = False,
+    atom_skin_class: jax.Array | None = None,
 ) -> tuple[MortonTilePairState, jax.Array]:
     """Rebuild ``tile_state`` via ``jax.lax.cond`` when max MIC atom displacement exceeds ``0.5 * skin``."""
     single_in = positions.ndim == 2
@@ -2207,6 +2492,10 @@ def update_tile_pair_neighbor_list_if_needed(  # noqa: PLR0913
             is_triclinic=eff_tri,
             interpret=interpret,
             spatial_order=spatial_order,
+            cutoff_elec=cutoff_elec,
+            split_coulomb_only_tiles=split_coulomb_only_tiles,
+            predictive_skin=predictive_skin,
+            atom_skin_class=atom_skin_class,
         )
 
     new_state = jax.lax.cond(need_rebuild, _rebuild, lambda _: tile_state, None)
@@ -2598,6 +2887,7 @@ def _pallas_bonded_and_tile_pairs_soa(  # noqa: PLR0913
     sig_eff_m_pre: jax.Array | None = None,
     sq_eps_m_pre: jax.Array | None = None,
     backend: str = "auto",
+    cutoff_elec: float | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """MK-65/71 + v3.7/v3.8/v3.9: Morton 32x32 tile-pairs + 6 bonded CTA groups (ortho/triclinic, LB/geometric, SPME/Prolate/RF/LJ-PME, 2^20 det planes)."""
     comb_rule = _normalize_lj_combining_rule(lj_combining_rule)
@@ -2614,7 +2904,8 @@ def _pallas_bonded_and_tile_pairs_soa(  # noqa: PLR0913
     has_ljpme = lj_alpha_f > 0.0
     inc_ljpme_ex = bool(include_ljpme_excl)
     has_fin_cut = float(cutoff) < 1.0e15
-    if is_prolate_p1 and (float(cutoff) <= 0.0 or not has_fin_cut):
+    cutoff_elec_f = _eff_cutoff_elec(cutoff, cutoff_elec)
+    if is_prolate_p1 and (cutoff_elec_f <= 0.0 or not has_fin_cut):
         raise ValueError(
             f"electrostatic_splitting='prolate_p1' requires a finite positive cutoff, got {cutoff!r}."
         )
@@ -2746,14 +3037,20 @@ def _pallas_bonded_and_tile_pairs_soa(  # noqa: PLR0913
                 soft_lj = jnp.asarray(softcore_alpha, dtype=dtype) * _oml_pow
             s14_v = jnp.asarray(scale_14_vdw, dtype=dtype)
             s14_e = jnp.asarray(scale_14_elec, dtype=dtype)
-            cut_sq = jnp.asarray(cutoff * cutoff, dtype=dtype)
+            cut_lj_sq = jnp.asarray(cutoff * cutoff, dtype=dtype)
+            cut_elec_sq = jnp.asarray(
+                (cutoff_elec_f * cutoff_elec_f)
+                if (cutoff_elec_f < float(cutoff))
+                else (float(cutoff) * float(cutoff)),
+                dtype=dtype,
+            )
             coul_c = jnp.asarray(coulomb_constant, dtype=dtype)
             alpha_c = jnp.asarray(pme_alpha, dtype=dtype)
             a_twopi = jnp.asarray(float(pme_alpha) * 1.1283791670955126, dtype=dtype)
             k_rf_c = jnp.asarray(k_rf_f, dtype=dtype)
             two_k_rf_c = jnp.asarray(2.0 * k_rf_f, dtype=dtype)
             c_rf_c = jnp.asarray(c_rf_f, dtype=dtype)
-            inv_rc_f = 1.0 / float(cutoff) if is_prolate_p1 else 0.0
+            inv_rc_f = 1.0 / float(cutoff_elec_f) if is_prolate_p1 else 0.0
             inv_cut_sq_f = inv_rc_f * inv_rc_f
             inv_rc3_f = inv_rc_f * inv_cut_sq_f
             inv_rc_c = jnp.asarray(inv_rc_f, dtype=dtype)
@@ -2803,7 +3100,7 @@ def _pallas_bonded_and_tile_pairs_soa(  # noqa: PLR0913
             def _eval_chunk_pair_32x8(  # noqa: PLR0913
                 pxi1, pyi1, pzi1, cqi1, sig_or_sq1, sq_ei1, bi1, mi_bool,
                 i_bounds, stj, is_diag, fb_pre, b14_pre, ck, f_vecs_in, er_in,
-                fj_acc_in, j_dirty_in, *, excl_enabled: bool,
+                fj_acc_in, j_dirty_in, *, excl_enabled: bool, lj_enabled: bool,
             ):
                 j_off = ck * _NB_CHUNK_J + lane8
                 oj8 = stj * _NB_BLOCK_N + j_off
@@ -2893,7 +3190,17 @@ def _pallas_bonded_and_tile_pairs_soa(  # noqa: PLR0913
 
                     dx, dy, dz = jax.lax.cond(no_mic, _dist_no_mic, _dist_mic, None)
                 r2_raw = dx * dx + dy * dy + dz * dz
-                act = vp & (r2_raw < cut_sq)
+                act_lj_geom = vp & (r2_raw < cut_lj_sq)
+                act_elec = vp & (r2_raw < cut_elec_sq)
+                if keep_excl and excl_enabled:
+                    is_full_lim = ((fb_pre[:, None] >> bit_sh8) & jnp.int32(1)) != 0
+                    is_14_lim = ((b14_pre[:, None] >> bit_sh8) & jnp.int32(1)) != 0
+                    eval_elec = act_elec | (
+                        (is_full_lim | is_14_lim) & vp & (r2_raw < cut_lj_sq)
+                    )
+                else:
+                    eval_elec = act_elec
+                act = eval_elec | (act_lj_geom if lj_enabled else jnp.zeros_like(eval_elec))
 
                 def _eval_act_c(a_in):
                     f_cur, er_c, fj_cur, _jd_cur = a_in
@@ -2937,7 +3244,11 @@ def _pallas_bonded_and_tile_pairs_soa(  # noqa: PLR0913
                             sig_ij = sig_or_sq1[:, None] + sigj8[None, :]
 
                     if unit_lam and (not has_ljpme) and (lj_switch_width <= 0.0):
-                        has_lj = act & (sig_ij > zero) & (eps_ij > zero)
+                        has_lj = (
+                            (act_lj_geom & (sig_ij > zero) & (eps_ij > zero))
+                            if lj_enabled
+                            else jnp.zeros_like(act_lj_geom)
+                        )
                         if excl_enabled and is_full is not None:
                             has_lj = has_lj & (~is_full)
 
@@ -2992,7 +3303,11 @@ def _pallas_bonded_and_tile_pairs_soa(  # noqa: PLR0913
                                 any_lj, _calc_lj_f, lambda _: z2d, None
                             )
                     else:
-                        has_lj = act & (sig_ij > zero) & (eps_ij > zero)
+                        has_lj = (
+                            (act_lj_geom & (sig_ij > zero) & (eps_ij > zero))
+                            if lj_enabled
+                            else jnp.zeros_like(act_lj_geom)
+                        )
                         sig_s = jnp.where(has_lj, jnp.maximum(sig_ij, jnp.asarray(1e-4, dtype=dtype)), one)
                         _u_rat = dist / sig_s
                         _u2 = _u_rat * _u_rat
@@ -3019,7 +3334,7 @@ def _pallas_bonded_and_tile_pairs_soa(  # noqa: PLR0913
                             )
                             b_prod = lam_v * bi1[:, None] * bj8[None, :]
                             l6_r, dl6_dr = _triton_ewald_p6_lr_and_deriv(
-                                r2_raw, dist, inv_r, inv_r2, act, lj_alpha_f, dtype
+                                r2_raw, dist, inv_r, inv_r2, act_lj_geom, lj_alpha_f, dtype
                             )
                             w_lr = one if inc_ljpme_ex else w_v
                             if has_fin_cut:
@@ -3108,12 +3423,14 @@ def _pallas_bonded_and_tile_pairs_soa(  # noqa: PLR0913
                             e_c = jnp.where(vc, qq * inv_r, zero) if compute_energy else zero
                             neg_de_c_r = jnp.where(vc, qq * inv_r2 * inv_r, zero)
 
+                    e_c = jnp.where(eval_elec, e_c, zero)
+                    neg_de_c_r = jnp.where(eval_elec, neg_de_c_r, zero)
                     er_next = (
-                        er_c + jnp.sum(jnp.where(act, e_lj + e_c, zero))
+                        er_c + jnp.sum(jnp.where(has_lj, e_lj, zero) + e_c)
                         if compute_energy
                         else er_c
                     )
-                    f_sc = jnp.where(act, neg_de_lj_r + neg_de_c_r, zero)
+                    f_sc = jnp.where(has_lj, neg_de_lj_r, zero) + neg_de_c_r
 
                     fxm = f_sc * dx
                     fxi = jnp.sum(fxm, axis=1)
@@ -3180,6 +3497,11 @@ def _pallas_bonded_and_tile_pairs_soa(  # noqa: PLR0913
                         else jnp.int32(0x1F)
                     )
                     cmask_q = cmask & jnp.int32(0xF)
+                    pair_has_lj = (
+                        ((cmask & jnp.int32(CHUNK_MASK_HAS_LJ)) != jnp.int32(0))
+                        if has_chunk_mask
+                        else jnp.bool_(True)
+                    )
 
                     def _run_nonempty(_):
                         sti = jnp.clip(ti, 0, n_act_blocks - 1)
@@ -3248,7 +3570,7 @@ def _pallas_bonded_and_tile_pairs_soa(  # noqa: PLR0913
                         is_diag = sti == stj
                         fj_init = (zero, zero, zero) if det_f else (z4x8, z4x8, z4x8)
 
-                        def _run_chunks(*, excl_enabled: bool):
+                        def _run_chunks(*, excl_enabled: bool, lj_enabled: bool):
                             if excl_enabled:
                                 fb_pre = _pl_load(ef_r, (base_ef + sp_idx * _NB_BLOCK_N + lane32,))
                                 b14_pre = _pl_load(e14_r, (base_ef + sp_idx * _NB_BLOCK_N + lane32,))
@@ -3263,7 +3585,9 @@ def _pallas_bonded_and_tile_pairs_soa(  # noqa: PLR0913
                                         lambda c: _eval_chunk_pair_32x8(
                                             pxi1, pyi1, pzi1, cqi1, ssq1, sqe1, bi1, mi_bool,
                                             ib1, stj, is_diag, fb_pre, b14_pre, ck,
-                                            c[0], c[1], c[2], c[3], excl_enabled=excl_enabled,
+                                            c[0], c[1], c[2], c[3],
+                                            excl_enabled=excl_enabled,
+                                            lj_enabled=lj_enabled,
                                         ),
                                         lambda c: c,
                                         ch_c,
@@ -3271,7 +3595,9 @@ def _pallas_bonded_and_tile_pairs_soa(  # noqa: PLR0913
                                 return _eval_chunk_pair_32x8(
                                     pxi1, pyi1, pzi1, cqi1, ssq1, sqe1, bi1, mi_bool,
                                     ib1, stj, is_diag, fb_pre, b14_pre, ck,
-                                    ch_c[0], ch_c[1], ch_c[2], ch_c[3], excl_enabled=excl_enabled,
+                                    ch_c[0], ch_c[1], ch_c[2], ch_c[3],
+                                    excl_enabled=excl_enabled,
+                                    lj_enabled=lj_enabled,
                                 )
 
                             return jax.lax.fori_loop(
@@ -3281,16 +3607,26 @@ def _pallas_bonded_and_tile_pairs_soa(  # noqa: PLR0913
                                 (fv1, er0, fj_init, zero_i32),
                             )
 
+                        def _run_lj_or_coul(*, excl_enabled: bool):
+                            if has_chunk_mask:
+                                return jax.lax.cond(
+                                    pair_has_lj,
+                                    lambda _: _run_chunks(excl_enabled=excl_enabled, lj_enabled=True),
+                                    lambda _: _run_chunks(excl_enabled=excl_enabled, lj_enabled=False),
+                                    None,
+                                )
+                            return _run_chunks(excl_enabled=excl_enabled, lj_enabled=True)
+
                         if has_chunk_mask:
                             has_excl = (cmask & jnp.int32(CHUNK_MASK_HAS_EXCL)) != jnp.int32(0)
                             fv2, er2, fj2, jd2 = jax.lax.cond(
                                 has_excl,
-                                lambda _: _run_chunks(excl_enabled=True),
-                                lambda _: _run_chunks(excl_enabled=False),
+                                lambda _: _run_lj_or_coul(excl_enabled=True),
+                                lambda _: _run_lj_or_coul(excl_enabled=False),
                                 None,
                             )
                         else:
-                            fv2, er2, fj2, jd2 = _run_chunks(excl_enabled=True)
+                            fv2, er2, fj2, jd2 = _run_chunks(excl_enabled=True, lj_enabled=True)
 
                         if not det_f:
                             def _flush_j(fv_in):
@@ -3797,6 +4133,7 @@ def _pallas_bonded_and_tile_pairs_soa(  # noqa: PLR0913
             scale_14_elec=float(scale_14_elec),
             k_rf=float(k_rf_f),
             c_rf=float(c_rf_f),
+            cutoff_elec=float(cutoff_elec_f),
         )
         f_planes: tuple[jax.Array, ...] = (fx_nb, fy_nb, fz_nb)
         if total_bonded_blocks > 0:
@@ -4250,6 +4587,7 @@ def pallas_tile_pairs_param_grads(
     return_box_grad: Literal[False] = False,
     interpret: bool | None = None,
     electrostatic_splitting: str = "ewald",
+    cutoff_elec: float | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]: ...
 
 
@@ -4287,6 +4625,7 @@ def pallas_tile_pairs_param_grads(
     return_box_grad: Literal[True],
     interpret: bool | None = None,
     electrostatic_splitting: str = "ewald",
+    cutoff_elec: float | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]: ...
 
 
@@ -4323,6 +4662,7 @@ def pallas_tile_pairs_param_grads(  # noqa: PLR0913
     return_box_grad: bool = False,
     interpret: bool | None = None,
     electrostatic_splitting: str = "ewald",
+    cutoff_elec: float | None = None,
 ) -> (
     tuple[jax.Array, jax.Array, jax.Array, jax.Array]
     | tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]
@@ -4336,7 +4676,8 @@ def pallas_tile_pairs_param_grads(  # noqa: PLR0913
     has_ljpme_bwd = lj_alpha_bwd > 0.0
     inc_ljpme_ex_bwd = bool(include_ljpme_excl)
     has_fin_cut_bwd = float(cutoff) < 1.0e15
-    if is_prolate_p1_bwd and (float(cutoff) <= 0.0 or not has_fin_cut_bwd):
+    cutoff_elec_bwd = _eff_cutoff_elec(cutoff, cutoff_elec)
+    if is_prolate_p1_bwd and (cutoff_elec_bwd <= 0.0 or not has_fin_cut_bwd):
         raise ValueError(
             f"electrostatic_splitting='prolate_p1' requires a finite positive cutoff, got {cutoff!r}."
         )
@@ -4443,10 +4784,16 @@ def pallas_tile_pairs_param_grads(  # noqa: PLR0913
         )
         s14_v = jnp.asarray(scale_14_vdw, dtype=dtype)
         s14_e = jnp.asarray(scale_14_elec, dtype=dtype)
-        cut_sq = jnp.asarray(cutoff * cutoff, dtype=dtype)
+        cut_lj_sq = jnp.asarray(cutoff * cutoff, dtype=dtype)
+        cut_elec_sq = jnp.asarray(
+            (cutoff_elec_bwd * cutoff_elec_bwd)
+            if (cutoff_elec_bwd < float(cutoff))
+            else (float(cutoff) * float(cutoff)),
+            dtype=dtype,
+        )
         coul_c = jnp.asarray(coulomb_constant, dtype=dtype)
         alpha_c = jnp.asarray(pme_alpha, dtype=dtype)
-        inv_rc_bwd_f = 1.0 / float(cutoff) if is_prolate_p1_bwd else 0.0
+        inv_rc_bwd_f = 1.0 / float(cutoff_elec_bwd) if is_prolate_p1_bwd else 0.0
         inv_cut_sq_bwd_f = inv_rc_bwd_f * inv_rc_bwd_f
         inv_rc3_bwd_f = inv_rc_bwd_f * inv_cut_sq_bwd_f
         inv_rc_bwd_c = jnp.asarray(inv_rc_bwd_f, dtype=dtype)
@@ -4479,6 +4826,8 @@ def pallas_tile_pairs_param_grads(  # noqa: PLR0913
                 pzj = _pl_load(pz_r, (bp + oj,))
                 fb = _pl_load(ef_r, (bef + sp * _NB_BLOCK_N + lane32,))
                 is_full = ((fb[:, None] >> bit_sh) & jnp.int32(1)) != 0
+                b14_lim = _pl_load(e14_r, (be14 + sp * _NB_BLOCK_N + lane32,))
+                is_14_lim = ((b14_lim[:, None] >> bit_sh) & jnp.int32(1)) != 0
                 is_diag = sti == stj
                 vp = mi[:, None] & mj[None, :] & jnp.where(is_diag, ut_mask, jnp.bool_(True)) & (
                     True if keep_excl_bwd else (~is_full)
@@ -4500,7 +4849,15 @@ def pallas_tile_pairs_param_grads(  # noqa: PLR0913
                     sx = sy = sz = zero
                     dx, dy, dz = rdx, rdy, rdz
                 r2_raw = dx * dx + dy * dy + dz * dz
-                act = vp & (r2_raw < cut_sq)
+                act_lj_geom = vp & (r2_raw < cut_lj_sq)
+                act_elec = vp & (r2_raw < cut_elec_sq)
+                if keep_excl_bwd:
+                    eval_elec = act_elec | (
+                        (is_full | is_14_lim) & vp & (r2_raw < cut_lj_sq)
+                    )
+                else:
+                    eval_elec = act_elec
+                act = eval_elec | act_lj_geom
 
                 def _act_bwd(acc0):
                     dl0, db0, db1, db2, db3, db4, db5 = acc0
@@ -4526,7 +4883,7 @@ def pallas_tile_pairs_param_grads(  # noqa: PLR0913
                     else:
                         sig_ij = half * (sigi[:, None] + sigj[None, :])
                     ep_prod = jnp.maximum(epsi[:, None] * epsj[None, :], zero)
-                    has_ep = act & (epsi[:, None] > zero) & (epsj[None, :] > zero)
+                    has_ep = act_lj_geom & (epsi[:, None] > zero) & (epsj[None, :] > zero)
                     eps_ij = jnp.where(has_ep, jnp.sqrt(jnp.where(has_ep, ep_prod, one)), zero)
                     has_lj = has_ep & (sig_ij > zero)
                     sig_s = jnp.where(has_lj, jnp.maximum(sig_ij, jnp.asarray(1e-4, dtype=dtype)), one)
@@ -4596,7 +4953,7 @@ def pallas_tile_pairs_param_grads(  # noqa: PLR0913
 
                     if has_ljpme_bwd:
                         l6_r, dl6_dr = _triton_ewald_p6_lr_and_deriv(
-                            r2_raw, dist, inv_r, inv_r2_c, act, lj_alpha_bwd, dtype
+                            r2_raw, dist, inv_r, inv_r2_c, act_lj_geom, lj_alpha_bwd, dtype
                         )
                         w_lr_bwd = one if inc_ljpme_ex_bwd else wv
                         l6_rc_bc = jnp.asarray(l6_rc_bwd, dtype=dtype)
@@ -4621,7 +4978,7 @@ def pallas_tile_pairs_param_grads(  # noqa: PLR0913
                             ej_ok, sj3 / jnp.maximum(sq_ej, jnp.asarray(1e-15, dtype=dtype)), zero
                         )
 
-                        m_disp = jnp.where(act, gv * lam * c_disp, zero)
+                        m_disp = jnp.where(act_lj_geom, gv * lam * c_disp, zero)
                         sum_j_bj = jnp.sum(m_disp * bj[None, :], axis=1)
                         sum_i_bi = jnp.sum(m_disp * bi[:, None], axis=0)
                         dsi = dsi + dbi_dsig * sum_j_bj
@@ -4629,7 +4986,7 @@ def pallas_tile_pairs_param_grads(  # noqa: PLR0913
                         de_depsi = de_depsi + dbi_deps * sum_j_bj
                         de_depsj = de_depsj + dbj_deps * sum_i_bi
                         de_dlam_mat = de_dlam_mat + jnp.where(
-                            act, gv * bi[:, None] * bj[None, :] * c_disp, zero
+                            act_lj_geom, gv * bi[:, None] * bj[None, :] * c_disp, zero
                         )
                         de_lj_r = wv * dv_lj_r + w_lr_bwd * (lam * bi[:, None] * bj[None, :]) * dl6_dr
                     else:
@@ -4669,7 +5026,7 @@ def pallas_tile_pairs_param_grads(  # noqa: PLR0913
                         vc_b = dist >= jnp.asarray(1e-4, dtype=dtype)
                         cfac = jnp.where(vc_b, we * inv_r, zero)
                         de_c_r = jnp.where(vc_b, (zero - qq) * we * inv_r2_c, zero)
-                    c_mat = jnp.where(act, gv * coul_c * cfac, zero)
+                    c_mat = jnp.where(eval_elec, gv * coul_c * cfac, zero)
                     dqi = jnp.sum(c_mat * qj[None, :], axis=1)
                     dqj = jnp.sum(c_mat * qi[:, None], axis=0)
 
@@ -4690,7 +5047,10 @@ def pallas_tile_pairs_param_grads(  # noqa: PLR0913
 
                     _ = jax.lax.cond(is_diag, _wr_diag, _wr_off, (pid - pid).astype(jnp.int32))
                     if has_box and return_box_grad:
-                        f_sc = jnp.where(act, gv * (zero - (de_lj_r + de_c_r)) * inv_r, zero)
+                        f_sc = (
+                            jnp.where(has_lj, gv * (zero - de_lj_r) * inv_r, zero)
+                            + jnp.where(eval_elec, gv * (zero - de_c_r) * inv_r, zero)
+                        )
                         fxm = f_sc * dx
                         fym = f_sc * dy
                         fzm = f_sc * dz
@@ -4760,7 +5120,7 @@ def pallas_tile_pairs_param_grads(  # noqa: PLR0913
     return grad_q, grad_s, grad_e, grad_l
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(15, 44)))
+@functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(15, 45)))
 def _pallas_bonded_and_tile_pairs_energy_diff(  # noqa: PLR0913
     positions_m: jax.Array,
     charges_m: jax.Array,
@@ -4806,6 +5166,7 @@ def _pallas_bonded_and_tile_pairs_energy_diff(  # noqa: PLR0913
     interpret: bool,
     is_unit_lam: bool,
     electrostatic_splitting: str,
+    cutoff_elec: float | None,
 ) -> jax.Array:
     n_act_pad = n_act_blocks * _NB_BLOCK_N
     pos_b = positions_m[None, ...] if single_in else positions_m
@@ -4858,6 +5219,7 @@ def _pallas_bonded_and_tile_pairs_energy_diff(  # noqa: PLR0913
         interpret=interpret,
         pair_chunk_mask=pair_chunk_mask,
         electrostatic_splitting=electrostatic_splitting,
+        cutoff_elec=cutoff_elec,
     )
     e_out = e_sum[0] if single_in else e_sum
     return e_out.astype(positions_m.dtype)
@@ -4908,6 +5270,7 @@ def _pallas_bonded_and_tile_pairs_energy_fwd(  # noqa: PLR0913
     interpret: bool,
     is_unit_lam: bool,
     electrostatic_splitting: str,
+    cutoff_elec: float | None,
 ):
     n_act_pad = n_act_blocks * _NB_BLOCK_N
     pos_b = positions_m[None, ...] if single_in else positions_m
@@ -4960,6 +5323,7 @@ def _pallas_bonded_and_tile_pairs_energy_fwd(  # noqa: PLR0913
         interpret=interpret,
         pair_chunk_mask=pair_chunk_mask,
         electrostatic_splitting=electrostatic_splitting,
+        cutoff_elec=cutoff_elec,
     )
     e_out = (e_sum[0] if single_in else e_sum).astype(positions_m.dtype)
     residuals = (
@@ -5014,6 +5378,7 @@ def _pallas_bonded_and_tile_pairs_energy_bwd(  # noqa: PLR0913
     interpret: bool,
     is_unit_lam: bool,
     electrostatic_splitting: str,
+    cutoff_elec: float | None,
     residuals: Any,
     g: jax.Array,
 ):
@@ -5106,6 +5471,7 @@ def _pallas_bonded_and_tile_pairs_energy_bwd(  # noqa: PLR0913
         return_box_grad=True,
         interpret=interpret,
         electrostatic_splitting=electrostatic_splitting,
+        cutoff_elec=cutoff_elec,
     )
     dq, dsig, deps, dlam, d_box_tp = grad_5
     box6_b = _box_to_6_batch(box, B, work_dt, is_triclinic=is_triclinic)
@@ -5195,6 +5561,7 @@ def pallas_bonded_and_tile_pairs_fused(  # noqa: PLR0913
     interpret: bool | None = None,
     pair_chunk_mask: jax.Array | None = None,
     electrostatic_splitting: str = "ewald",
+    cutoff_elec: float | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Differentiable Morton 32x32 tile-pair + bonded evaluator with ortho/triclinic MIC, LB/geometric mixing, LJ-PME, Prolate P=1, and 2^20 deterministic planes."""
     comb_norm = _normalize_lj_combining_rule(lj_combining_rule)
@@ -5275,6 +5642,7 @@ def pallas_bonded_and_tile_pairs_fused(  # noqa: PLR0913
             interpret=eff_interpret,
             pair_chunk_mask=pair_chunk_mask,
             electrostatic_splitting=splitting_norm,
+            cutoff_elec=cutoff_elec,
         )
         f_b = jnp.stack(
             [fx_m.reshape(B, n_act_pad), fy_m.reshape(B, n_act_pad), fz_m.reshape(B, n_act_pad)],
@@ -5329,6 +5697,7 @@ def pallas_bonded_and_tile_pairs_fused(  # noqa: PLR0913
         eff_interpret,
         is_unit_lam,
         splitting_norm,
+        cutoff_elec,
     )
 
 
@@ -5370,6 +5739,10 @@ def pallas_morton_tile_pairs_energy(  # noqa: PLR0913
     interpret: bool | None = None,
     electrostatic_splitting: str = "ewald",
     spatial_order: str = "auto",
+    cutoff_elec: float | None = None,
+    split_coulomb_only_tiles: bool = False,
+    predictive_skin: bool = False,
+    atom_skin_class: jax.Array | None = None,
 ) -> jax.Array:
     """Atom-order differentiable Morton 32x32 tile-pair energy (with ``@jax.custom_vjp`` wrt ``pos, q, sig, eps, box``)."""
     single_in = positions.ndim == 2
@@ -5406,6 +5779,10 @@ def pallas_morton_tile_pairs_energy(  # noqa: PLR0913
             is_triclinic=eff_tri,
             interpret=eff_interpret,
             spatial_order=spatial_order,
+            cutoff_elec=cutoff_elec,
+            split_coulomb_only_tiles=split_coulomb_only_tiles,
+            predictive_skin=predictive_skin,
+            atom_skin_class=atom_skin_class,
         )
     )
     n_act_pad = tp.n_act_blocks * _NB_BLOCK_N
@@ -5468,6 +5845,7 @@ def pallas_morton_tile_pairs_energy(  # noqa: PLR0913
         interpret=eff_interpret,
         pair_chunk_mask=tp.pair_chunk_mask,
         electrostatic_splitting=electrostatic_splitting,
+        cutoff_elec=cutoff_elec,
     )
     e_b_arr = cast("jax.Array", e_b)
     return (e_b_arr[0] if single_in else e_b_arr).astype(positions.dtype)
@@ -5512,6 +5890,10 @@ def pallas_morton_tile_pairs_forces(  # noqa: PLR0913
     interpret: bool | None = None,
     electrostatic_splitting: str = "ewald",
     spatial_order: str = "auto",
+    cutoff_elec: float | None = None,
+    split_coulomb_only_tiles: bool = False,
+    predictive_skin: bool = False,
+    atom_skin_class: jax.Array | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Atom-order Morton 32x32 tile-pair forces (and optional energy, differentiable under ``jax.grad``)."""
     single_in = positions.ndim == 2
@@ -5548,6 +5930,10 @@ def pallas_morton_tile_pairs_forces(  # noqa: PLR0913
             is_triclinic=eff_tri,
             interpret=eff_interpret,
             spatial_order=spatial_order,
+            cutoff_elec=cutoff_elec,
+            split_coulomb_only_tiles=split_coulomb_only_tiles,
+            predictive_skin=predictive_skin,
+            atom_skin_class=atom_skin_class,
         )
     )
 
@@ -5589,6 +5975,10 @@ def pallas_morton_tile_pairs_forces(  # noqa: PLR0913
             is_triclinic=eff_tri,
             interpret=eff_interpret,
             electrostatic_splitting=electrostatic_splitting,
+            cutoff_elec=cutoff_elec,
+            split_coulomb_only_tiles=split_coulomb_only_tiles,
+            predictive_skin=predictive_skin,
+            atom_skin_class=atom_skin_class,
         )
         g_pos = jax.grad(
             lambda p_: jnp.sum(
@@ -5625,6 +6015,10 @@ def pallas_morton_tile_pairs_forces(  # noqa: PLR0913
                     is_triclinic=eff_tri,
                     interpret=eff_interpret,
                     electrostatic_splitting=electrostatic_splitting,
+                    cutoff_elec=cutoff_elec,
+                    split_coulomb_only_tiles=split_coulomb_only_tiles,
+                    predictive_skin=predictive_skin,
+                    atom_skin_class=atom_skin_class,
                 )
             )
         )(jax.lax.stop_gradient(positions))
@@ -5690,6 +6084,7 @@ def pallas_morton_tile_pairs_forces(  # noqa: PLR0913
         interpret=eff_interpret,
         pair_chunk_mask=tp.pair_chunk_mask,
         electrostatic_splitting=electrostatic_splitting,
+        cutoff_elec=cutoff_elec,
     )
     e_b, f_m_b = cast("tuple[jax.Array, jax.Array]", res_ef)
     inv_act = tp.inv_perm[:, : tp.n_act]

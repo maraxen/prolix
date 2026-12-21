@@ -237,3 +237,60 @@ def test_jax_export_serialize_roundtrip_matches(padded_sys):
     e0, g0 = vg(sys.positions)
     np.testing.assert_allclose(e1, e0, rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(g1, g0, rtol=1e-4, atol=1e-4)
+
+
+def test_decoupled_rc_elec_tile_pairs_export_portable():
+    """Decoupled rc_elec < rc_lj tile-pair energy and jax.grad lower with zero forbidden custom_calls."""
+    from prolix.physics.pallas_tile_pairs import (
+        pallas_morton_tile_pairs_energy,
+        precompute_dedup_excl_edges,
+    )
+
+    rng = np.random.default_rng(4018)
+    n_atoms = 32
+    pos = rng.uniform(2.0, 14.0, size=(n_atoms, 3)).astype(np.float32)
+    q = rng.uniform(-0.4, 0.4, size=n_atoms).astype(np.float32)
+    q = q - np.mean(q)
+    sig = np.full(n_atoms, 3.1, dtype=np.float32)
+    eps = np.full(n_atoms, 0.12, dtype=np.float32)
+    eps[16:] = 0.0
+    mask = np.ones(n_atoms, dtype=bool)
+    box = np.array([24.0, 24.0, 24.0], dtype=np.float32)
+    excl_idx = np.full((n_atoms, 2), -1, dtype=np.int32)
+    excl_vdw = np.zeros((n_atoms, 2), dtype=np.float32)
+    excl_elec = np.zeros((n_atoms, 2), dtype=np.float32)
+    dedup = precompute_dedup_excl_edges(excl_idx, excl_vdw, excl_elec, n_atoms)
+    pos_j = jnp.asarray(pos)
+    q_j = jnp.asarray(q)
+    sig_j = jnp.asarray(sig)
+    eps_j = jnp.asarray(eps)
+    mask_j = jnp.asarray(mask)
+    box_j = jnp.asarray(box)
+
+    def energy(p):
+        """Direct tile-pair energy used for StableHLO lowering."""
+        return pallas_morton_tile_pairs_energy(
+            p,
+            q_j,
+            sig_j,
+            eps_j,
+            box_j,
+            atom_mask=mask_j,
+            dedup_excl=dedup,
+            n_act=n_atoms,
+            max_pairs=32,
+            pme_alpha=0.34,
+            cutoff=9.0,
+            cutoff_elec=6.0,
+            skin=2.0,
+            include_pme_excl_erf=True,
+            interpret=True,
+            split_coulomb_only_tiles=True,
+        )
+
+    assert_portable(lowered_text(energy, pos_j), "decoupled rc_elec tile-pair energy")
+    assert_portable(lowered_text(jax.grad(energy), pos_j), "decoupled rc_elec tile-pair energy grad")
+    e_exp = float(np.asarray(energy(pos_j)))
+    with export.export_context():
+        e_ctx = float(np.asarray(jax.jit(energy)(pos_j)))
+    np.testing.assert_allclose(e_ctx, e_exp, rtol=1e-5, atol=1e-5)

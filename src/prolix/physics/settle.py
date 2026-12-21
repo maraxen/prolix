@@ -9190,6 +9190,25 @@ def build_baoab_soa_static_plan(
       solute_idx = None
       solute_or_ghost_idx = None
 
+  atom_skin_class = jnp.zeros((B, N), dtype=jnp.int32)
+  if W > 0:
+    b_idx = jnp.arange(B, dtype=jnp.int32)[:, None]
+    h1 = jnp.clip(wi_b[:, :, 1], 0, max(N - 1, 0))
+    h2 = jnp.clip(wi_b[:, :, 2], 0, max(N - 1, 0))
+    valid_w = wm_b > 0
+    atom_skin_class = atom_skin_class.at[b_idx, h1].set(
+      jnp.where(valid_w, jnp.int32(2), atom_skin_class[b_idx, h1])
+    )
+    atom_skin_class = atom_skin_class.at[b_idx, h2].set(
+      jnp.where(valid_w, jnp.int32(2), atom_skin_class[b_idx, h2])
+    )
+  if constrained_atom_mask is not None:
+    is_rattle_h = (constrained_atom_mask > 0) & (m_b < jnp.asarray(3.5, dtype=m_b.dtype)) & (
+      atom_skin_class != jnp.int32(2)
+    )
+    atom_skin_class = jnp.where(is_rattle_h, jnp.int32(1), atom_skin_class)
+  atom_skin_class = jnp.where(am_b > 0, atom_skin_class, jnp.int32(0))
+
   return {
     "B": B,
     "N": N,
@@ -9224,6 +9243,7 @@ def build_baoab_soa_static_plan(
     "rattle_in": rattle_in,
     "n_active_atoms": n_active_atoms,
     "n_active_waters": n_active_waters,
+    "atom_skin_class": atom_skin_class,
   }
 
 

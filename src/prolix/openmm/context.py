@@ -2501,7 +2501,8 @@ def _build_context_morton_runner(  # noqa: PLR0913
     """Build a persistent B=1 GPU-resident BAOAB + Morton 32x32 tile-pair + SPME/LJPME/RF + VS/PR/CF + NPT runner."""
     validate_precision_accumulator_mode(precision, accumulator_mode)
     eff_cutoff_elec = float(cutoff_elec) if cutoff_elec is not None else float(cutoff)
-    _ = (eff_cutoff_elec, split_coulomb_only_tiles, predictive_skin)
+    split_eff = bool(split_coulomb_only_tiles) and (not bool(is_lj_pme))
+    predictive_skin = bool(predictive_skin)
     B = 1
     N = int(bundle.positions.shape[0])
     n_act_blocks = max(1, (n_act + 31) // 32)
@@ -2589,9 +2590,17 @@ def _build_context_morton_runner(  # noqa: PLR0913
 
     eff_skin = max(float(nl_skin), 2.0)
     thresh_sq = float((0.5 * eff_skin) ** 2)
+    atom_skin_class = soa_plan.get("atom_skin_class")
+    skin_b0 = 0.25 * float(eff_skin)
+    skin_b1 = 0.45 * float(eff_skin)
+    skin_b2 = 0.55 * float(eff_skin)
     npt_safety = 1.15 if has_barostat else 1.0
     max_pairs = estimate_max_tile_pairs(
-        n_act_blocks, cutoff=cutoff, skin=eff_skin, box_safety=npt_safety
+        n_act_blocks,
+        cutoff=cutoff,
+        skin=eff_skin,
+        box_safety=npt_safety,
+        split_coulomb_only_tiles=split_eff,
     )
     host_box0_f32_np = np.asarray(host_box0_np, dtype=np.float32)
     host_box0_f32_dev = jnp.asarray(host_box0_f32_np, dtype=jnp.float32)
@@ -2647,6 +2656,7 @@ def _build_context_morton_runner(  # noqa: PLR0913
     soa_has_det_kw = "deterministic_forces" in soa_params
     soa_has_tri_kw = "is_triclinic" in soa_params
     soa_has_chunk_mask_kw = "pair_chunk_mask" in soa_params
+    soa_has_cutoff_elec_kw = "cutoff_elec" in soa_params
     tp_build_has_tri_kw = (
         "is_triclinic" in inspect.signature(pallas_build_morton_tile_pairs_gpu).parameters
     )
@@ -2750,6 +2760,10 @@ def _build_context_morton_runner(  # noqa: PLR0913
             skin=eff_skin,
             host_min_box=host_min_box,
             interpret=interpret,
+            cutoff_elec=eff_cutoff_elec,
+            split_coulomb_only_tiles=split_eff,
+            predictive_skin=predictive_skin,
+            atom_skin_class=atom_skin_class,
             **tp_kw,
         )
 
@@ -2847,6 +2861,8 @@ def _build_context_morton_runner(  # noqa: PLR0913
                 soa_extra["is_triclinic"] = True
             if soa_has_chunk_mask_kw and tp_st.pair_chunk_mask is not None:
                 soa_extra["pair_chunk_mask"] = tp_st.pair_chunk_mask.reshape(max_pairs)
+            if soa_has_cutoff_elec_kw:
+                soa_extra["cutoff_elec"] = float(eff_cutoff_elec)
             e_dir, fx_d, fy_d, fz_d = _pallas_bonded_and_tile_pairs_soa(
                 1,
                 px_m,
@@ -3366,7 +3382,29 @@ def _build_context_morton_runner(  # noqa: PLR0913
                 box_c[0].astype(jnp.float32),
             )[None, :, :]
             dr_sq = jnp.where(am_b[:, :n_act], jnp.sum(dr * dr, axis=-1), 0.0)
-            need_reb = (step_i > 0) & jnp.any(jnp.max(dr_sq, axis=-1) > thresh_sq)
+            if predictive_skin and atom_skin_class is not None:
+                cls_act = jnp.asarray(atom_skin_class, dtype=jnp.int32)[:, :n_act]
+                dr_abs = jnp.sqrt(jnp.maximum(dr_sq, jnp.asarray(0.0, dtype=jnp.float32)))
+                neg_inf = jnp.asarray(-1.0, dtype=jnp.float32)
+                d0 = jnp.maximum(
+                    jnp.max(jnp.where(cls_act == jnp.int32(0), dr_abs, neg_inf), axis=-1),
+                    jnp.asarray(0.0, dtype=jnp.float32),
+                )
+                d1 = jnp.maximum(
+                    jnp.max(jnp.where(cls_act == jnp.int32(1), dr_abs, neg_inf), axis=-1),
+                    jnp.asarray(0.0, dtype=jnp.float32),
+                )
+                d2 = jnp.maximum(
+                    jnp.max(jnp.where(cls_act == jnp.int32(2), dr_abs, neg_inf), axis=-1),
+                    jnp.asarray(0.0, dtype=jnp.float32),
+                )
+                need_reb = (step_i > 0) & jnp.any(
+                    (d0 * d0 > jnp.asarray(skin_b0 * skin_b0, dtype=jnp.float32))
+                    | (d1 * d1 > jnp.asarray(skin_b1 * skin_b1, dtype=jnp.float32))
+                    | (d2 * d2 > jnp.asarray(skin_b2 * skin_b2, dtype=jnp.float32))
+                )
+            else:
+                need_reb = (step_i > 0) & jnp.any(jnp.max(dr_sq, axis=-1) > thresh_sq)
 
             def _do_rebuild(ops: Any) -> Any:
                 px_r, py_r, pz_r, fx_r, fy_r, fz_r, tp_old, bx_r = ops
@@ -3395,7 +3433,56 @@ def _build_context_morton_runner(  # noqa: PLR0913
             )
 
             g_step = step_offset_i32 + step_i
-            k_cur = jnp.minimum(jnp.int32(chunk_k), n_steps_i32 - step_i)
+            if predictive_skin and atom_skin_class is not None:
+                chunk_k_max = max(int(chunk_k), 40)
+                cls_act = jnp.asarray(atom_skin_class, dtype=jnp.int32)[:, :n_act]
+                pos_k = jnp.stack(
+                    [px[:n_act], py[:n_act], pz[:n_act]], axis=-1
+                ).astype(jnp.float32)[None, :, :]
+                dr_k = _mic_dr(
+                    pos_k[0] - tp_c.ref_positions[0, :n_act, :].astype(jnp.float32),
+                    box_c[0].astype(jnp.float32),
+                )[None, :, :]
+                dr_abs = jnp.sqrt(
+                    jnp.maximum(jnp.sum(dr_k * dr_k, axis=-1), jnp.asarray(0.0, dtype=jnp.float32))
+                )
+                dr_abs = jnp.where(am_b[:, :n_act], dr_abs, jnp.asarray(0.0, dtype=jnp.float32))
+                mx_a = mx[:n_act].astype(jnp.float32)[None, :]
+                my_a = my[:n_act].astype(jnp.float32)[None, :]
+                mz_a = mz[:n_act].astype(jnp.float32)[None, :]
+                mass_a = jnp.maximum(
+                    mass_b[:, :n_act].astype(jnp.float32),
+                    jnp.asarray(1e-8, dtype=jnp.float32),
+                )
+                speed = jnp.sqrt(mx_a * mx_a + my_a * my_a + mz_a * mz_a) / mass_a
+                speed = jnp.where(am_b[:, :n_act], speed, jnp.asarray(0.0, dtype=jnp.float32))
+                neg_inf = jnp.asarray(-1.0, dtype=jnp.float32)
+                d0 = jnp.maximum(jnp.max(jnp.where(cls_act == 0, dr_abs, neg_inf), axis=-1), 0.0)
+                d1 = jnp.maximum(jnp.max(jnp.where(cls_act == 1, dr_abs, neg_inf), axis=-1), 0.0)
+                d2 = jnp.maximum(jnp.max(jnp.where(cls_act == 2, dr_abs, neg_inf), axis=-1), 0.0)
+                v0 = jnp.maximum(jnp.max(jnp.where(cls_act == 0, speed, neg_inf), axis=-1), 0.0)
+                v1 = jnp.maximum(jnp.max(jnp.where(cls_act == 1, speed, neg_inf), axis=-1), 0.0)
+                v2 = jnp.maximum(jnp.max(jnp.where(cls_act == 2, speed, neg_inf), axis=-1), 0.0)
+                kappa = jnp.asarray(1.5 if float(gamma_akma) > 0.0 else 0.0, dtype=jnp.float32)
+                kT_f = kT_b.astype(jnp.float32)
+                sig0 = kappa * jnp.sqrt(jnp.maximum(3.0 * kT_f / 12.0, 0.0))
+                sig1 = kappa * jnp.sqrt(jnp.maximum(3.0 * kT_f / 1.008, 0.0))
+                h0 = jnp.maximum(jnp.asarray(skin_b0, dtype=jnp.float32) - d0, 0.0)
+                h1 = jnp.maximum(jnp.asarray(skin_b1, dtype=jnp.float32) - d1, 0.0)
+                h2 = jnp.maximum(jnp.asarray(skin_b2, dtype=jnp.float32) - d2, 0.0)
+                dt_f = jnp.maximum(dt_b.astype(jnp.float32), jnp.asarray(1e-12, dtype=jnp.float32))
+                k0 = jnp.floor(0.85 * h0 / (dt_f * jnp.maximum(v0 + sig0, 1e-6)))
+                k1 = jnp.floor(0.85 * h1 / (dt_f * jnp.maximum(v1 + sig1, 1e-6)))
+                k2 = jnp.floor(0.85 * h2 / (dt_f * jnp.maximum(v2 + sig1, 1e-6)))
+                k_pred = jnp.min(jnp.stack([k0, k1, k2], axis=0), axis=0)
+                k_safe = jnp.clip(
+                    jnp.min(k_pred).astype(jnp.int32),
+                    jnp.int32(1),
+                    jnp.int32(chunk_k_max),
+                )
+                k_cur = jnp.minimum(k_safe, n_steps_i32 - step_i)
+            else:
+                k_cur = jnp.minimum(jnp.int32(chunk_k), n_steps_i32 - step_i)
             if has_barostat:
                 rem_b = jnp.int32(baro_freq) - (g_step % jnp.int32(baro_freq))
                 k_cur = jnp.minimum(k_cur, rem_b)

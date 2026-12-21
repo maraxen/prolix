@@ -15,7 +15,7 @@ import pytest
 
 from prolix.constants import COULOMB_CONSTANT
 from prolix.export import export_context
-from prolix.ffi.nonbonded import CHUNK_MASK_HAS_EXCL, CHUNK_MASK_QUARTER_BITS
+from prolix.ffi.nonbonded import CHUNK_MASK_HAS_EXCL, CHUNK_MASK_HAS_LJ, CHUNK_MASK_QUARTER_BITS
 from prolix.physics.pallas_tile_pairs import (
     _compute_fixed_quarter_aabbs,
     _compute_tile_aabbs,
@@ -397,7 +397,7 @@ def test_c2_c4_stablehlo_export_and_triton_guardrails():
     )
     assert tp.pair_chunk_mask is not None
     assert np.all(
-        (np.asarray(tp.pair_chunk_mask) & ~(CHUNK_MASK_QUARTER_BITS | CHUNK_MASK_HAS_EXCL)) == 0
+        (np.asarray(tp.pair_chunk_mask) & ~(CHUNK_MASK_QUARTER_BITS | CHUNK_MASK_HAS_EXCL | CHUNK_MASK_HAS_LJ)) == 0
     )
     n_pad = tp.n_act_blocks * 32
     pos_pad = jnp.pad(pos[None, ...], ((0, 0), (0, n_pad - n_atoms), (0, 0)))

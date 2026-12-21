@@ -229,7 +229,7 @@ def test_pair_chunk_mask_exact_zero_diff_under_displacement(
         n_act=tp.n_act,
         n_act_blocks=tp.n_act_blocks,
         max_pairs=tp.max_pairs,
-        pair_chunk_mask=jnp.full_like(tp.pair_chunk_mask, 0x1F),
+        pair_chunk_mask=jnp.full_like(tp.pair_chunk_mask, 0x3F),
     )
     tp_none = MortonTilePairState(
         tp.perm,
