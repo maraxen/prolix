@@ -2189,23 +2189,26 @@ def from_openmm_system(
         excl_dense_vdw = jnp.ones((a_cap, _EXCL_DENSE_MAX), dtype=jnp.float32)
         excl_dense_elec = jnp.ones((a_cap, _EXCL_DENSE_MAX), dtype=jnp.float32)
 
-    # Padded CMAP per-torsion energy grids
-    if n_cmap_real > 0 and n_maps > 0:
-        safe_m = np.clip(cmap_map_indices_np, 0, max(n_maps - 1, 0))
-        per_torsion_grids = cmap_grids_np[safe_m]
-        pad_cm = cmap_cap - n_cmap_real
-        if pad_cm > 0:
-            cmap_grids_padded = np.pad(
-                per_torsion_grids,
-                ((0, pad_cm), (0, 0), (0, 0)),
-                constant_values=0.0,
-            )
-        else:
-            cmap_grids_padded = per_torsion_grids[:cmap_cap]
-    else:
-        cmap_grids_padded = np.zeros(
-            (cmap_cap, cmap_grid_size, cmap_grid_size), dtype=np.float32
+    # Unique CMAP energy grids pad to the map bucket, matching cmap_coeffs.
+    map_cap = _next_bucket(max(n_maps, 1), CMAP_MAP_BUCKETS, use_size_buckets)
+    n_grid_maps = int(cmap_grids_np.shape[0])
+    if n_grid_maps < map_cap:
+        cmap_grids_padded = np.pad(
+            cmap_grids_np,
+            ((0, map_cap - n_grid_maps), (0, 0), (0, 0)),
+            constant_values=0.0,
         )
+    else:
+        cmap_grids_padded = cmap_grids_np[:map_cap]
+    n_coeff_maps = int(cmap_coeffs_np.shape[0])
+    if n_coeff_maps < map_cap:
+        cmap_coeffs_np = np.pad(
+            cmap_coeffs_np,
+            ((0, map_cap - n_coeff_maps), (0, 0), (0, 0), (0, 0)),
+            constant_values=0.0,
+        )
+    elif n_coeff_maps > map_cap:
+        cmap_coeffs_np = cmap_coeffs_np[:map_cap]
 
     # Initial positions handling
     if positions is not None:

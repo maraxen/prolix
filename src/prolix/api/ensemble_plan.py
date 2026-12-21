@@ -460,7 +460,7 @@ def _re_pad_bundle_to_spec(bundle: Any, target_spec: MolecularShapeSpec) -> Any:
         urey_bradley_params=_pad_axis0_ep(bundle.urey_bradley_params, ab, 0.0),
         urey_bradley_mask=_pad_axis0_ep(bundle.urey_bradley_mask, ab, False),
         cmap_torsion_idx=_pad_axis0_ep(bundle.cmap_torsion_idx, cb, 0),
-        cmap_energy_grids=_pad_axis0_ep(bundle.cmap_energy_grids, cb, 0.0),
+        cmap_energy_grids=_pad_axis0_ep(bundle.cmap_energy_grids, mb, 0.0),
         cmap_mask=_pad_axis0_ep(bundle.cmap_mask, cb, False),
         cmap_indices=_pad_axis0_ep(bundle.cmap_indices, cb, 0),
         cmap_coeffs=_pad_axis0_ep(bundle.cmap_coeffs, mb, 0.0),
@@ -501,7 +501,13 @@ def _align_bundles_for_stacking(bundles: Sequence[Any]) -> list[Any]:
     max_wb = max(int(b.water_indices.shape[0]) if b.water_indices is not None else 0 for b in bundles)
     max_eb = max(int(b.excl_indices.shape[0]) for b in bundles)
     max_cb = max(int(b.cmap_torsion_idx.shape[0]) for b in bundles)
-    max_mb = max(int(b.cmap_coeffs.shape[0]) for b in bundles)
+    max_mb = max(
+        max(
+            int(b.cmap_coeffs.shape[0]) if b.cmap_coeffs is not None else 0,
+            int(b.cmap_energy_grids.shape[0]),
+        )
+        for b in bundles
+    )
     max_xb = max(int(b.exception_pairs.shape[0]) for b in bundles)
     max_cons = max(int(b.constraint_pairs.shape[0]) if b.constraint_pairs is not None else 0 for b in bundles)
     out_list: list[Any] = []
@@ -559,7 +565,7 @@ def _align_bundles_for_stacking(bundles: Sequence[Any]) -> list[Any]:
                 urey_bradley_params=_pad_axis0_ep(b.urey_bradley_params, max_ub, 0.0),
                 urey_bradley_mask=_pad_axis0_ep(b.urey_bradley_mask, max_ub, False),
                 cmap_torsion_idx=_pad_axis0_ep(b.cmap_torsion_idx, max_cb, 0),
-                cmap_energy_grids=_pad_axis0_ep(b.cmap_energy_grids, max_cb, 0.0),
+                cmap_energy_grids=_pad_axis0_ep(b.cmap_energy_grids, max_mb, 0.0),
                 cmap_mask=_pad_axis0_ep(b.cmap_mask, max_cb, False),
                 cmap_indices=_pad_axis0_ep(b.cmap_indices, max_cb, 0),
                 cmap_coeffs=_pad_axis0_ep(b.cmap_coeffs, max_mb, 0.0),
