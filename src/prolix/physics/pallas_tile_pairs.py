@@ -2576,6 +2576,42 @@ class FusedBondedBuffers(NamedTuple):
     s_cm: int
 
 
+_FUSED_BONDED_STATIC_FIELDS: frozenset[str] = frozenset({
+    "B_real", "s_bi", "s_bp", "s_bm",
+    "A_real", "s_ai", "s_ap", "s_am",
+    "D_real", "s_di", "s_dp", "s_dm",
+    "H_real", "s_hi", "s_hp", "s_hm",
+    "E_real", "s_ep", "s_es", "s_ee", "s_eq", "s_em",
+    "C_real", "G_cmap", "N_maps", "s_ct", "s_cmi", "s_cc", "s_cm",
+})
+_FUSED_BONDED_STATIC_IDX: tuple[int, ...] = tuple(
+    i for i, name in enumerate(FusedBondedBuffers._fields) if name in _FUSED_BONDED_STATIC_FIELDS
+)
+_FUSED_BONDED_ARRAY_IDX: tuple[int, ...] = tuple(
+    i for i, name in enumerate(FusedBondedBuffers._fields) if name not in _FUSED_BONDED_STATIC_FIELDS
+)
+
+
+def _fused_bonded_flatten(buf: FusedBondedBuffers) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
+    children = tuple(buf[i] for i in _FUSED_BONDED_ARRAY_IDX)
+    aux = tuple(buf[i] for i in _FUSED_BONDED_STATIC_IDX)
+    return children, aux
+
+
+def _fused_bonded_unflatten(aux: tuple[Any, ...], children: tuple[Any, ...]) -> FusedBondedBuffers:
+    vals: list[Any] = [None] * len(FusedBondedBuffers._fields)
+    for pos, val in zip(_FUSED_BONDED_ARRAY_IDX, children, strict=True):
+        vals[pos] = val
+    for pos, val in zip(_FUSED_BONDED_STATIC_IDX, aux, strict=True):
+        vals[pos] = val
+    return FusedBondedBuffers(*vals)
+
+
+jax.tree_util.register_pytree_node(
+    FusedBondedBuffers, _fused_bonded_flatten, _fused_bonded_unflatten
+)
+
+
 def _prep_term(arr: jax.Array | None, base_ndim: int, B: int, dtype) -> tuple[jax.Array, int, int]:
     """Normalize an optional bonded array to ``(1_or_B, K, ...)`` with stride ``0`` or ``K``."""
     if arr is None:
