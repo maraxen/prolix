@@ -1,4 +1,5 @@
 ---
+artifact_url: https://claude.ai/artifact/TXzR6zrxSod6G9MEDEPAmN
 title: Tier C statistics tooling (autocorrelation, build-level equivalence, water dielectric, C-8)
 description: NumPy tooling that decides whether Prolix agrees with OpenMM on an equilibrium observable, computes eps_0 from whole water molecules, and proves the atom-wrapping negative control trips.
 status: draft
