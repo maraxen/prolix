@@ -1,0 +1,76 @@
+[experiment]
+hypothesis = """
+Debt #4071 NVE drain (about -0.08 to -0.12 kcal/(mol*ns*dof) in every arm of job 33487383) is
+either integrator discretization error or a float32 Morton force-kernel error. Two invocations of
+this script separate the two.
+
+Arm dt (`--arm dt`): drift = slope of per-DOF total energy, kcal/(mol*ns*dof), over 5 ps of NVE at
+dt=1.0 fs and dt=0.5 fs on 7a_ord4_64 and 9a_ewald_60. Ratio r = |drift(0.5 fs)| / |drift(1.0 fs)|.
+Discretization error predicts r <= 0.35 (about dt^2 scaling); dt-independent drift predicts r >= 0.70.
+
+Arm f64_grad (`--arm f64_grad`): relative RMS force error of float32 Morton forces against float64
+-grad(E) on the same 9a_ewald_60 configuration. force_rel_rms_9a = RMS(F_morton - F_f64) / RMS(F_f64).
+A value above 1e-3 points at the force kernel; at or below 1e-3 the forces agree.
+
+Both invocations write the same flat schema. Fields that do not apply to an arm are null.
+"""
+stage_name = "validation"
+novel = false
+
+[outcomes.dt_discretization]
+condition = "arm = 'dt' AND all_finite = true AND r_7a <= 0.35 AND r_9a <= 0.35"
+decision = "Discretization error: compare SETTLE/RATTLE/BAOAB against OpenMM at equal dt before changing any force code."
+reasoning = "r <= 0.35 at both operating points (7a_ord4_64 and 9a_ewald_60) matches dt^2 scaling of an integrator error."
+is_residual = false
+source = "sesoi:0.35:owner decision table, .praxia/sprint_plans/261221_wave1_closeout.toml (r = |drift(0.5)|/|drift(1.0)|); applied to both operating points"
+
+[outcomes.dt_independent]
+condition = "arm = 'dt' AND all_finite = true AND r_7a >= 0.70 AND r_9a >= 0.70"
+decision = "dt-independent drift: read the arm f64_grad result to separate float32 quantization from a non-conservative term."
+reasoning = "r >= 0.70 at both operating points means the drift does not shrink with dt, so the integrator is not the source."
+is_residual = false
+source = "sesoi:0.70:owner decision table, .praxia/sprint_plans/261221_wave1_closeout.toml; applied to both operating points"
+
+[outcomes.force_kernel_bug]
+condition = "arm = 'f64_grad' AND all_finite = true AND force_rel_rms_9a > 0.001"
+decision = "Force kernel or non-conservative term: isolate per energy term before any integrator change."
+reasoning = "Relative RMS force error above 1e-3 against float64 -grad(E) exceeds the pre-registered agreement tolerance."
+is_residual = false
+source = "sesoi:0.001:owner decision table, .praxia/sprint_plans/261221_wave1_closeout.toml (Arm E relative RMS force error)"
+
+[outcomes.forces_agree]
+condition = "arm = 'f64_grad' AND all_finite = true AND force_rel_rms_9a <= 0.001"
+decision = "Forces agree: examine float32 accumulators and neighbor-rebuild continuity, not the force formula."
+reasoning = "Relative RMS force error at or below 1e-3 means the Morton forces match float64 -grad(E) within tolerance."
+is_residual = false
+source = "sesoi:0.001:owner decision table, .praxia/sprint_plans/261221_wave1_closeout.toml (Arm E relative RMS force error)"
+
+[outcomes.inconclusive_or_failed]
+condition = "TRUE"
+decision = "Inconclusive (r between 0.35 and 0.70, or the two operating points disagree), or a failed or non-finite run: rerun longer with more seeds, or inspect the Slurm log."
+reasoning = "Catch-all for every run that is neither a clean discretization, dt-independent, or Arm E verdict."
+is_residual = true
+
+[result_schema]
+schema_version = "str"
+git_sha = "str"
+arm = "str"
+ps = "float"
+prolix_ffi_nonbonded = "str"
+prolix_ffi_spme = "str"
+prolix_baoab_f64_internal = "str"
+all_finite = "bool"
+wall_s = "float"
+rows = "list"
+drift_dt1_7a = "float"
+drift_dt05_7a = "float"
+r_7a = "float"
+drift_dt1_9a = "float"
+drift_dt05_9a = "float"
+r_9a = "float"
+e_morton_kcal_mol = "float"
+e_f64_kcal_mol = "float"
+force_rmse_kcal_mol_a = "float"
+force_max_abs_kcal_mol_a = "float"
+force_rel_l2 = "float"
+force_rel_rms_9a = "float"

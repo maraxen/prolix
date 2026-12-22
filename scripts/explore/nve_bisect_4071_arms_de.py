@@ -40,6 +40,47 @@ if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
 
+_OP_KEYS: dict[str, str] = {"7a_ord4_64": "7a", "9a_ewald_60": "9a"}
+
+# Every flat result field the sidecar reads. Fields that do not apply to an arm stay null, so a
+# single [result_schema] serves both `--arm dt` and `--arm f64_grad` invocations.
+_ARM_KEYS: tuple[str, ...] = (
+    "drift_dt1_7a",
+    "drift_dt05_7a",
+    "r_7a",
+    "drift_dt1_9a",
+    "drift_dt05_9a",
+    "r_9a",
+    "e_morton_kcal_mol",
+    "e_f64_kcal_mol",
+    "force_rmse_kcal_mol_a",
+    "force_max_abs_kcal_mol_a",
+    "force_rel_l2",
+    "force_rel_rms_9a",
+)
+
+
+def _finite_or_none(x: float) -> float | None:
+    v = float(x)
+    return v if np.isfinite(v) else None
+
+
+def _git_sha() -> str:
+    import subprocess
+
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(ROOT), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+        return proc.stdout.strip()
+    except Exception:
+        return "unknown"
+
+
 def _run_morton_nve_with_dt(
     jax_mod: Any,
     jnp_mod: Any,
@@ -223,6 +264,13 @@ def _run_morton_nve_with_dt(
                     host_min_box=host_min_box,
                     is_triclinic=False,
                     interpret=interpret,
+                    # Match the runner's rebuild (ensemble_plan.py ~2263-2267): cutoff_elec equals
+                    # cutoff here, split/predictive are the PallasControls defaults (knob_surface.py:154-155),
+                    # and atom_skin_class is always the SoA plan array, never None.
+                    cutoff_elec=float(op["cutoff"]),
+                    split_coulomb_only_tiles=False,
+                    predictive_skin=False,
+                    atom_skin_class=soa_plan.get("atom_skin_class"),
                 )
                 pos_m_new = _to_morton_pos(pos_full_r, tp_new)
                 return (
@@ -369,12 +417,17 @@ def main() -> None:
     ops_by_name = {op["name"]: op for op in OPERATING_POINTS}
     target_ops = [ops_by_name["7a_ord4_64"], ops_by_name["9a_ewald_60"]]
     out: dict[str, Any] = {
+        "schema_version": "nve_bisect_4071_arms_de_v1",
+        "git_sha": _git_sha(),
         "arm": args.arm,
         "ps": float(args.ps),
         "prolix_ffi_nonbonded": os.environ.get("PROLIX_FFI_NONBONDED", "0"),
         "prolix_ffi_spme": os.environ.get("PROLIX_FFI_SPME", "0"),
         "prolix_baoab_f64_internal": os.environ.get("PROLIX_BAOAB_F64_INTERNAL", "0"),
     }
+    for key in _ARM_KEYS:
+        out[key] = None
+    out["rows"] = []
 
     if args.arm == "dt":
         n_real = int(bun_f64.n_atoms)
@@ -412,41 +465,66 @@ def main() -> None:
                 )
                 rows.append(row)
         out["rows"] = rows
+        for op_name, key in _OP_KEYS.items():
+            by_dt = {round(float(r["dt_fs"]), 6): r for r in rows if r["op"] == op_name}
+            d1 = float(by_dt[1.0]["drift_kcal_mol_ns_dof"])
+            d05 = float(by_dt[0.5]["drift_kcal_mol_ns_dof"])
+            out[f"drift_dt1_{key}"] = _finite_or_none(d1)
+            out[f"drift_dt05_{key}"] = _finite_or_none(d05)
+            out[f"r_{key}"] = _finite_or_none(abs(d05) / abs(d1)) if d1 != 0.0 else None
     else:
-        from prolix.batched_energy import energy_fn_from_bundle
+        from prolix.api.bundle_md import energy_fn_from_bundle
 
         op = ops_by_name["9a_ewald_60"]
         clear_caches(clear_jax=True)
         e_morton, f_morton = _eval_ensemble_forces_morton(
             jnp_mod, EnsemblePlan, KnobSurface, NonbondedControls, ThermostatControls, bun_f64, op
         )
+        n_real = int(bun_f64.n_atoms)
+        # energy_fn_from_bundle takes its cutoff from the bundle and its PME order from the
+        # physics-system default (4). Fail loudly if the bundle disagrees with the Morton operating point.
+        cutoff_bundle = float(bun_f64.cutoff_distance)
+        if abs(cutoff_bundle - float(op["cutoff"])) > 1.0e-6:
+            raise RuntimeError(f"bundle cutoff {cutoff_bundle} != operating point cutoff {op['cutoff']}")
+        if int(op["order"]) != 4:
+            raise RuntimeError(f"energy_fn_from_bundle uses PME order 4; operating point has order {op['order']}")
         e_fn_f64 = energy_fn_from_bundle(
             bun_f64,
             build_dense_exclusions=True,
             use_pallas=False,
             use_pallas_pme=False,
-            cutoff=float(op["cutoff"]),
-            pme_grid_dims=tuple(int(x) for x in op["grid"]),
-            pme_order=int(op["order"]),
+            # The Morton path runs with dispersion_correction=False (see _make_knob_surface).
+            use_dispersion_correction=False,
+            pme_grid_points=int(op["grid"][0]),
         )
         pos64 = jnp_mod.asarray(bun_f64.positions, dtype=jnp_mod.float64)
         e_f64, g_f64 = jax_mod.value_and_grad(e_fn_f64)(pos64)
-        n_real = int(bun_f64.n_atoms)
         f_f64 = -np.asarray(g_f64, dtype=np.float64)[:n_real]
+        if f_morton.shape[0] < n_real:
+            raise RuntimeError(f"Morton forces cover {f_morton.shape[0]} atoms, need {n_real}")
         diff = f_morton[:n_real] - f_f64
+        rms_f64 = float(np.sqrt(np.mean(f_f64 * f_f64)))
+        rms_diff = float(np.sqrt(np.mean(diff * diff)))
         out["e_morton_kcal_mol"] = float(e_morton)
         out["e_f64_kcal_mol"] = float(e_f64)
-        out["force_rmse_kcal_mol_a"] = float(np.sqrt(np.mean(diff * diff)))
+        out["force_rmse_kcal_mol_a"] = rms_diff
         out["force_max_abs_kcal_mol_a"] = float(np.max(np.abs(diff)))
         out["force_rel_l2"] = float(np.linalg.norm(diff) / max(float(np.linalg.norm(f_f64)), 1.0e-12))
+        # Pre-registered metric: RMS(f32 Morton force - f64 -grad E) / RMS(f64 force).
+        out["force_rel_rms_9a"] = _finite_or_none(rms_diff / max(rms_f64, 1.0e-12))
         print(
             f"[Arm E 9a_ewald_60] dE={e_morton - float(e_f64):.6f} "
-            f"rmse={out['force_rmse_kcal_mol_a']:.4e} "
+            f"rmse={rms_diff:.4e} "
             f"max={out['force_max_abs_kcal_mol_a']:.4e} "
-            f"rel={out['force_rel_l2']:.4e}",
+            f"rel_rms={out['force_rel_rms_9a']}",
             flush=True,
         )
 
+    if args.arm == "dt":
+        required = ("drift_dt1_7a", "drift_dt05_7a", "r_7a", "drift_dt1_9a", "drift_dt05_9a", "r_9a")
+    else:
+        required = ("e_morton_kcal_mol", "e_f64_kcal_mol", "force_rel_rms_9a")
+    out["all_finite"] = bool(all(out.get(k) is not None and np.isfinite(out[k]) for k in required))
     out["wall_s"] = float(time.perf_counter() - t0)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
