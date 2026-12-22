@@ -32,18 +32,18 @@ waive = "max_sig_share is the largest of three named component shares of one del
 
 [outcomes.attributed_single]
 condition = "schema_version = 'ablation_4076_v1' AND smoke = false AND valid = true AND reproduced = true AND interaction_dominant = false AND max_sig_share >= 0.7"
-decision = "One component (top_component) explains at least 70% of the reproduced delta; remediate that component."
-reasoning = "Its 95% CI excludes zero and its share of the total is at least 0.7."
+decision = "One component (top_component) explains at least 70% of the summed positive components; remediate that component."
+reasoning = "Its 95% CI excludes zero and its share of the summed positive components is at least 0.7."
 
 [outcomes.attributed_multiple]
 condition = "schema_version = 'ablation_4076_v1' AND smoke = false AND valid = true AND reproduced = true AND interaction_dominant = false AND max_sig_share < 0.7 AND sum_sig_share >= 0.7"
 decision = "Attributed across several components; report each delta and remediate the largest first."
-reasoning = "Components whose CI excludes zero together explain at least 70%, none alone does."
+reasoning = "Components whose CI excludes zero together hold at least 70% of the summed positive components, none alone does."
 
 [outcomes.reproduced_unattributed]
 condition = "schema_version = 'ablation_4076_v1' AND smoke = false AND valid = true AND reproduced = true AND interaction_dominant = false AND max_sig_share < 0.7 AND sum_sig_share < 0.7"
 decision = "Not attributed; the gate then depends on head_within_budget. Profile per kernel."
-reasoning = "The components with CIs excluding zero explain less than 70%."
+reasoning = "The components with CIs excluding zero hold less than 70% of the summed positive components."
 
 [outcomes.interaction_dominant]
 condition = "schema_version = 'ablation_4076_v1' AND smoke = false AND valid = true AND reproduced = true AND interaction_dominant = true"
