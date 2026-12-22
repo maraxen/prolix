@@ -1,12 +1,14 @@
 """Debt #4076: ablation of the Pure-Pallas +0.026 ms/rep regression (L40S, 7a_ord3_54).
 
 One driver measures two source trees (064ba54d, 3538cb0), so each commit is timed with the
-same system builder, knobs, environment and timing loop. 2x2x2 factorial:
-source tree x solute HBonds constraints {0, 1221} x tile order {serpentine_grid2d, hilbert3d},
-plus one anchor cell with the historical 064ba54d benchmark knobs.
+same system builder, environment and timing loop. Cells: source tree x solute HBonds
+constraints {0, 1221} at tile order "auto" (the order both historical numbers used), one anchor
+with the historical 064ba54d benchmark knobs, and two remediation candidates on 3538cb0 with
+constraints (forced serpentine_grid2d and hilbert3d).
 
-Why not {auto, serpentine_grid2d}: at both commits "auto" resolves to serpentine_grid2d for an
-orthorhombic box with x, y >= 12 A, so that contrast is degenerate.
+"auto" sorts like serpentine_grid2d for this box, but is not the same work: with a traced box
+(in-loop rebuild) both commits compute the serpentine AND Hilbert keys and select with
+jnp.where. So the historical cells use "auto", and forcing serpentine is a candidate fix.
 
 Usage (repository root):
   python scripts/benchmarks/bench_ablation_4076.py --self-test              # no JAX
@@ -23,6 +25,7 @@ import hashlib
 import json
 import logging
 import os
+import platform
 import random
 import subprocess
 import sys
@@ -39,7 +42,7 @@ logger = logging.getLogger("ablation_4076")
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMA_VERSION = "ablation_4076_v1"
 SHAS = {"old": "064ba54d", "new": "3538cb0"}
-ORDERS = ("serpentine_grid2d", "hilbert3d")
+FORCED_ORDERS = ("serpentine_grid2d", "hilbert3d")
 N_CONSTRAINTS = 1221
 BATCH_SIZES = (32, 16, 1)
 DECISION_B = 32
@@ -47,6 +50,8 @@ DECISION_B = 32
 HISTORICAL_DELTA_MS = 0.0263
 BUDGET_MS = 0.160
 N_BOOT = 20000
+INTERACTION_SHARE = 0.5
+BOND_TOL_A = 0.01
 TREE_PATHS = (
     "src",
     "scripts",
@@ -58,31 +63,21 @@ MANIFEST = ".tree_manifest.json"
 
 
 def _cells() -> list[dict[str, Any]]:
-    """Return the 8 factorial cells plus the historical anchor cell."""
-    cells = [
-        {
-            "name": f"{tree}_c{n}_{order}",
+    """Return 4 factorial cells, the historical anchor and 2 remediation candidates."""
+
+    def _cell(name: str, tree: str, n: int, order: str, cmm: int = 100, disp: bool = False) -> dict[str, Any]:
+        return {
+            "name": name,
             "tree": tree,
             "n_constraints": n,
             "order": order,
-            # Pinned across the factorial at the 3538cb0 benchmark values.
-            "cmm_frequency": 100,
-            "dispersion_correction": False,
+            "cmm_frequency": cmm,
+            "dispersion_correction": disp,
         }
-        for tree in SHAS
-        for n in (0, N_CONSTRAINTS)
-        for order in ORDERS
-    ]
-    cells.append(
-        {
-            "name": "anchor_old_historical",
-            "tree": "old",
-            "n_constraints": 0,
-            "order": "auto",
-            "cmm_frequency": 1,
-            "dispersion_correction": True,
-        }
-    )
+
+    cells = [_cell(f"{tree}_c{n}_auto", tree, n, "auto") for tree in SHAS for n in (0, N_CONSTRAINTS)]
+    cells.append(_cell("anchor_old_historical", "old", 0, "auto", cmm=1, disp=True))
+    cells += [_cell(f"new_c{N_CONSTRAINTS}_{o}", "new", N_CONSTRAINTS, o) for o in FORCED_ORDERS]
     return cells
 
 
@@ -106,17 +101,21 @@ def prepare_trees(trees_dir: Path) -> None:
         if (dest / MANIFEST).exists():
             verify_tree(trees_dir, tree)
             continue
-        dest.mkdir(parents=True, exist_ok=False)
+        if dest.exists():
+            raise RuntimeError(f"{dest} exists without a manifest; delete it and --prepare again")
+        # Extract beside the destination and rename, so a killed prepare leaves no half tree.
+        part = Path(tempfile.mkdtemp(prefix=f".{tree}-", dir=trees_dir))
         with tempfile.NamedTemporaryFile(suffix=".tar", dir=trees_dir) as tar:
             subprocess.run(
                 ["git", "-C", str(ROOT), "archive", "--format=tar", "-o", tar.name, sha, "--", *TREE_PATHS],
                 check=True,
             )
-            subprocess.run(["tar", "-xf", tar.name, "-C", str(dest)], check=True)
+            subprocess.run(["tar", "-xf", tar.name, "-C", str(part)], check=True)
         full = subprocess.run(
             ["git", "-C", str(ROOT), "rev-parse", sha], check=True, capture_output=True, text=True
         ).stdout.strip()
-        (dest / MANIFEST).write_text(json.dumps({"sha": full, "digest": _tree_digest(dest)}))
+        (part / MANIFEST).write_text(json.dumps({"sha": full, "digest": _tree_digest(part)}))
+        part.rename(dest)
         logger.info("prepared %s = %s", tree, full)
 
 
@@ -200,7 +199,7 @@ def run_child(spec: dict[str, Any]) -> dict[str, Any]:
 
     import prolix
     import scripts.experiments.bench_dhfr_parity as b_dhfr
-    from prolix.api.ensemble_plan import EnsemblePlan
+    from prolix.api import ensemble_plan as ep
     from prolix.knob_surface import KnobSurface, NonbondedControls, ThermostatControls
 
     tree = Path(spec["tree_path"]).resolve()
@@ -229,7 +228,7 @@ def run_child(spec: dict[str, Any]) -> dict[str, Any]:
     )
     batch = spec["B"]
     t_compile = time.perf_counter()
-    plan = EnsemblePlan.from_bundles(
+    plan = ep.EnsemblePlan.from_bundles(
         [bundle] * batch,
         use_pallas=True,
         use_pallas_pme=True,
@@ -260,18 +259,43 @@ def run_child(spec: dict[str, Any]) -> dict[str, Any]:
     _run(1)
     compile_s = time.perf_counter() - t_compile
 
+    pairs = np.asarray(bundle.constraint_pairs)[: cell["n_constraints"]] if found else None
+    lengths = np.asarray(bundle.constraint_lengths)[: cell["n_constraints"]] if found else None
+    edge = np.diag(np.asarray(bundle.box))
+    max_bond_dev = 0.0
     ms_rep: list[float] = []
     for trial in range(spec["n_trials"]):
         t0 = time.perf_counter()
         trajs = _run(2 + trial)
         ms_rep.append((time.perf_counter() - t0) / spec["n_steps"] * 1000.0 / batch)
-    if not all(np.all(np.isfinite(np.asarray(t.positions))) for t in trajs):
-        raise RuntimeError("non-finite trajectory")
+        for traj in trajs:
+            pos = np.asarray(traj.positions)
+            if not np.all(np.isfinite(pos)):
+                raise RuntimeError(f"non-finite trajectory in trial {trial}")
+            if found:
+                frame = pos[-1] if pos.ndim == 3 else pos
+                d = frame[pairs[:, 0]] - frame[pairs[:, 1]]
+                d -= edge * np.round(d / edge)
+                dev = float(np.max(np.abs(np.linalg.norm(d, axis=-1) - lengths)))
+                max_bond_dev = max(max_bond_dev, dev)
+    if max_bond_dev > BOND_TOL_A:
+        raise RuntimeError(f"solute constraints not held: max deviation {max_bond_dev:.4f} A")
+    keys = [*ep._SINGLE_INFERENCE_CACHE, *ep._STACKED_INFERENCE_CACHE]
+    if not any("morton_soa_v36" in str(key) for key in keys):
+        raise RuntimeError("the Morton SoA runner did not run; this would time another path")
+    gpu = subprocess.run(
+        ["nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader"], capture_output=True, text=True, check=False
+    ).stdout.strip()
 
     return {
         "ms_per_step_per_replica": ms_rep,
         "warmup_plus_compile_s": compile_s,
         "n_constraints": found,
+        "max_bond_deviation_a": max_bond_dev,
+        "host": platform.node(),
+        "gpu_uuid": gpu,
+        "jax_version": jax.__version__,
+        "xla_flags": os.environ.get("XLA_FLAGS", ""),
         "device": jax.devices()[0].device_kind,
         "prolix_file": str(prolix.__file__),
         "tile_sort_order": os.environ.get("PROLIX_TILE_SORT_ORDER", ""),
@@ -288,6 +312,7 @@ def _child_env(tree: Path, order: str) -> dict[str, str]:
     env.pop("BTH_RESULTS_PATH", None)
     env["PYTHONPATH"] = f"{tree / 'src'}:{tree}"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
     env["PROLIX_TILE_SORT_ORDER"] = order
     env["PROLIX_FFI_NONBONDED"] = "0"
     env["PROLIX_FFI_SPME"] = "0"
@@ -353,7 +378,7 @@ def bootstrap_medians(procs: list[list[float]], rng: np.random.Generator, n_boot
 def analyse(times: dict[str, list[list[float]]], seed: int = 4076) -> dict[str, Any]:
     """Decompose the historical delta at the decision batch size.
 
-    ``times[cell_name]`` is (n_proc, n_trial) ms/step/replica. With serpentine order:
+    ``times[cell_name]`` is (n_proc, n_trial) ms/step/replica. All at order "auto":
     total = new,1221 - anchor = knobs + constraints + source range, exactly (Shapley over the
     2x2 of constraints x source tree; the interaction is split evenly and also reported).
     """
@@ -362,9 +387,8 @@ def analyse(times: dict[str, list[list[float]]], seed: int = 4076) -> dict[str, 
     boot = {k: bootstrap_medians(v, rng) for k, v in times.items()}
 
     def _components(x: dict[str, Any]) -> dict[str, Any]:
-        s = "serpentine_grid2d"
-        o0, o1 = x[f"old_c0_{s}"], x[f"old_c{N_CONSTRAINTS}_{s}"]
-        n0, n1 = x[f"new_c0_{s}"], x[f"new_c{N_CONSTRAINTS}_{s}"]
+        o0, o1 = x["old_c0_auto"], x[f"old_c{N_CONSTRAINTS}_auto"]
+        n0, n1 = x["new_c0_auto"], x[f"new_c{N_CONSTRAINTS}_auto"]
         anchor = x["anchor_old_historical"]
         return {
             "total": n1 - anchor,
@@ -372,6 +396,7 @@ def analyse(times: dict[str, list[list[float]]], seed: int = 4076) -> dict[str, 
             "constraints": 0.5 * ((o1 - o0) + (n1 - n0)),
             "source": 0.5 * ((n0 - o0) + (n1 - o1)),
             "interaction": (n1 - n0) - (o1 - o0),
+            "order_serpentine": x[f"new_c{N_CONSTRAINTS}_serpentine_grid2d"] - n1,
             "order_hilbert": x[f"new_c{N_CONSTRAINTS}_hilbert3d"] - n1,
         }
 
@@ -386,16 +411,24 @@ def analyse(times: dict[str, list[list[float]]], seed: int = 4076) -> dict[str, 
 
     total = out["delta_total_ms"]
     out["reproduced"] = bool(out["delta_total_ci_lo"] > 0 and total >= 0.5 * HISTORICAL_DELTA_MS)
+    # Shares are of the POSITIVE components, so a negative one (less work) cannot inflate them.
+    names = ("knobs", "constraints", "source")
+    positive = sum(max(out[f"delta_{n}_ms"], 0.0) for n in names)
     shares = {
-        name: out[f"delta_{name}_ms"] / total
-        for name in ("knobs", "constraints", "source")
-        if out["reproduced"] and out[f"delta_{name}_ci_lo"] > 0
+        n: out[f"delta_{n}_ms"] / positive
+        for n in names
+        if out["reproduced"] and out[f"delta_{n}_ci_lo"] > 0
     }
+    # A large constraints x source interaction means the two cannot be credited separately.
+    inter_sig = out["delta_interaction_ci_lo"] > 0 or out["delta_interaction_ci_hi"] < 0
+    out["interaction_dominant"] = bool(
+        out["reproduced"] and inter_sig and abs(out["delta_interaction_ms"]) >= INTERACTION_SHARE * total
+    )
     out["max_sig_share"] = float(max(shares.values(), default=0.0))
     out["sum_sig_share"] = float(sum(shares.values()))
     out["top_component"] = max(shares, key=shares.__getitem__) if shares else "none"
 
-    head = [f"new_c{N_CONSTRAINTS}_{order}" for order in ORDERS]
+    head = [f"new_c{N_CONSTRAINTS}_{order}" for order in ("auto", *FORCED_ORDERS)]
     best = min(head, key=point.__getitem__)
     out["head_best_cell"] = best
     out["head_best_ms"] = point[best]
@@ -412,23 +445,30 @@ def self_test() -> None:
     rng = np.random.default_rng(0)
     names = [c["name"] for c in _cells()]
 
-    def _synth(effect_cons: float, effect_src: float) -> dict[str, list[list[float]]]:
+    def _synth(cons: float, src: float, *, knobs: float = 0.0, both: float = 0.0) -> dict[str, list[list[float]]]:
         out = {}
         for name in names:
             base = 0.164
-            if f"_c{N_CONSTRAINTS}_" in name:
-                base += effect_cons
-            if name.startswith("new_"):
-                base += effect_src
+            has_c, is_new = f"_c{N_CONSTRAINTS}_" in name, name.startswith("new_")
+            base += cons * has_c + src * is_new + both * (has_c and is_new)
+            # knobs = old_c0 - anchor, so put it on every cell except the anchor.
+            base += knobs * (name != "anchor_old_historical")
             out[name] = (base + rng.normal(0.0, 0.0005, size=(3, 5))).tolist()
         return out
 
+    def _ok(x: dict[str, Any]) -> bool:
+        return x["reproduced"] and not x["interaction_dominant"]
+
     one = analyse(_synth(0.026, 0.0))
-    assert one["reproduced"] and one["top_component"] == "constraints" and one["max_sig_share"] >= 0.7, one
+    assert _ok(one) and one["top_component"] == "constraints" and one["max_sig_share"] >= 0.7, one
     null = analyse(_synth(0.0, 0.0))
     assert not null["reproduced"] and null["top_component"] == "none", null
     split = analyse(_synth(0.013, 0.013))
-    assert split["reproduced"] and split["max_sig_share"] < 0.7 <= split["sum_sig_share"], split
+    assert _ok(split) and split["max_sig_share"] < 0.7 <= split["sum_sig_share"], split
+    offset = analyse(_synth(0.020, 0.019, knobs=-0.013))
+    assert _ok(offset) and offset["max_sig_share"] < 0.7 <= offset["sum_sig_share"], offset
+    inter = analyse(_synth(0.0, 0.0, both=0.026))
+    assert inter["reproduced"] and inter["interaction_dominant"], inter
     logger.info("self-test passed")
 
 
@@ -477,7 +517,7 @@ def main(argv: list[str] | None = None) -> int:
 
     manifests = {tree: verify_tree(trees_dir, tree) for tree in SHAS}
     n_procs, n_trials, n_steps = (1, 1, 40) if args.smoke else (args.n_procs, args.n_trials, args.n_steps)
-    batches = (1,) if args.smoke else BATCH_SIZES
+    batches = (1,) if args.smoke else BATCH_SIZES  # DECISION_B must be in BATCH_SIZES
     cells_dir = args.cells_dir.resolve()
     cells_dir.mkdir(parents=True, exist_ok=True)
     driver_sha = _sha256(Path(__file__))
@@ -494,6 +534,9 @@ def main(argv: list[str] | None = None) -> int:
     failed: list[str] = []
     compile_s: list[float] = []
     devices: set[str] = set()
+    envs: set[tuple[str, str]] = set()
+    hosts: set[str] = set()
+    decision_done: dict[str, int] = {}
     for cell, batch, rep in units:
         name = f"{cell['name']}_B{batch}_p{rep}"
         spec = {
@@ -513,15 +556,25 @@ def main(argv: list[str] | None = None) -> int:
             continue
         results.setdefault((cell["name"], batch), []).append(result["ms_per_step_per_replica"])
         compile_s.append(result["warmup_plus_compile_s"])
-        devices.add(result["device"])
+        hosts.add(f"{result['host']}/{result['gpu_uuid']}")
+        if batch == DECISION_B:
+            devices.add(result["device"])
+            envs.add((result["jax_version"], result["xla_flags"]))
+            decision_done[cell["name"]] = decision_done.get(cell["name"], 0) + 1
 
     payload: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "smoke": args.smoke,
-        "valid": not failed and len(devices) == 1,
+        # Only the decision batch size can void a run; a smoke pass needs every unit.
+        "valid": bool(
+            (not failed if args.smoke else all(decision_done.get(c["name"], 0) == n_procs for c in _cells()))
+            and len(devices) <= 1
+            and len(envs) <= 1
+        ),
         "n_failed_units": len(failed),
         "failed_units": failed,
         "devices": sorted(devices),
+        "hosts": sorted(hosts),
         "sha_old": manifests["old"]["sha"],
         "sha_new": manifests["new"]["sha"],
         "n_procs": n_procs,

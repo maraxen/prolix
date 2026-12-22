@@ -2,19 +2,20 @@
 hypothesis = """
 The Pure-Pallas increase from 0.1639 to 0.1902 ms/step/replica (L40S, DHFR_24k, 7a_ord3_54,
 B=32) reproduces between the historical 064ba54d benchmark configuration and 3538cb0 with 1221
-solute constraints, and splits into three parts: benchmark knobs (cmm_frequency 1 -> 100,
-dispersion_correction True -> False), solute constraints (0 -> 1221), and the source range
+solute constraints, and splits into three parts: the benchmark knob cmm_frequency 1 -> 100
+(dispersion_correction True -> False also changed, but has no per-step effect in NVT), solute constraints (0 -> 1221), and the source range
 064ba54d..3538cb0 (commits 9d40356 and 3538cb0; not one commit). Expectation, not a gate:
-constraints carry most of it. Tile order hilbert3d vs serpentine_grid2d is measured as a
-remediation candidate and is not part of the historical delta, because "auto" already resolves
-to serpentine_grid2d for this box at both commits.
+constraints carry most of it. All historical cells use tile order "auto", which computes both
+serpentine and Hilbert keys when the box is traced; forced serpentine_grid2d and hilbert3d are
+remediation candidates only.
 """
 stage_name = "ablation"
 novel = true
 
 # Decision rules use B = 32 only. Every delta has a 95% hierarchical bootstrap CI (3 processes
-# per cell, 5 trials per process). The thresholds 0.5 (reproduction) and 0.7 (share) were chosen
-# before any run; they are judgement calls, not derived from a measured noise floor.
+# per cell, 5 trials per process; 3 processes likely under-covers). Shares are of the positive
+# components only. The thresholds 0.5 (reproduction) and 0.7 (share) and the interaction bound 0.5 were
+# chosen before any run; they are judgement calls, not derived from a measured noise floor.
 # head_within_budget (best 3538cb0, 1221 cell, CI upper <= 0.160 ms) is reported alongside every
 # outcome: the sprint gate is "attributed OR <= 0.160 ms/rep".
 #
@@ -23,26 +24,31 @@ novel = true
 # sha256) and payload sha256 both match. Outcomes are unchanged by resuming.
 #
 # Not covered: the roadmap spec's per-kernel "Pass B" breakdown (not a sprint gate).
-# Wall time is UNMEASURED: 81 processes; 1.5-4 h is a guess, to be replaced using
+# Wall time is UNMEASURED: 63 processes; 1-3 h is a guess, to be replaced using
 # median_warmup_plus_compile_s from the smoke pass.
 
 [breakdown]
 waive = "max_sig_share is the largest of three named component shares of one delta, not a maximum over sampled units; all three deltas, their CIs and every cell median are in the result JSON"
 
 [outcomes.attributed_single]
-condition = "schema_version = 'ablation_4076_v1' AND smoke = false AND valid = true AND reproduced = true AND max_sig_share >= 0.7"
+condition = "schema_version = 'ablation_4076_v1' AND smoke = false AND valid = true AND reproduced = true AND interaction_dominant = false AND max_sig_share >= 0.7"
 decision = "One component (top_component) explains at least 70% of the reproduced delta; remediate that component."
 reasoning = "Its 95% CI excludes zero and its share of the total is at least 0.7."
 
 [outcomes.attributed_multiple]
-condition = "schema_version = 'ablation_4076_v1' AND smoke = false AND valid = true AND reproduced = true AND max_sig_share < 0.7 AND sum_sig_share >= 0.7"
+condition = "schema_version = 'ablation_4076_v1' AND smoke = false AND valid = true AND reproduced = true AND interaction_dominant = false AND max_sig_share < 0.7 AND sum_sig_share >= 0.7"
 decision = "Attributed across several components; report each delta and remediate the largest first."
 reasoning = "Components whose CI excludes zero together explain at least 70%, none alone does."
 
 [outcomes.reproduced_unattributed]
-condition = "schema_version = 'ablation_4076_v1' AND smoke = false AND valid = true AND reproduced = true AND max_sig_share < 0.7 AND sum_sig_share < 0.7"
+condition = "schema_version = 'ablation_4076_v1' AND smoke = false AND valid = true AND reproduced = true AND interaction_dominant = false AND max_sig_share < 0.7 AND sum_sig_share < 0.7"
 decision = "Not attributed; the gate then depends on head_within_budget. Profile per kernel."
 reasoning = "The components with CIs excluding zero explain less than 70%."
+
+[outcomes.interaction_dominant]
+condition = "schema_version = 'ablation_4076_v1' AND smoke = false AND valid = true AND reproduced = true AND interaction_dominant = true"
+decision = "Constraints and source range cannot be credited separately; report the four factorial cells."
+reasoning = "The interaction CI excludes zero and its size is at least half of the total delta."
 
 [outcomes.not_reproduced]
 condition = "schema_version = 'ablation_4076_v1' AND smoke = false AND valid = true AND reproduced = false"
@@ -74,6 +80,8 @@ delta_constraints_ms = "float"
 delta_source_ms = "float"
 delta_interaction_ms = "float"
 delta_order_hilbert_ms = "float"
+delta_order_serpentine_ms = "float"
+interaction_dominant = "bool"
 head_best_ms = "float"
 head_best_ci_hi = "float"
 head_within_budget = "bool"
