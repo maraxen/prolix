@@ -6,7 +6,7 @@
 # MUST be submitted through myxcel, not raw sbatch: myxcel provides the lock-keyed
 # venv with the cuda and dev extras that the `uv run --no-sync` below relies on
 # (no MYXCEL_UV_READY means nothing installs them, and the job would run on cpu).
-#   myxcel submit --sbatch-arg="chdir=<repo root>" scripts/slurm/verify_ffi_pr64_67.slurm
+#   myxcel submit engaging prolix scripts/slurm/verify_ffi_pr64_67.slurm --respect-directives   (--dry-run first)
 #
 # Prepared, not submitted. No --campaign-id: the run is attached to its campaign
 # after `bth sync engaging --pull`.

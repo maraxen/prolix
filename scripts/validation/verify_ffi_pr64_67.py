@@ -158,6 +158,9 @@ def run_pytest(junit_path: Path, log_path: Path) -> int:
 def run_pytest_flags_off(junit_path: Path, log_path: Path) -> int:
     """Run the FLAGS_OFF_TESTS with PROLIX_FFI_* removed from the environment."""
     env = {k: v for k, v in os.environ.items() if k not in FFI_ENV_VARS}
+    # test_cpu_fallback_with_env_enabled sets PROLIX_FFI_NONBONDED itself, so force the CPU
+    # backend: what it asserts is the CPU fallback, not FFI-vs-Pallas parity on GPU.
+    env["JAX_PLATFORMS"] = "cpu"
     cmd = [
         sys.executable,
         "-m",
