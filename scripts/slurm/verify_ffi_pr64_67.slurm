@@ -3,11 +3,13 @@
 # (warp_nonbonded.cu): nvcc build with the ptxas spill report kept, then GPU tests.
 # Gates are enforced by scripts/validation/verify_ffi_pr64_67.py (exit 1 on failure).
 #
-# Submit from the repository root (sbatch sets the cwd):
-#   sbatch scripts/slurm/verify_ffi_pr64_67.slurm
+# MUST be submitted through myxcel, not raw sbatch: myxcel provides the lock-keyed
+# venv with the cuda and dev extras that the `uv run --no-sync` below relies on
+# (no MYXCEL_UV_READY means nothing installs them, and the job would run on cpu).
+#   myxcel submit --sbatch-arg="chdir=<repo root>" scripts/slurm/verify_ffi_pr64_67.slurm
 #
-# Prepared, not submitted. The bathos campaign "ffi-pr64-67-verify" must exist
-# before the first run: bth campaign create "ffi-pr64-67-verify" --mode confirmation --question "..."
+# Prepared, not submitted. No --campaign-id: the run is attached to its campaign
+# after `bth sync engaging --pull`.
 #
 #SBATCH --job-name=verify-ffi-pr64-67
 #SBATCH --partition=mit_preemptable
@@ -51,8 +53,10 @@ nvidia-smi --query-gpu=name,driver_version --format=csv,noheader || true
 # bth run records provenance; the checker exits nonzero on any gate failure,
 # which propagates here through set -e.
 bth run \
-    --tags ffi-verify,pr64,pr67,gpu \
-    --campaign-id ffi-pr64-67-verify \
+    --tags ffi-verify \
+    --tags pr64 \
+    --tags pr67 \
+    --tags gpu \
     --output-paths "${OUT_JSON}" \
     -- uv run --no-sync python scripts/validation/verify_ffi_pr64_67.py \
         --out "${OUT_JSON}" --log-dir "${LOG_DIR}"

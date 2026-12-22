@@ -57,12 +57,72 @@ _ARM_KEYS: tuple[str, ...] = (
     "force_max_abs_kcal_mol_a",
     "force_rel_l2",
     "force_rel_rms_9a",
+    "e_rel_diff",
+    "nb_k",
+    "sign_dt1_7a",
+    "sign_dt05_7a",
+    "sign_dt1_9a",
+    "sign_dt05_9a",
 )
+
+# Capacity of the reference neighbor list (columns per atom). Exceeding it raises; it never truncates.
+NB_MAX_K = 1024
+# Arm E guard: |E_morton - E_f64| / |E_f64| above this means a term is missing or mismatched.
+ENERGY_REL_GUARD = 1.0e-3
 
 
 def _finite_or_none(x: float) -> float | None:
     v = float(x)
     return v if np.isfinite(v) else None
+
+
+def _sign_str(x: float | None) -> str | None:
+    if x is None or not np.isfinite(x):
+        return None
+    return "+" if x > 0.0 else ("-" if x < 0.0 else "0")
+
+
+def _full_neighbor_list_pbc(bun: Any, pos: np.ndarray, *, cutoff: float, max_k: int) -> np.ndarray:
+    """Full (N, K) neighbor list for an orthorhombic box, padding sentinel N.
+
+    Row i holds every real atom j != i with minimum-image distance < cutoff, plus every atom
+    excluded from i in the bundle's exclusion pair list. Exact K (no truncation). Raises if K > max_k.
+    """
+    N = int(pos.shape[0])
+    box = np.diag(np.asarray(bun.box, dtype=np.float64))
+    am = np.asarray(bun.atom_mask, dtype=bool)
+    real = np.flatnonzero(am)
+    excl = np.asarray(bun.excl_indices)[np.asarray(bun.excl_mask, dtype=bool)]
+    excl_sets: list[set[int]] = [set() for _ in range(N)]
+    for i_raw, j_raw in excl:
+        i, j = int(i_raw), int(j_raw)
+        if i != j and 0 <= i < N and 0 <= j < N and am[i] and am[j]:
+            excl_sets[i].add(j)
+            excl_sets[j].add(i)
+    cutoff2 = float(cutoff) * float(cutoff)
+    pos_real = pos[real]
+    rows_out: list[list[int]] = [[] for _ in range(N)]
+    chunk = 512
+    for s in range(0, N, chunk):
+        rows = np.arange(s, min(N, s + chunk))
+        rows = rows[am[rows]]
+        if rows.size == 0:
+            continue
+        dr = pos[rows][:, None, :] - pos_real[None, :, :]
+        dr -= box * np.round(dr / box)
+        hit = np.sum(dr * dr, axis=-1) < cutoff2
+        for k, i in enumerate(rows):
+            js = set(real[hit[k]].tolist()) | excl_sets[int(i)]
+            js.discard(int(i))
+            rows_out[int(i)] = sorted(js)
+    k_max = max((len(r) for r in rows_out), default=0)
+    if k_max > max_k:
+        raise RuntimeError(f"neighbor list needs K={k_max} > capacity {max_k}; raise NB_MAX_K")
+    nbr = np.full((N, max(k_max, 1)), N, dtype=np.int32)
+    for i, js in enumerate(rows_out):
+        if js:
+            nbr[i, : len(js)] = np.asarray(js, dtype=np.int32)
+    return nbr
 
 
 def _git_sha() -> str:
@@ -472,6 +532,9 @@ def main() -> None:
             out[f"drift_dt1_{key}"] = _finite_or_none(d1)
             out[f"drift_dt05_{key}"] = _finite_or_none(d05)
             out[f"r_{key}"] = _finite_or_none(abs(d05) / abs(d1)) if d1 != 0.0 else None
+            # Signs sit beside r: r uses |drift|, so a sign flip between dt=1.0 and dt=0.5 is otherwise invisible.
+            out[f"sign_dt1_{key}"] = _sign_str(d1)
+            out[f"sign_dt05_{key}"] = _sign_str(d05)
     else:
         from prolix.api.bundle_md import energy_fn_from_bundle
 
@@ -488,18 +551,44 @@ def main() -> None:
             raise RuntimeError(f"bundle cutoff {cutoff_bundle} != operating point cutoff {op['cutoff']}")
         if int(op["order"]) != 4:
             raise RuntimeError(f"energy_fn_from_bundle uses PME order 4; operating point has order {op['order']}")
+        # Reference at the same float32-rounded positions the Morton path evaluates.
+        pos_ref = jnp_mod.asarray(
+            jnp_mod.asarray(bun_f64.positions, dtype=jnp_mod.float32), dtype=jnp_mod.float64
+        )
+        # Dense N^2 f64 evaluation does not fit (23,558 atoms, ~13 GB per (N,N,3) array), so the
+        # reference runs on a full (N,K) neighbor list. The list keeps every pair inside the cutoff
+        # and every excluded pair, because the NL kernel applies the -erf exclusion term per listed pair.
+        nbr_np = _full_neighbor_list_pbc(
+            bun_f64, np.asarray(pos_ref), cutoff=float(op["cutoff"]), max_k=NB_MAX_K
+        )
+        nbr = jnp_mod.asarray(nbr_np, dtype=jnp_mod.int32)
+        out["nb_k"] = int(nbr_np.shape[1])
+        # Cutoff comes from the bundle (checked above). PME order is 4. Dispersion is off to match the Morton path.
         e_fn_f64 = energy_fn_from_bundle(
             bun_f64,
-            build_dense_exclusions=True,
+            build_dense_exclusions=False,
             use_pallas=False,
             use_pallas_pme=False,
-            # The Morton path runs with dispersion_correction=False (see _make_knob_surface).
             use_dispersion_correction=False,
             pme_grid_points=int(op["grid"][0]),
         )
-        pos64 = jnp_mod.asarray(bun_f64.positions, dtype=jnp_mod.float64)
-        e_f64, g_f64 = jax_mod.value_and_grad(e_fn_f64)(pos64)
-        f_f64 = -np.asarray(g_f64, dtype=np.float64)[:n_real]
+
+        def _energy_nl(p: Any) -> Any:
+            return e_fn_f64(p, neighbor=nbr)
+
+        e_f64_j, g_f64_j = jax_mod.value_and_grad(_energy_nl)(pos_ref)
+        if g_f64_j.dtype != jnp_mod.float64:
+            raise RuntimeError(f"reference gradient dtype is {g_f64_j.dtype}, expected float64")
+        e_f64 = float(e_f64_j)
+        e_rel = abs(float(e_morton) - e_f64) / max(abs(e_f64), 1.0e-12)
+        out["e_rel_diff"] = _finite_or_none(e_rel)
+        if not (e_rel <= ENERGY_REL_GUARD):
+            # A dropped PME reciprocal term or a mismatched cutoff shows up here before any force number is read.
+            raise RuntimeError(
+                f"|E_morton - E_f64| / |E_f64| = {e_rel:.3e} exceeds {ENERGY_REL_GUARD:.0e} "
+                f"(E_morton={float(e_morton):.6f}, E_f64={e_f64:.6f})"
+            )
+        f_f64 = -np.asarray(g_f64_j, dtype=np.float64)[:n_real]
         if f_morton.shape[0] < n_real:
             raise RuntimeError(f"Morton forces cover {f_morton.shape[0]} atoms, need {n_real}")
         diff = f_morton[:n_real] - f_f64

@@ -27,7 +27,7 @@ steps = [
   "Pull arm_d_dt_sweep.json and arm_e_f64_grad.json; read them against the table below.",
   "Fix the cause, then run a confirmatory NVE check with a .bth.toml committed before the run.",
 ]
-# Decision table, written before any arm D/E result existed (arms run --no-sidecar: diagnostic only).
+# Decision table, written before any arm D/E result existed (diagnostic only; sidecar scripts/explore/nve_bisect_4071_arms_de.bth.toml).
 # r = |drift(dt=0.5)| / |drift(dt=1.0)|
 #   r <= 0.35           discretization: compare SETTLE/RATTLE/BAOAB against OpenMM at equal dt.
 #   r >= 0.70           dt-independent: read arm E.
