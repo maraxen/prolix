@@ -12,8 +12,8 @@ Arms (same initial state per seed, both dt):
 * ``C`` ``A`` plus a rigid velocity projection before each half drift
   (``settle.project_tip3p_waters_momentum_rigid``). Not gating.
 * ``D`` ``A`` with only the Horn rigid fit replaced by the SHAKE of ``B`` (reference = geometry
-  at the start of each half drift). Not gating. Added because A and B differ in the splitting as
-  well as in the constraint direction, and D separates the two.
+  at the start of each half drift). Added because A and B differ in the splitting as well as in
+  the constraint direction, and D separates the two: ``supported`` requires D to be null.
 * ``N`` negative control: ``B`` with momenta scaled by ``exp(-g*dt)`` each step.
 
 Arm A, line by line (``src/prolix/physics/settle.py`` at commit 473ed9a). The production NVE path
@@ -86,6 +86,7 @@ CODE_FILES = (
     Path(__file__).resolve(),
     ROOT / "src" / "prolix" / "physics" / "settle.py",
     ROOT / "src" / "prolix" / "constants.py",
+    ROOT / "src" / "prolix" / "simulate.py",  # AKMA_TIME_UNIT_FS
 )
 
 SCHEMA_VERSION = "water_constraint_4071_v1"
@@ -148,6 +149,24 @@ def mean_ci(values: np.ndarray) -> tuple[float, float, float]:
     return m, m - half, m + half
 
 
+def accumulate_diff(worst: float, a: Any, b: Any) -> float:
+    """Running max of ``|a - b|``. NaN, and it stays NaN, once either side is non-finite.
+
+    Python ``max(worst, nan)`` returns ``worst``, which would let a NaN kernel pass parity.
+    """
+    a, b = np.asarray(a), np.asarray(b)
+    if not (np.all(np.isfinite(a)) and np.all(np.isfinite(b))):
+        return math.nan
+    return float(np.maximum(worst, np.max(np.abs(a - b))))
+
+
+def parity_result(pos_diff: Any, mom_diff: Any) -> tuple[float, float, bool]:
+    """Largest position and momentum differences and the gate. Any non-finite value fails."""
+    pos, mom = float(np.max(pos_diff)), float(np.max(mom_diff))  # np.max propagates NaN
+    ok = math.isfinite(pos) and math.isfinite(mom) and pos <= PARITY_TOL and mom <= PARITY_TOL
+    return pos, mom, bool(ok)
+
+
 def _within_band(lo: float, hi: float) -> bool:
     return lo >= -NULL_BAND and hi <= NULL_BAND
 
@@ -170,10 +189,17 @@ def decide(r: dict[str, Any]) -> dict[str, Any]:
     )
     a1 = num("drift_A_dt1_mean")
     b1 = num("drift_B_dt1_mean")
+    cooling = a1 < -EFFECT_MIN and num("drift_A_dt1_ci_hi") < b1
+    heating = a1 > EFFECT_MIN and num("drift_A_dt1_ci_lo") > b1
+    fit_isolated = _within_band(num("drift_D_dt1_ci_lo"), num("drift_D_dt1_ci_hi")) and (
+        num("amd_dt1_ci_hi") < 0.0 or num("amd_dt1_ci_lo") > 0.0
+    )
     if not valid:
         verdict = "invalid"
-    elif abs(a1) > EFFECT_MIN and (num("drift_A_dt1_ci_hi") < b1 or num("drift_A_dt1_ci_lo") > b1):
-        verdict = "supported"
+    elif cooling:
+        verdict = "supported" if fit_isolated else "not_isolated"
+    elif heating:
+        verdict = "heating"
     elif all(_within_band(num(f"drift_A_{d}_ci_lo"), num(f"drift_A_{d}_ci_hi")) for d in DTS):
         verdict = "refuted"
     else:
@@ -232,6 +258,11 @@ def summarise(cells: dict[str, dict[str, Any]], n_waters: int, smoke: bool) -> d
             if (arm, d) in slopes and ("B", d) in slopes:
                 m, lo, hi = mean_ci(slopes[arm, d] - slopes["B", d])  # paired by seed
             out[f"{label}_{d}_mean"], out[f"{label}_{d}_ci_lo"], out[f"{label}_{d}_ci_hi"] = m, lo, hi
+    for d in DTS:
+        m = lo = hi = math.nan
+        if ("A", d) in slopes and ("D", d) in slopes:
+            m, lo, hi = mean_ci(slopes["A", d] - slopes["D", d])  # paired by seed
+        out[f"amd_{d}_mean"], out[f"amd_{d}_ci_lo"], out[f"amd_{d}_ci_hi"] = m, lo, hi
     g_ns = NEG_TARGET / (KB * TEMPERATURE_K)
     for d in DTS:
         temp = out[f"temp_mean_N_{d}"]
@@ -641,8 +672,8 @@ def unit_fidelity(cfg: dict[str, Any], ic: dict[str, Any]) -> dict[str, Any]:
             pk = post(xk, pk, fk)
             if xk.dtype != jnp.float64 or pk.dtype != jnp.float64:
                 raise RuntimeError(f"kernel returned {xk.dtype} / {pk.dtype}, expected float64")
-            worst_x = max(worst_x, float(jnp.max(jnp.abs(xk - xa.reshape(b, n, 3)))))
-            worst_p = max(worst_p, float(jnp.max(jnp.abs(pk - pa.reshape(b, n, 3)))))
+            worst_x = accumulate_diff(worst_x, xk, xa.reshape(b, n, 3))
+            worst_p = accumulate_diff(worst_p, pk, pa.reshape(b, n, 3))
         pos_diff.append(worst_x)
         mom_diff.append(worst_p)
     return {"pos_diff": np.asarray(pos_diff), "mom_diff": np.asarray(mom_diff)}
@@ -791,10 +822,9 @@ def run_all(
                     cells[unit] = found[0]
 
     result = summarise(cells, cfg["n_waters"], smoke)
-    pos = mom = math.nan
+    pos, mom, parity_ok = math.nan, math.nan, False
     if parity is not None:
-        pos = float(np.max(parity[0]["pos_diff"]))
-        mom = float(np.max(parity[0]["mom_diff"]))
+        pos, mom, parity_ok = parity_result(parity[0]["pos_diff"], parity[0]["mom_diff"])
     result.update(
         schema_version=SCHEMA_VERSION,
         git_sha=_git_sha(),
@@ -803,7 +833,7 @@ def run_all(
         equil_ps=cfg["equil_ps"],
         parity_max_pos_diff=pos,
         parity_max_mom_diff=mom,
-        parity_ok=bool(pos <= PARITY_TOL and mom <= PARITY_TOL),
+        parity_ok=parity_ok,
         n_failed_units=len(log["failed"]),
         failed_units=log["failed"],
         reused_units=log["reused"],
@@ -831,13 +861,15 @@ def run_all(
 
 
 def _synthetic_cells(
-    a: float, b: float, n: float | None = None, noise: float = 0.0, bond: float = 1e-13
+    a: float, b: float, n: float | None = None, noise: float = 0.0, bond: float = 1e-13,
+    d_arm: float | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Cells with chosen drifts (kcal/(mol ns dof)) for 16 seeds of 32 waters."""
     rng = np.random.default_rng(0)
     n_dof, seeds = 6 * 32, 16
     t_ps = np.linspace(0.0, 200.0, 401)
-    drifts = {"A": a, "B": b, "C": a, "D": b, "N": b - NEG_TARGET if n is None else n}
+    drifts = {"A": a, "B": b, "C": a, "D": b if d_arm is None else d_arm,
+              "N": b - NEG_TARGET if n is None else n}  # fmt: skip
     cells = {}
     for arm in ARMS:
         for d in DTS:
@@ -866,6 +898,17 @@ def self_test(emit_dir: Path | None = None) -> None:
     half = 2.364624 * math.sqrt(6.0) / math.sqrt(8.0)
     check("t interval", math.isclose(m, 3.5) and math.isclose(hi - m, half) and math.isclose(m - lo, half))
     check("nan interval", math.isnan(mean_ci(np.array([1.0, math.nan]))[0]))
+    zeros = np.zeros(3)
+    for bad in (math.nan, math.inf):
+        poisoned = np.array([0.0, bad, 0.0])
+        for a_, b_ in ((poisoned, zeros), (zeros, poisoned), (poisoned, poisoned)):
+            worst = accumulate_diff(0.0, a_, b_)
+            check(f"non-finite {bad} parity", math.isnan(worst))
+            check("NaN stays", math.isnan(accumulate_diff(worst, zeros, zeros)))
+            check("NaN fails gate", not parity_result([0.0, worst], [0.0, 0.0])[2])
+            check("NaN fails gate (momentum)", not parity_result([0.0, 0.0], [worst, 0.0])[2])
+    check("parity pass", parity_result([accumulate_diff(0.0, zeros, zeros)], [0.0])[2])
+    check("parity over tolerance", not parity_result([1e-6], [0.0])[2])
 
     def run(cells: dict[str, Any], parity: bool = True, smoke: bool = False) -> dict[str, Any]:
         r = summarise(cells, 32, smoke)
@@ -878,22 +921,37 @@ def self_test(emit_dir: Path | None = None) -> None:
         r.update(decide(r))
         return fill_missing(r)
 
+    def with_nan(arm: str) -> dict[str, dict[str, Any]]:
+        cells = _synthetic_cells(-0.02, 0.0)
+        cells[f"{arm}_dt1"]["etot"][5, 0] = math.nan
+        return cells
+
+    def make(a_drift: float, **kw: Any) -> dict[str, Any]:
+        return run(_synthetic_cells(a_drift, 0.0, **kw))
+
     missing = _synthetic_cells(-0.02, 0.0)
     del missing["B_dt05"]
     cases = {
-        "supported": run(_synthetic_cells(-0.02, 0.0, noise=1e-4)),
-        "refuted": run(_synthetic_cells(2e-4, 0.0, noise=1e-4)),
-        "inconclusive_between": run(_synthetic_cells(-0.003, 0.0, noise=1e-4)),
-        "invalid_positive_control": run(_synthetic_cells(-0.02, -0.004)),
-        "invalid_underpowered": run(_synthetic_cells(2e-4, 0.0, noise=0.01)),
-        "invalid_negative_control": run(_synthetic_cells(-0.02, 0.0, n=0.0)),
-        "invalid_parity": run(_synthetic_cells(-0.02, 0.0), parity=False),
-        "invalid_bonds": run(_synthetic_cells(-0.02, 0.0, bond=1e-6)),
-        "invalid_missing_unit": run(missing),
-        "invalid_smoke": run(_synthetic_cells(-0.02, 0.0), smoke=True),
+        "supported": ("supported", make(-0.02, noise=1e-4)),
+        "not_isolated_d_like_a": ("not_isolated", make(-0.02, d_arm=-0.02, noise=1e-4)),
+        "not_isolated_d_partial": ("not_isolated", make(-0.02, d_arm=-0.004, noise=1e-4)),
+        "heating": ("heating", make(0.02, noise=1e-4)),
+        "heating_d_like_a": ("heating", make(0.02, d_arm=0.02, noise=1e-4)),
+        "refuted": ("refuted", make(2e-4, noise=1e-4)),
+        "inconclusive_cooling": ("inconclusive", make(-0.003, noise=1e-4)),
+        "inconclusive_heating": ("inconclusive", make(0.003, noise=1e-4)),
+        "invalid_positive_control": ("invalid", run(_synthetic_cells(-0.02, -0.004))),
+        "invalid_underpowered": ("invalid", make(2e-4, noise=0.01)),
+        "invalid_negative_control": ("invalid", make(-0.02, n=0.0)),
+        "invalid_parity": ("invalid", run(_synthetic_cells(-0.02, 0.0), parity=False)),
+        "invalid_bonds": ("invalid", make(-0.02, bond=1e-6)),
+        "invalid_nan_bonds": ("invalid", make(-0.02, bond=math.nan)),
+        "invalid_nan_energy_a": ("invalid", run(with_nan("A"))),
+        "invalid_nan_energy_d": ("invalid", run(with_nan("D"))),
+        "invalid_missing_unit": ("invalid", run(missing)),
+        "invalid_smoke": ("invalid", run(_synthetic_cells(-0.02, 0.0), smoke=True)),
     }
-    for name, res in cases.items():
-        expected = name.split("_")[0]
+    for name, (expected, res) in cases.items():
         check(f"{name}: got {res['verdict']}", res["verdict"] == expected)
         if emit_dir is not None:
             _atomic_write(emit_dir / f"{name}.json", json.dumps(res, allow_nan=False).encode())

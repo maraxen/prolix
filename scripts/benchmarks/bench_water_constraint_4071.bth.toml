@@ -11,7 +11,8 @@ kcal/(mol*ns*dof); intervals are two-sided 95% Student t over seeds.
 
 Arms: A production step, B reference (positive control), C = A plus rigid projection before each
 half drift, D = A with only the Horn fit replaced by reference SHAKE, N = B with deliberate damping
-(negative control, expected drift about -0.01). C and D are descriptive and gate nothing.
+(negative control, expected drift about -0.01). D must be null for "supported". C is descriptive and
+gates nothing.
 """
 stage_name = "validation"
 novel = true
@@ -21,9 +22,12 @@ novel = true
 #   negative control: paired N-B CI is below 0 and mean(N-B)/expected is in [0.5, 1.5] at both dt
 #   parity: Arm A equals the real Pallas batch kernels (interpret mode) to 1e-10 (computed in script)
 #   constraints: bond error <= 1e-8 A (A, C, D), <= 1e-11 A (B, N); SHAKE residual <= 1e-12 (B, D, N)
-#   supported: |A mean| > 0.005 and the A CI excludes the B mean, at dt = 1.0 fs
+#   "A cools": A mean < -0.005 and the whole A CI is below the B mean, at dt = 1.0 fs
+#   supported: A cools, the whole D CI is inside +/-0.001, and the paired A-D CI excludes 0 (dt = 1.0)
+#   drift_not_isolated: A cools but D is not null or A-D does not exclude 0 (includes D drifting like A)
+#   heating: A mean > +0.005 and the whole A CI is above the B mean, at dt = 1.0 fs. The DHFR drain
+#   being explained is negative, so heating is not support.
 #   refuted: the whole A CI is inside +/-0.001 at both dt
-# The sign of A is reported (sign_A_dt1); the DHFR drain is negative.
 #
 # Resume: each unit runs in its own process with a timeout and is reused only when its input sha256
 # (config, script, settle.py, constants.py, jax version, initial-state sha256) and artifact sha256
@@ -39,9 +43,21 @@ novel = true
 # Not covered: float32 forces, hybrid float32 SETTLE/RATTLE, periodic boundaries, PME, solute.
 
 [outcomes.supported]
-condition = "smoke = false AND all_finite = true AND parity_ok = true AND constraints_ok = true AND drift_B_dt1_ci_lo >= -0.001 AND drift_B_dt1_ci_hi <= 0.001 AND drift_B_dt05_ci_lo >= -0.001 AND drift_B_dt05_ci_hi <= 0.001 AND nmb_dt1_ci_hi < 0 AND nmb_dt1_ratio >= 0.5 AND nmb_dt1_ratio <= 1.5 AND nmb_dt05_ci_hi < 0 AND nmb_dt05_ratio >= 0.5 AND nmb_dt05_ratio <= 1.5 AND abs(drift_A_dt1_mean) > 0.005 AND (drift_A_dt1_ci_hi < drift_B_dt1_mean OR drift_A_dt1_ci_lo > drift_B_dt1_mean)"
-decision = "The production water step drifts where the reference does not. Read sign_A_dt1, arm D (constraint direction alone) and arm C before changing settle.py."
-reasoning = "Both controls pass, |A| exceeds 0.005 and the A interval excludes the reference mean at the production timestep."
+condition = "smoke = false AND all_finite = true AND parity_ok = true AND constraints_ok = true AND drift_B_dt1_ci_lo >= -0.001 AND drift_B_dt1_ci_hi <= 0.001 AND drift_B_dt05_ci_lo >= -0.001 AND drift_B_dt05_ci_hi <= 0.001 AND nmb_dt1_ci_hi < 0 AND nmb_dt1_ratio >= 0.5 AND nmb_dt1_ratio <= 1.5 AND nmb_dt05_ci_hi < 0 AND nmb_dt05_ratio >= 0.5 AND nmb_dt05_ratio <= 1.5 AND drift_A_dt1_mean < -0.005 AND drift_A_dt1_ci_hi < drift_B_dt1_mean AND (drift_D_dt1_ci_lo >= -0.001 AND drift_D_dt1_ci_hi <= 0.001 AND (amd_dt1_ci_hi < 0 OR amd_dt1_ci_lo > 0))"
+decision = "The production water step loses energy and swapping only the Horn fit for reference SHAKE removes it: fix the constraint in settle.py. Read arm C for the projection variant."
+reasoning = "Controls pass, A cools by more than 0.005 and excludes the reference mean, D is null and differs from A at the production timestep."
+is_residual = false
+
+[outcomes.drift_not_isolated]
+condition = "smoke = false AND all_finite = true AND parity_ok = true AND constraints_ok = true AND drift_B_dt1_ci_lo >= -0.001 AND drift_B_dt1_ci_hi <= 0.001 AND drift_B_dt05_ci_lo >= -0.001 AND drift_B_dt05_ci_hi <= 0.001 AND nmb_dt1_ci_hi < 0 AND nmb_dt1_ratio >= 0.5 AND nmb_dt1_ratio <= 1.5 AND nmb_dt05_ci_hi < 0 AND nmb_dt05_ratio >= 0.5 AND nmb_dt05_ratio <= 1.5 AND drift_A_dt1_mean < -0.005 AND drift_A_dt1_ci_hi < drift_B_dt1_mean AND NOT (drift_D_dt1_ci_lo >= -0.001 AND drift_D_dt1_ci_hi <= 0.001 AND (amd_dt1_ci_hi < 0 OR amd_dt1_ci_lo > 0))"
+decision = "The production step loses energy but the Horn fit is not isolated as the cause. If D drifts like A, examine the split half drifts, momentum correction and angular-momentum restore; otherwise read the amd and D intervals."
+reasoning = "Controls pass and A cools, but D is not null or does not differ from A."
+is_residual = false
+
+[outcomes.heating]
+condition = "smoke = false AND all_finite = true AND parity_ok = true AND constraints_ok = true AND drift_B_dt1_ci_lo >= -0.001 AND drift_B_dt1_ci_hi <= 0.001 AND drift_B_dt05_ci_lo >= -0.001 AND drift_B_dt05_ci_hi <= 0.001 AND nmb_dt1_ci_hi < 0 AND nmb_dt1_ratio >= 0.5 AND nmb_dt1_ratio <= 1.5 AND nmb_dt05_ci_hi < 0 AND nmb_dt05_ratio >= 0.5 AND nmb_dt05_ratio <= 1.5 AND drift_A_dt1_mean > 0.005 AND drift_A_dt1_ci_lo > drift_B_dt1_mean"
+decision = "The production step gains energy. This does not explain the negative DHFR drain; record it as a separate defect and keep looking for the drain."
+reasoning = "Controls pass and A heats by more than 0.005 and excludes the reference mean."
 is_residual = false
 
 [outcomes.refuted]
@@ -157,9 +173,15 @@ temp_mean_N_dt05 = "float"
 max_bond_err_N_dt05 = "float"
 max_vel_residual_N_dt05 = "float"
 max_shake_residual_N_dt05 = "float"
+amd_dt1_mean = "float"
+amd_dt1_ci_lo = "float"
+amd_dt1_ci_hi = "float"
 amb_dt1_mean = "float"
 amb_dt1_ci_lo = "float"
 amb_dt1_ci_hi = "float"
+amd_dt05_mean = "float"
+amd_dt05_ci_lo = "float"
+amd_dt05_ci_hi = "float"
 amb_dt05_mean = "float"
 amb_dt05_ci_lo = "float"
 amb_dt05_ci_hi = "float"
