@@ -1,0 +1,155 @@
+# Theme chosen by the owner 2026-12-22. Praxia sprint 232 (status planning; 229 stays active).
+# Not started, not checked with toml-check. No tests or jobs were run to write it.
+# Sources: PM survey .praxia/subagent_outputs/dsp_0995e8c5b2de6fe7.1.md (main checkout) and
+# roadmap .praxia/docs/specs/261211_prolix-master-backlog-dag-and-publication-roadmap.md
+# (publication plan of record, decision D-01).
+# Ids are BACKLOG ids unless marked debt_id (TECH-DEBT ids).
+
+[sprint]
+sprint_id = "261222_trustworthy_gates"
+praxia_sprint_id = 232
+name = "Trustworthy gates while the GPU is busy"
+description = "Make the parity and physics gates trustworthy while sprint 229 holds the GPU."
+context = "Line references come from the static survey; re-check them on current main before editing."
+
+# Shared constraints: no local JAX or pytest (titanix or Engaging CPU); no GPU slot while sprint 229
+# jobs run; stay out of settle.py and the BAOAB loop, where the #4071 fix may land; no proxide bump
+# while a campaign runs.
+#
+# Start now (no dependency on 229): all of tracks a, c, d, e; track b authoring.
+# Waits on 229, and NOT part of this sprint: the campaigns behind track b (through backlog 7242) and
+# the wheel release behind track e (through 7241, whose text requires #4071 and #4021; 4021 is also
+# outside this sprint).
+# Stay open after this sprint: 7244, 7245, 7243, and debt 4137 (sharding.py, pad_protein). Do NOT mark
+# 7244 or 7245 complete when their halves finish: 7246 depends on both and would be unblocked early.
+# 5707 also names settle_with_nhc tests left to 4168; close 5707 only once they are handed over there.
+# The DB still records 7244, 7245 -> 7242 and 7243 -> 7241, so tooling may show them as blocked even
+# though the halves here can start. Those dependencies were not edited.
+
+[[tracks]]
+id = "a"
+is_research = true
+
+[[tracks.items]]
+backlog_id = 5703
+also_backlog_ids = [5020]
+phase_name = "Track A - 1vii NL energy residual against OpenMM"
+depends_on = []
+waits_on_229 = false
+where = "titanix or Engaging CPU"
+steps = [
+  "Re-measure on HEAD first: 8.65 and -207.88 kcal/mol predate the #4070 Coulomb-cutoff change.",
+  "Check whether the NL path goes through _coulomb_energy_masked (batched_energy.py) and whether the 1vii gold can be rebuilt as an OpenMM System for profiling/tier_a.py. Both unverified.",
+  "bth-tracked rerun of scripts/experiments/nl_omm_parity.py --probe 1vii (part of backlog 4384), sidecar committed before the run.",
+  "Per-term decomposition against OpenMM (direct LJ, direct Coulomb, reciprocal, exceptions). CUDA is not an oracle (4384).",
+]
+gates = [
+  "abs(dE) <= 0.1 kcal/mol, or >= 80% of the residual localized to one term (5020 D3)",
+]
+
+[[tracks]]
+id = "b"
+is_research = false
+
+[[tracks.items]]
+backlog_id = 7244
+scope = "tooling half only"
+phase_name = "Track B1 - Tier C statistics tooling"
+depends_on = []
+waits_on_229 = false
+where = "titanix CPU"
+steps = [
+  "Spec: .praxia/docs/specs/261222_tier-c-statistics-tooling.md (being written when this plan was made). Get it adversarially reviewed before code: the statistics decide pass or fail.",
+  "Implement tau_int/N_eff, block bootstrap, whole-water MIC eps_0 and the C-8 atom-wrapping control.",
+  "Out of scope here: the >= 5 ns campaigns (backlog 7244 execution half, behind 7242).",
+]
+gates = [
+  "synthetic controls with known answers pass",
+  "C-8 atom-wrapping control trips parity",
+]
+
+[[tracks.items]]
+backlog_id = 7245
+scope = "harness half only"
+phase_name = "Track B2 - Tier D OOD harness and fast_path_activation_manifest"
+depends_on = []
+waits_on_229 = false
+where = "titanix CPU"
+steps = [
+  "Build the 8-regime suite named in 7245 and the manifest emitter, with validate_tier_d_ood.bth.toml.",
+  "Out of scope here: confirmatory execution (behind 7242).",
+]
+gates = [
+  "manifest emitted for all 8 regimes",
+  "harness checked on CPU fallback cases",
+]
+
+[[tracks]]
+id = "c"
+is_research = false
+
+[[tracks.items]]
+backlog_id = 5708
+debt_id = 4137
+phase_name = "Track C - retire the legacy batched_simulate paths"
+depends_on = []
+waits_on_229 = false
+where = "titanix CPU"
+steps = [
+  "Check callers first. Found by rg on branch feat/sprint-wave1-closeout: redsox consumer lists (redsox.toml, src/prolix/governance/redsox_adapter.py); tests test_batched_simulate, test_batched_produce_stability, test_batched_workflow_cold_start, test_batched_known_issue_documentation, test_nl_parity, test_pallas_full_potential_parity, test_nl_dense_parity, test_neighbor_list_energy, test_gpu_profile_components, test_hp1_migration_smoke, test_safe_map_varying_shape_spec; scripts diagnose_fire_nan.py, benchmark_nlvsdense.py, slurm/smoke_batched_simulate_cpu*.slurm; CHANGELOG, knob_governance.md, AGENTS.md. (simulate.batched_simulate_frames is a different function.)",
+  "CHANGELOG and docs/superpowers/specs/2026-05-20-legacy-api-migration.md schedule batched_produce removal for v2.0: check the current version and confirm with the owner if removal now breaks that.",
+  "Removing a redsox consumer file can leave KnobSurface leaves unread (U1 check_prolix_reachability). Probe before deleting.",
+  "Migrate or delete callers, then remove the paths.",
+  "Debt 4137 also names physics/sharding.py and padding.pad_protein. The owner decision names only batched_simulate; leave those two unless the owner widens it.",
+]
+gates = [
+  "no remaining import of a removed symbol",
+  "import_graph.py, ruff, ty and the knob-governance test pass",
+]
+
+[[tracks]]
+id = "d"
+is_research = false
+
+[[tracks.items]]
+backlog_id = 5707
+phase_name = "Track D1 - stale-API tests"
+depends_on = ["c"]
+waits_on_229 = false
+where = "titanix"
+steps = [
+  "After track C, since test_nl_parity.py imports batched_simulate and may be deleted there.",
+  "Update or delete test_step_registry, test_step_primitives, test_nl_parity. Leave the settle_with_nhc tests to backlog 4168.",
+]
+gates = ["updated or deleted; remaining tests pass on titanix"]
+
+[[tracks.items]]
+backlog_id = 6182
+phase_name = "Track D2 - six proxide-asset test failures"
+depends_on = []
+waits_on_229 = false
+where = "titanix"
+steps = [
+  "Re-run the six tests on current main (not rechecked).",
+  "Fix each, or strict-xfail it with the reason. No proxide pin or bump.",
+]
+gates = ["each of the six passes or is a strict xfail with a reason"]
+
+[[tracks]]
+id = "e"
+is_research = false
+
+[[tracks.items]]
+backlog_id = 7243
+scope = "docs half only"
+phase_name = "Track E - ffi.md and Sphinx -W"
+depends_on = []
+waits_on_229 = false
+where = "titanix"
+steps = [
+  "Write docs/source/ffi.md and update installation.md (num_stages=1).",
+  "Out of scope here: the wheel release (behind 7241).",
+]
+gates = ["sphinx-build -W --keep-going passes"]
+
+# Excluded: debt 4021 (owner). Backlog 4824 (re-measure after sprint 229, then decide).
