@@ -1,0 +1,183 @@
+[experiment]
+hypothesis = """
+Debt #4071: the water constraint of the production gamma=0 step (Horn rigid fit of the template to
+the unconstrained new positions, plus momentum correction and angular-momentum restore) causes NVE
+energy drift that velocity Verlet with reference-direction SHAKE + RATTLE does not.
+
+System: 32 rigid TIP3P molecules, open boundary, no cutoff, harmonic restraint on oxygens, float64,
+CPU. 16 seeds, 200 ps per trajectory, dt 1.0 and 0.5 fs, identical initial state per seed across
+arms and dt. Drift is the least-squares slope of total energy per degree of freedom (6 per water) in
+kcal/(mol*ns*dof); intervals are two-sided 95% Student t over seeds.
+
+Arms: A production step, B reference (positive control), C = A plus rigid projection before each
+half drift, D = A with only the Horn fit replaced by reference SHAKE, N = B with deliberate damping
+(negative control, expected drift about -0.01). C and D are descriptive and gate nothing.
+"""
+stage_name = "validation"
+novel = true
+
+# Fixed before any run. dt = 1.0 fs (production) decides "supported"; "refuted" needs both dt.
+#   positive control: the whole 95% CI of B is inside +/-0.001 at both dt (an underpowered run fails)
+#   negative control: paired N-B CI is below 0 and mean(N-B)/expected is in [0.5, 1.5] at both dt
+#   parity: Arm A equals the real Pallas batch kernels (interpret mode) to 1e-10 (computed in script)
+#   constraints: bond error <= 1e-8 A (A, C, D), <= 1e-11 A (B, N); SHAKE residual <= 1e-12 (B, D, N)
+#   supported: |A mean| > 0.005 and the A CI excludes the B mean, at dt = 1.0 fs
+#   refuted: the whole A CI is inside +/-0.001 at both dt
+# The sign of A is reported (sign_A_dt1); the DHFR drain is negative.
+#
+# Resume: each unit runs in its own process with a timeout and is reused only when its input sha256
+# (config, script, settle.py, constants.py, jax version, initial-state sha256) and artifact sha256
+# both match. Reused units are listed in reused_units. Outcomes are unchanged by resuming.
+#
+# A numeric field that could not be computed is written as -9999.0 (sign_*: "missing"); such a run
+# always has all_finite, parity_ok or constraints_ok false.
+#
+# Not covered: float32 forces, hybrid float32 SETTLE/RATTLE, periodic boundaries, PME, solute.
+
+[outcomes.supported]
+condition = "smoke = false AND all_finite = true AND parity_ok = true AND constraints_ok = true AND drift_B_dt1_ci_lo >= -0.001 AND drift_B_dt1_ci_hi <= 0.001 AND drift_B_dt05_ci_lo >= -0.001 AND drift_B_dt05_ci_hi <= 0.001 AND nmb_dt1_ci_hi < 0 AND nmb_dt1_ratio >= 0.5 AND nmb_dt1_ratio <= 1.5 AND nmb_dt05_ci_hi < 0 AND nmb_dt05_ratio >= 0.5 AND nmb_dt05_ratio <= 1.5 AND abs(drift_A_dt1_mean) > 0.005 AND (drift_A_dt1_ci_hi < drift_B_dt1_mean OR drift_A_dt1_ci_lo > drift_B_dt1_mean)"
+decision = "The production water step drifts where the reference does not. Read sign_A_dt1, arm D (constraint direction alone) and arm C before changing settle.py."
+reasoning = "Both controls pass, |A| exceeds 0.005 and the A interval excludes the reference mean at the production timestep."
+is_residual = false
+
+[outcomes.refuted]
+condition = "smoke = false AND all_finite = true AND parity_ok = true AND constraints_ok = true AND drift_B_dt1_ci_lo >= -0.001 AND drift_B_dt1_ci_hi <= 0.001 AND drift_B_dt05_ci_lo >= -0.001 AND drift_B_dt05_ci_hi <= 0.001 AND nmb_dt1_ci_hi < 0 AND nmb_dt1_ratio >= 0.5 AND nmb_dt1_ratio <= 1.5 AND nmb_dt05_ci_hi < 0 AND nmb_dt05_ratio >= 0.5 AND nmb_dt05_ratio <= 1.5 AND drift_A_dt1_ci_lo >= -0.001 AND drift_A_dt1_ci_hi <= 0.001 AND drift_A_dt05_ci_lo >= -0.001 AND drift_A_dt05_ci_hi <= 0.001"
+decision = "The water constraint is not the source of the drain at this precision: move to solute RATTLE convergence, float32 forces and the hybrid float32 algebra."
+reasoning = "Both controls pass and the whole A interval lies within +/-0.001 at both timesteps."
+is_residual = false
+
+[outcomes.inconclusive_or_invalid]
+condition = "TRUE"
+decision = "No verdict. Check positive_control_ok, negative_control_ok, parity_ok, constraints_ok and n_failed_units; if all pass, A is between the bands and needs longer or more seeds under a new pre-registration."
+reasoning = "Catch-all: smoke run, failed or non-finite unit, failed control, failed parity or constraint check, or A between the bands."
+is_residual = true
+
+[result_schema]
+schema_version = "str"
+git_sha = "str"
+verdict = "str"
+smoke = "bool"
+valid = "bool"
+all_finite = "bool"
+parity_ok = "bool"
+constraints_ok = "bool"
+positive_control_ok = "bool"
+negative_control_ok = "bool"
+n_dof = "int"
+n_waters = "int"
+n_seeds = "int"
+n_failed_units = "int"
+ps = "float"
+equil_ps = "float"
+parity_max_pos_diff = "float"
+parity_max_mom_diff = "float"
+failed_units = "list"
+reused_units = "list"
+drift_A_dt1_mean = "float"
+drift_A_dt1_ci_lo = "float"
+drift_A_dt1_ci_hi = "float"
+sign_A_dt1 = "str"
+temp_mean_A_dt1 = "float"
+max_bond_err_A_dt1 = "float"
+max_vel_residual_A_dt1 = "float"
+max_shake_residual_A_dt1 = "float"
+drift_A_dt05_mean = "float"
+drift_A_dt05_ci_lo = "float"
+drift_A_dt05_ci_hi = "float"
+sign_A_dt05 = "str"
+temp_mean_A_dt05 = "float"
+max_bond_err_A_dt05 = "float"
+max_vel_residual_A_dt05 = "float"
+max_shake_residual_A_dt05 = "float"
+drift_B_dt1_mean = "float"
+drift_B_dt1_ci_lo = "float"
+drift_B_dt1_ci_hi = "float"
+sign_B_dt1 = "str"
+temp_mean_B_dt1 = "float"
+max_bond_err_B_dt1 = "float"
+max_vel_residual_B_dt1 = "float"
+max_shake_residual_B_dt1 = "float"
+drift_B_dt05_mean = "float"
+drift_B_dt05_ci_lo = "float"
+drift_B_dt05_ci_hi = "float"
+sign_B_dt05 = "str"
+temp_mean_B_dt05 = "float"
+max_bond_err_B_dt05 = "float"
+max_vel_residual_B_dt05 = "float"
+max_shake_residual_B_dt05 = "float"
+drift_C_dt1_mean = "float"
+drift_C_dt1_ci_lo = "float"
+drift_C_dt1_ci_hi = "float"
+sign_C_dt1 = "str"
+temp_mean_C_dt1 = "float"
+max_bond_err_C_dt1 = "float"
+max_vel_residual_C_dt1 = "float"
+max_shake_residual_C_dt1 = "float"
+drift_C_dt05_mean = "float"
+drift_C_dt05_ci_lo = "float"
+drift_C_dt05_ci_hi = "float"
+sign_C_dt05 = "str"
+temp_mean_C_dt05 = "float"
+max_bond_err_C_dt05 = "float"
+max_vel_residual_C_dt05 = "float"
+max_shake_residual_C_dt05 = "float"
+drift_D_dt1_mean = "float"
+drift_D_dt1_ci_lo = "float"
+drift_D_dt1_ci_hi = "float"
+sign_D_dt1 = "str"
+temp_mean_D_dt1 = "float"
+max_bond_err_D_dt1 = "float"
+max_vel_residual_D_dt1 = "float"
+max_shake_residual_D_dt1 = "float"
+drift_D_dt05_mean = "float"
+drift_D_dt05_ci_lo = "float"
+drift_D_dt05_ci_hi = "float"
+sign_D_dt05 = "str"
+temp_mean_D_dt05 = "float"
+max_bond_err_D_dt05 = "float"
+max_vel_residual_D_dt05 = "float"
+max_shake_residual_D_dt05 = "float"
+drift_N_dt1_mean = "float"
+drift_N_dt1_ci_lo = "float"
+drift_N_dt1_ci_hi = "float"
+sign_N_dt1 = "str"
+temp_mean_N_dt1 = "float"
+max_bond_err_N_dt1 = "float"
+max_vel_residual_N_dt1 = "float"
+max_shake_residual_N_dt1 = "float"
+drift_N_dt05_mean = "float"
+drift_N_dt05_ci_lo = "float"
+drift_N_dt05_ci_hi = "float"
+sign_N_dt05 = "str"
+temp_mean_N_dt05 = "float"
+max_bond_err_N_dt05 = "float"
+max_vel_residual_N_dt05 = "float"
+max_shake_residual_N_dt05 = "float"
+amb_dt1_mean = "float"
+amb_dt1_ci_lo = "float"
+amb_dt1_ci_hi = "float"
+amb_dt05_mean = "float"
+amb_dt05_ci_lo = "float"
+amb_dt05_ci_hi = "float"
+cmb_dt1_mean = "float"
+cmb_dt1_ci_lo = "float"
+cmb_dt1_ci_hi = "float"
+cmb_dt05_mean = "float"
+cmb_dt05_ci_lo = "float"
+cmb_dt05_ci_hi = "float"
+dmb_dt1_mean = "float"
+dmb_dt1_ci_lo = "float"
+dmb_dt1_ci_hi = "float"
+dmb_dt05_mean = "float"
+dmb_dt05_ci_lo = "float"
+dmb_dt05_ci_hi = "float"
+nmb_dt1_mean = "float"
+nmb_dt1_ci_lo = "float"
+nmb_dt1_ci_hi = "float"
+nmb_dt05_mean = "float"
+nmb_dt05_ci_lo = "float"
+nmb_dt05_ci_hi = "float"
+nmb_dt1_expected = "float"
+nmb_dt1_ratio = "float"
+nmb_dt05_expected = "float"
+nmb_dt05_ratio = "float"
