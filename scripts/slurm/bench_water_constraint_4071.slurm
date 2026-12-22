@@ -37,7 +37,8 @@ unset PROLIX_BAOAB_ACCUMULATOR
 BASE="outputs/water_constraint_4071"
 DRIVER="scripts/benchmarks/bench_water_constraint_4071.py"
 
-# Smoke first (not a finding, not under bth): every unit once, so a broken arm fails in minutes.
+# Smoke first (not a finding, not under bth): every unit once at production shapes. Exits nonzero,
+# stopping the job here, on a parity or constraint failure or a projected wall time that does not fit.
 uv run --no-sync python "${DRIVER}" --smoke --unit-dir "${BASE}/smoke_units" --out "${BASE}/smoke.json"
 
 bth run \

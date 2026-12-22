@@ -32,6 +32,10 @@ novel = true
 # A numeric field that could not be computed is written as -9999.0 (sign_*: "missing"); such a run
 # always has all_finite, parity_ok or constraints_ok false.
 #
+# Wall time UNMEASURED: 10 trajectories, 3.0 million steps in total, 16 seeds batched. The smoke pass
+# (production shapes, compiled call timed) logs ms/step and projected hours, and exits nonzero if a
+# unit exceeds 80% of its 2 h timeout or the total exceeds 80% of the 12 h job limit.
+#
 # Not covered: float32 forces, hybrid float32 SETTLE/RATTLE, periodic boundaries, PME, solute.
 
 [outcomes.supported]

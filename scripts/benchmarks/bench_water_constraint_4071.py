@@ -55,6 +55,9 @@ Resume: each unit (initial state, fidelity, each arm and dt) runs in its own pro
 timeout and writes ``<unit>.npz`` plus a stamp. A unit is reused only when the input sha256
 (config, code digests, initial-state sha256) and the artifact sha256 both match.
 
+``--smoke`` runs every unit briefly at production shapes and exits nonzero if parity, constraints
+or finiteness fail, or if the projected wall time does not fit the unit timeout or the job limit.
+
 ``--self-test`` checks the statistics and the decision rule with numpy only (no jax import).
 """
 
@@ -70,6 +73,7 @@ import math
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -107,6 +111,7 @@ BOND_TOL_SETTLE = 1e-8  # A, C, D
 BOND_TOL_SHAKE = 1e-11  # B, N, measured on absolute coordinates
 SHAKE_RESIDUAL_TOL = 1e-12  # B, D, N solver residual
 SHAKE_ITERS = 8
+WALL_MARGIN = 0.8  # projected wall time must be under this share of each limit
 MISSING = -9999.0  # written for numeric fields that could not be computed
 SAMPLE_FS = 100.0
 
@@ -412,6 +417,13 @@ def _build_engine(n_waters: int) -> dict[str, Any]:
     coupling = (incidence / masses) @ incidence.T
     lengths = jnp.asarray([r_oh, r_oh, r_hh], dtype=jnp.float64)
 
+    def solve3(a: Any, b: Any) -> Any:
+        """Closed-form 3x3 solve. Not jnp.linalg.solve: see the hang note at settle.py 802-809."""
+        r0, r1, r2 = a[..., 0, :], a[..., 1, :], a[..., 2, :]
+        c0, c1, c2 = jnp.cross(r1, r2), jnp.cross(r2, r0), jnp.cross(r0, r1)
+        det = jnp.sum(r0 * c0, axis=-1, keepdims=True)
+        return (b[..., 0:1] * c0 + b[..., 1:2] * c1 + b[..., 2:3] * c2) / det
+
     def shake(q_ref: Any, q_unc: Any) -> tuple[Any, Any]:
         s = incidence @ q_ref  # old bond vectors, (..., 3 constraints, xyz)
 
@@ -422,7 +434,7 @@ def _build_engine(n_waters: int) -> dict[str, Any]:
             r = incidence @ position(g)
             sigma = jnp.sum(r * r, axis=-1) - lengths**2
             jac = 2.0 * coupling * (r @ jnp.swapaxes(s, -1, -2))
-            return g - jnp.linalg.solve(jac, sigma[..., None])[..., 0]
+            return g - solve3(jac, sigma)
 
         g = jax.lax.fori_loop(0, SHAKE_ITERS, newton, jnp.zeros(q_unc.shape[:-1]))
         q = position(g)
@@ -433,7 +445,7 @@ def _build_engine(n_waters: int) -> dict[str, Any]:
         r = incidence @ q
         rv = jnp.sum(r * (incidence @ (p * inv_m)), axis=-1)
         a = coupling * (r @ jnp.swapaxes(r, -1, -2))
-        mu = jnp.linalg.solve(a, -rv[..., None])[..., 0]
+        mu = solve3(a, -rv)
         return p + incidence.T @ (mu[..., None] * r)
 
     def rigid_projection(p: Any, q: Any) -> Any:
@@ -666,7 +678,13 @@ def unit_trajectory(cfg: dict[str, Any], ic: dict[str, Any], arm: str, dt_key: s
 
     zero = jnp.asarray(0.0, dtype=jnp.float64)
     carry0 = (x0, p0, eng["force"](x0), zero, zero, zero)
-    carry, (etot, ke) = jax.jit(lambda c: jax.lax.scan(block, c, None, length=n_samples))(carry0)
+    run = jax.jit(lambda c: jax.lax.scan(block, c, None, length=n_samples))
+    carry, (etot, ke) = jax.block_until_ready(run(carry0))
+    seconds_per_step = math.nan
+    if cfg.get("project_ps"):  # smoke only: time the already-compiled trajectory
+        start = time.perf_counter()
+        jax.block_until_ready(run(carry0))
+        seconds_per_step = (time.perf_counter() - start) / (n_samples * every)
     e0, ke0 = sample(x0, p0)
     if etot.dtype != jnp.float64 or carry[0].dtype != jnp.float64:
         raise RuntimeError(f"expected float64, got {etot.dtype} / {carry[0].dtype}")
@@ -677,6 +695,7 @@ def unit_trajectory(cfg: dict[str, Any], ic: dict[str, Any], arm: str, dt_key: s
         "max_bond_err": np.asarray(carry[3]),
         "max_vel_residual": np.asarray(carry[4]),
         "max_shake_residual": np.asarray(carry[5]),
+        "seconds_per_step": np.asarray(seconds_per_step),
     }
 
 
@@ -734,7 +753,29 @@ def _ensure_unit(
     return found
 
 
-def run_all(cfg: dict[str, Any], unit_dir: Path, out: Path, timeout_s: float, smoke: bool) -> int:
+def smoke_gate(
+    result: dict[str, Any], cells: dict[str, dict[str, Any]], project_ps: float, unit_limit_s: float,
+    job_limit_s: float,
+) -> list[str]:  # fmt: skip
+    """Reasons the registered run must not start. Also logs the projected wall time."""
+    bad = [k for k in ("parity_ok", "constraints_ok", "all_finite") if not result[k]]
+    total_s = 0.0
+    for unit, cell in cells.items():
+        per_step = float(cell["seconds_per_step"])
+        unit_s = per_step * project_ps * 1000.0 / DTS[unit.split("_")[1]]
+        total_s += unit_s
+        logger.info("projected %s: %.3f ms/step, %.2f h", unit, per_step * 1e3, unit_s / 3600.0)
+        if not unit_s <= WALL_MARGIN * unit_limit_s:  # also catches NaN
+            bad.append(f"{unit} projected {unit_s:.0f} s against unit timeout {unit_limit_s:.0f} s")
+    logger.info("projected total %.2f h", total_s / 3600.0)
+    if not total_s <= WALL_MARGIN * job_limit_s:
+        bad.append(f"projected total {total_s:.0f} s against job limit {job_limit_s:.0f} s")
+    return bad
+
+
+def run_all(
+    cfg: dict[str, Any], unit_dir: Path, out: Path, timeout_s: float, smoke: bool, job_limit_s: float
+) -> int:
     log: dict[str, list[str]] = {"reused": [], "failed": []}
     cells: dict[str, dict[str, Any]] = {}
     parity: tuple[dict[str, Any], str] | None = None
@@ -776,6 +817,11 @@ def run_all(cfg: dict[str, Any], unit_dir: Path, out: Path, timeout_s: float, sm
     if results_path:
         _atomic_write(Path(results_path), payload)
     logger.info("verdict=%s valid=%s failed=%d", result["verdict"], result["valid"], len(log["failed"]))
+    if smoke:
+        reasons = smoke_gate(result, cells, cfg["project_ps"], timeout_s, job_limit_s)
+        if reasons:
+            logger.error("smoke gate failed: %s", "; ".join(reasons))
+            return 1
     return 1 if log["failed"] else 0
 
 
@@ -865,7 +911,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--equil-ps", type=float, default=20.0)
     parser.add_argument("--parity-steps", type=int, default=20)
     parser.add_argument("--unit-timeout-s", type=float, default=7200.0)
-    parser.add_argument("--smoke", action="store_true", help="tiny run of every unit; never a verdict")
+    parser.add_argument("--job-limit-s", type=float, default=43200.0, help="slurm --time, for the smoke gate")
+    parser.add_argument(
+        "--smoke", action="store_true",
+        help="short run of every unit at production shapes: gates parity, constraints and wall time",
+    )  # fmt: skip
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--emit-synthetic", type=Path, help="with --self-test: write result JSONs")
     parser.add_argument("--unit", help=argparse.SUPPRESS)
@@ -892,10 +942,13 @@ def main(argv: list[str] | None = None) -> int:
         "parity_steps": args.parity_steps,
     }
     if args.smoke:
-        cfg.update(n_seeds=2, ps=0.5, equil_ps=0.5, parity_steps=3)
+        # Seeds and waters stay at production values so the timing is representative.
+        cfg.update(ps=0.5, equil_ps=0.5, parity_steps=3, project_ps=args.ps)
     elif args.n_seeds < 8 or args.ps < 50.0 or args.n_seeds > len(_T975):
         parser.error("registered run needs 8 <= --n-seeds <= 32 and --ps >= 50")
-    return run_all(cfg, args.unit_dir.resolve(), args.out, args.unit_timeout_s, args.smoke)
+    return run_all(
+        cfg, args.unit_dir.resolve(), args.out, args.unit_timeout_s, args.smoke, args.job_limit_s
+    )
 
 
 if __name__ == "__main__":
