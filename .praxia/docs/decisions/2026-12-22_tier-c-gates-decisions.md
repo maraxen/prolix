@@ -201,3 +201,36 @@ No full text read; no published eps equivalence tolerance; no same-protocol tabl
 - implemented_by: [".praxia/docs/specs/261223_parity-diagnostic-ladder.md"]
 - status: active
 - tags: ["parity","1vii"]
+
+### D-13: water solver comparison thresholds accepted as proposed
+- id: D-13
+- date: 2026-12-23
+- decision: Register the spec's proposed thresholds before any run (drift band 0.005 kcal/(mol ns dof), at most 5% slower, temperature within 1 K, gating friction 1 ps^-1, gain required at 1 and 2 fs). Spec questions Q6-Q8 take the proposed values. The default changes only if all pass and the owner then approves.
+- owner_quote: Accept as proposed (Recommended)
+- source: AskUserQuestion, 2026-12-23
+- premises: ["Spec 261223_water-solver-old-vs-new-prereg r2; thresholds are judgement calls, not measured"]
+- implemented_by: [".praxia/docs/specs/261223_water-solver-old-vs-new-prereg.md"]
+- status: active
+- tags: ["4071"]
+
+### D-14: 1vii energy limit is kT at 300 K on the total nonbonded energy
+- id: D-14
+- date: 2026-12-23
+- decision: Thermal noise means kT at 300 K, 0.596 kcal/mol, on the total nonbonded energy at a 64^3 grid.
+- owner_quote: Yes, kT total (Recommended)
+- source: AskUserQuestion, 2026-12-23
+- premises: ["Limit chosen after the 64^3 reciprocal errors were seen, so the energy pass is a regression check, not an independent test"]
+- implemented_by: [".praxia/docs/specs/261223_parity-diagnostic-ladder.md"]
+- status: active
+- tags: ["parity","1vii"]
+
+### D-15: unmeasured judgement limits are report-only at first
+- id: D-15
+- date: 2026-12-23
+- decision: Limits in the parity spec with no measured basis (force-difference spread, max force error, implementation force check, pressure) are reported on the first run; gates are set later from measured values.
+- owner_quote: Report only at first (Recommended)
+- source: AskUserQuestion, 2026-12-23
+- premises: ["None of these limits had been measured"]
+- implemented_by: [".praxia/docs/specs/261223_parity-diagnostic-ladder.md"]
+- status: active
+- tags: ["parity"]
