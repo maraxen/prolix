@@ -151,8 +151,11 @@ def _chunked_lj_bwd(excl_indices, displacement_fn, cutoff, tile_size, res, g):
         s_ij_safe = jnp.where(m & (s_ij > 0.0), s_ij, 1.0)
         # No floor under the sqrt: the forward pass has none, and a floor here turns an eps=0
         # pair into a large force (with zero energy) when the two atoms nearly coincide.
-        e_ij = jnp.sqrt(jnp.maximum(eps_i[:, None] * eps_j[None, :], 0.0))
-        inv_e_ij = jnp.where(e_ij > 0.0, 1.0 / jnp.where(e_ij > 0.0, e_ij, 1.0), 0.0)
+        # Double where: this pass is itself differentiated (force matching), and sqrt'(0) is inf.
+        eps_prod = eps_i[:, None] * eps_j[None, :]
+        has_eps = eps_prod > 0.0
+        e_ij = jnp.where(has_eps, jnp.sqrt(jnp.where(has_eps, eps_prod, 1.0)), 0.0)
+        inv_e_ij = jnp.where(has_eps, 1.0 / jnp.where(has_eps, e_ij, 1.0), 0.0)
 
         inv_d = jnp.where(m, 1.0 / d, 0.0)
         u = jnp.where(m, (s_ij * inv_d) ** 6, 0.0)
@@ -339,8 +342,11 @@ def _chunked_lj_nl_bwd(displacement_fn, cutoff, tile_size, switch_width, res, g)
         s_ij_safe = jnp.where(m & (s_ij > 0.0), s_ij, 1.0)
         # No floor under the sqrt: the forward pass has none, and a floor here turns an eps=0
         # pair into a large force (with zero energy) when the two atoms nearly coincide.
-        e_ij = jnp.sqrt(jnp.maximum(eps_i[:, None] * eps_j, 0.0))
-        inv_e_ij = jnp.where(e_ij > 0.0, 1.0 / jnp.where(e_ij > 0.0, e_ij, 1.0), 0.0)
+        # Double where: this pass is itself differentiated (force matching), and sqrt'(0) is inf.
+        eps_prod = eps_i[:, None] * eps_j
+        has_eps = eps_prod > 0.0
+        e_ij = jnp.where(has_eps, jnp.sqrt(jnp.where(has_eps, eps_prod, 1.0)), 0.0)
+        inv_e_ij = jnp.where(has_eps, 1.0 / jnp.where(has_eps, e_ij, 1.0), 0.0)
 
         inv_d = jnp.where(m, 1.0 / d, 0.0)
         u = jnp.where(m, (s_ij * inv_d) ** 6, 0.0)

@@ -108,9 +108,9 @@ def test_epsilons_non_negative(parameterized_protein):
   strict=True,
   raises=AssertionError,
   reason=(
-    "proxide 0.1.0a9: add_hydrogens=True on 1CRN (no H in file) names some added H so that "
-    "no ff19SB template atom matches; they get empty atom_type, q=0, sigma=0, eps=0 while "
-    "num_skipped reports 0 (net charge -14.18). Needs a proxide fix."
+    "proxide 0.1.0a9: with add_hydrogens=True on 1CRN (no H in file), 9 of the added H come "
+    "back with an empty atom_type and q=0, sigma=0, eps=0 while num_skipped reports 0 (net "
+    "charge -14.18). Needs a proxide fix."
   ),
 )
 def test_sigmas_positive(parameterized_protein):

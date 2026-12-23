@@ -59,6 +59,30 @@ def test_zero_epsilon_overlap_gives_zero_lj_force(use_neighbor_list):
   np.testing.assert_array_equal(np.asarray(grad), 0.0)
 
 
+@pytest.mark.parametrize("use_neighbor_list", [False, True])
+def test_force_gradient_wrt_epsilon_is_finite_with_zero_epsilon(use_neighbor_list):
+  """Force matching differentiates the backward pass; an eps=0 atom must not produce NaN."""
+  displacement_fn, _ = space.free()
+  r = jnp.array([[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [0.0, 3.5, 0.0]], dtype=jnp.float32)
+  sigmas = jnp.array([1.0, 3.0, 3.0], dtype=jnp.float32)
+  epsilons = jnp.array([0.0, 0.1, 0.2], dtype=jnp.float32)
+  excl_idx = jnp.full((3, 1), -1, dtype=jnp.int32)
+  excl_scale = jnp.ones((3, 1), dtype=jnp.float32)
+  nb_idx = jnp.array([[1, 2], [0, 2], [0, 1]], dtype=jnp.int32)
+
+  def loss(eps):
+    def energy(pos):
+      if use_neighbor_list:
+        return chunked_lj_energy_nl(
+          pos, sigmas, eps, excl_idx, excl_scale, nb_idx, displacement_fn, 9.0, 128, 0.0
+        )
+      return chunked_lj_energy(pos, sigmas, eps, excl_idx, excl_scale, displacement_fn, 9.0, 128)
+
+    return jnp.sum(jax.grad(energy)(r) ** 2)
+
+  assert np.all(np.isfinite(np.asarray(jax.grad(loss)(epsilons))))
+
+
 def test_protein_without_exclusion_spec_gets_bonded_exclusions():
   protein = _chignolin()
   displacement_fn, _ = space.free()
