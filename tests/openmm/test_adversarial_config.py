@@ -137,6 +137,7 @@ class TestParsePlatformPropertiesFuzzing:
             "barostat_frequency_override": "25",
             "anisotropic_barostat": "true",
             "water_constraint_mode": "none",
+            "water_position_solver": "reference_shake",
             "solute_constraint_mode": "none",
             "virtual_site_mode": "auto",
             "shake_iterations": "50",

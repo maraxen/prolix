@@ -435,6 +435,39 @@ def test_every_kernel_call_site_passes_the_option():
         assert not isinstance(values[0], ast.Constant), f"line {call.lineno}: hard-coded solver"
 
 
+def _compiled_runner_keys(source: str, names: set[str]) -> list[ast.expr]:
+    """Tuples that key a compiled runner: assignments to ``names`` and the key builders."""
+    keys: list[ast.expr] = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Tuple):
+            if {getattr(t, "id", "") for t in node.targets} & names:
+                keys.append(node.value)
+        elif isinstance(node, ast.FunctionDef) and node.name in {
+            "_make_cache_key",
+            "_make_stacked_cache_key",
+        }:
+            keys.extend(
+                r.value
+                for r in ast.walk(node)
+                if isinstance(r, ast.Return) and isinstance(r.value, ast.Tuple)
+            )
+    return keys
+
+
+def test_every_compiled_runner_key_includes_the_solver():
+    """Static guard: the Morton, ragged and context keys cannot all be reached on CPU."""
+    from prolix.api import ensemble_plan
+    from prolix.openmm import context as context_module
+
+    # ensemble_plan's ``gb_key`` indexes a neighbor-list cache, not a compiled runner.
+    keys = _compiled_runner_keys(Path(ensemble_plan.__file__).read_text(), {"cache_key"})
+    keys += _compiled_runner_keys(Path(context_module.__file__).read_text(), {"r_key", "gb_key"})
+    assert len(keys) == 6  # morton_soa, ragged, stacked, single, context Morton and GBSA
+    for key in keys:
+        used = {getattr(n, "id", getattr(n, "attr", None)) for n in ast.walk(key)}
+        assert "water_position_solver" in used, f"key at line {key.lineno} omits the solver"
+
+
 @pytest.mark.skipif(jax.default_backend() != "gpu", reason="compiled Pallas kernels need a GPU")
 @pytest.mark.parametrize("accumulator_mode", [None, "fltflt"], ids=["default", "fltflt"])
 def test_compiled_kernel_call_sites_honour_option(accumulator_mode):
