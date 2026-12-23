@@ -24,6 +24,9 @@ claim_isolates = ["C_pme_discretisation"]
 # discretisation; with the charge of atom 409 (solute atom of largest |q|) scaled by 1.01 in the
 # Prolix input, the row E_total_P64_M4 returns prolix_defect. Anything else is fail.
 #
+# Step 2 finite difference: 30 atoms (seed 261223) with no pair within 1e-4 A of the cutoff, step
+# 1e-5 A; direct Coulomb is truncated, so a pair crossing the cutoff is a jump, not a force error.
+#
 # Resume: each engine x configuration x grid unit has its own process, timeout and stamp (input,
 # code, artifact sha256). Reused units are listed in the detail JSON. Resume never changes outcomes.
 # Twenty frames from one run are treated as independent for the SD bound, which is report-only.

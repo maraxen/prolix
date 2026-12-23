@@ -199,7 +199,8 @@ def protocol_differences(inputs: dict, openmm_unit: dict) -> dict:
         return BaselineParityDeclaration(
             reference_engine=engine, cutoff_a=float(inputs["cutoff"]),
             switch_distance_a=float(inputs["switch"]), pme_alpha_inv_a=alpha,
-            pme_grid=tuple(int(g) for g in grid), pme_order=order, constraints="none",
+            pme_grid=(int(grid[0]), int(grid[1]), int(grid[2])), pme_order=order,
+            constraints="none",
             precision=precision,
         )  # fmt: skip
 
@@ -233,8 +234,9 @@ def pressures(results: dict, units: dict) -> dict:
     v_minus, v_plus = (float(np.prod(units[f"{t}.prolix"][1]["box"])) for t in ("vm", "vp"))
     for engine, label in (("prolix", "P"), ("openmm", "O"), ("reference4", "M4"),
                           ("reference5", "M5")):  # fmt: skip
-        ends = [results.get(f"{t}.{engine}") for t in ("vm", "vp")]
-        if any(e is None for e in ends):
+        found = (results.get(f"{t}.{engine}") for t in ("vm", "vp"))
+        ends = [e for e in found if e is not None]
+        if len(ends) != 2:
             continue
         tag = "64" if engine == "prolix" else ""
         energies = [sum(float(e[f"E{tag}_{t}"]) for t in ladder.TERMS) for e in ends]
@@ -252,9 +254,10 @@ def interaction_report(results: dict, n_frames: int) -> dict:
         values = {}
         for engine, key in (("prolix", "E32_total"), ("openmm", "E_total")):
             parts = [results.get(f"f{k:02d}.{engine}{s}") for s in ("", "_solute", "_rest")]
-            if any(x is None for x in parts):
+            done = [x for x in parts if x is not None]
+            if len(done) != len(parts):
                 return {"not_measured": f"group units missing at frame {k}"}
-            full, solute, rest = (float(x[key]) for x in parts)
+            full, solute, rest = (float(x[key]) for x in done)
             values[engine] = (full - solute - rest, solute)
         for i, name in enumerate(diffs):
             diffs[name].append(values["prolix"][i] - values["openmm"][i])
@@ -449,8 +452,9 @@ def run(work: Path, openmm_python: str) -> tuple[dict, dict]:
 
     protocol_diffs: dict = {}
     for name, (engine, inputs) in units.items():
-        if engine == "openmm" and name.split(".")[1] == "openmm" and results[name] is not None:
-            protocol_diffs.update(protocol_differences(inputs, results[name]))
+        unit = results[name]
+        if engine == "openmm" and name.split(".")[1] == "openmm" and unit is not None:
+            protocol_diffs.update(protocol_differences(inputs, unit))
     flat, detail = assemble(
         results, units, records,
         protocol_diffs=protocol_diffs, reference_ok=all(reference_controls.values()),

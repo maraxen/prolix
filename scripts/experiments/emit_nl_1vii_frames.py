@@ -139,7 +139,7 @@ def read_parameters(system) -> dict:
 def load_reusable(work: Path, key: str) -> list[dict]:
     """Contiguous frames whose stamp matches the protocol key and artifact sha256."""
     frames = []
-    for k in range(PROTOCOL["n_frames"]):
+    for k in range(int(PROTOCOL["n_frames"])):
         path, stamp = work / f"frame_{k:02d}.npz", work / f"frame_{k:02d}.done.json"
         if not (path.is_file() and stamp.is_file()):
             break
@@ -190,7 +190,7 @@ def emit(ff19sb: Path, work: Path) -> dict:
         )
         integrator.step(PROTOCOL["discard_steps"])
 
-    for k in range(reused, PROTOCOL["n_frames"]):
+    for k in range(reused, int(PROTOCOL["n_frames"])):
         integrator.step(PROTOCOL["steps_between_frames"])
         state = context.getState(getPositions=True, getVelocities=True)
         frame = {

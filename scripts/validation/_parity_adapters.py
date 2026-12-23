@@ -44,7 +44,9 @@ KJ_PER_KCAL = 4.184
 WATER_CHARGES = (-0.834, 0.417, 0.417)
 BAR_PER_KCAL_MOL_A3 = 69476.95
 FD_ATOMS = 30
-FD_STEP_A = 1e-4
+FD_STEP_A = 1e-5
+# Direct Coulomb is truncated, so the energy jumps when a pair crosses the cutoff.
+FD_CUTOFF_MARGIN_A = 10 * FD_STEP_A
 
 
 # --------------------------------------------------------------------------- inputs
@@ -157,6 +159,18 @@ def reference_system(inputs: dict) -> ref.System:
         inputs["epsilons"], inputs["exceptions"], alpha=float(inputs["alpha"]),
         cutoff=float(inputs["cutoff"]), switch=float(inputs["switch"]),
     )  # fmt: skip
+
+
+def fd_sample(positions: np.ndarray, box: np.ndarray, cutoff: float, seed: int = 261223):
+    """``FD_ATOMS`` atoms, in seeded random order, with no pair near the cutoff."""
+    chosen: list[int] = []
+    for a in np.random.default_rng(seed).permutation(len(positions)):
+        r = np.linalg.norm(ref.min_image(positions - positions[a], box), axis=1)
+        if np.abs(r - cutoff).min() > FD_CUTOFF_MARGIN_A:
+            chosen.append(int(a))
+        if len(chosen) == FD_ATOMS:
+            return chosen
+    raise RuntimeError("too few atoms away from the cutoff for the finite-difference check")
 
 
 def _pack(terms: dict, tag: str = "") -> dict:
@@ -329,7 +343,7 @@ def run_prolix(inputs: dict, *, finite_difference: bool = False) -> dict:
             box_size=sys_.box_size,
             alpha=float(sys_.pme_alpha),
             grid_spacing=float(np.mean(diag)) / grid,
-            grid_dims=(grid,) * 3,
+            grid_dims=(grid, grid, grid),
             n_atoms=n,
         )
 
@@ -372,7 +386,10 @@ def run_prolix(inputs: dict, *, finite_difference: bool = False) -> dict:
         return jnp.asarray(value, dtype=jnp.float64)
 
     live = [e for e in exc_rows if e[2] != 0.0 or e[4] != 0.0]
-    if len(live) != s.exception_pairs.shape[0]:
+    pairs32, scales_vdw, scales_elec = s.exception_pairs, s.excl_scales_vdw, s.excl_scales_elec
+    if pairs32 is None or scales_vdw is None or scales_elec is None:
+        raise RuntimeError("bundle carries no exclusion or exception tables")
+    if len(live) != pairs32.shape[0]:
         raise RuntimeError("exception table is reordered; float64 substitution would misalign")
     box64 = np.asarray(inputs["box"], dtype=np.float64)
     s64 = s.replace(
@@ -382,8 +399,8 @@ def run_prolix(inputs: dict, *, finite_difference: bool = False) -> dict:
         epsilons=a64(inputs["epsilons"]),
         box_size=box64,
         pme_alpha=float(inputs["alpha"]),
-        excl_scales_vdw=s.excl_scales_vdw.astype(jnp.float64),
-        excl_scales_elec=s.excl_scales_elec.astype(jnp.float64),
+        excl_scales_vdw=scales_vdw.astype(jnp.float64),
+        excl_scales_elec=scales_elec.astype(jnp.float64),
         exception_sigmas=a64([e[3] for e in live]),
         exception_epsilons=a64([e[4] for e in live]),
         exception_chargeprods=a64([e[2] for e in live]),
@@ -424,8 +441,8 @@ def run_prolix(inputs: dict, *, finite_difference: bool = False) -> dict:
             return sum(fn(x) for fn in f64.values())
 
         forces = sum(terms64[t][1] for t in TERMS)
-        atoms = np.random.default_rng(261223).choice(n, FD_ATOMS, replace=False)
         x0 = np.asarray(s64.positions)
+        atoms = fd_sample(x0, box64, cutoff)
         worst = 0.0
         for a in atoms:
             for d in range(3):

@@ -137,8 +137,8 @@ def row_value(row: Row, sample: dict, classes: dict) -> float:
     eb, fb = energy_forces(sample, row.b, row.term)
     if row.kind == "energy":
         return float(ea - eb)
-    mask = slice(None) if row.atoms == "all" else classes[row.atoms]
-    if row.atoms != "all" and not mask.any():
+    mask = np.ones(len(fb), dtype=bool) if row.atoms == "all" else classes[row.atoms]
+    if not mask.any():
         return math.nan  # no such atoms: not measured
     if row.kind == "frel":
         return rel_l2((fa - fb)[mask], fb[mask])
@@ -154,7 +154,7 @@ def gate_record(name: str, value: float | None, limit: float | None, gated: bool
         if not gated:
             status = "report"
         else:
-            status = "pass" if abs(value) <= limit else "fail"
+            status = "pass" if limit is not None and abs(value) <= limit else "fail"
     return {"row": name, "value": value, "limit": limit, "gated": gated,
             "margin_used": margin, "status": status}  # fmt: skip
 
