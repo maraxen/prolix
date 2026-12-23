@@ -32,7 +32,10 @@ discard_ps = 5.0
 damping_ratio_lo = 0.5
 damping_ratio_hi = 1.5
 seed_rule = "s = larger sample SD of per-seed Horn drift in the water pilot (1 and 2 fs); n_star = smallest n in [8, 32] with t(0.975, n-1)*sqrt(2)*s/sqrt(n) <= band/2, else 32 and underpowered; n = max(n_star, n_water); all cells use seeds 0 to n-1."
-stage_rule = "Stage 1: force gate and OpenMM O and ON on seeds 0 to n_water-1 (plus the 0.5 fs Prolix control when the water S3b cell is wholly absent). Stage 2 launches only if ref_gate_ok, not ref_out, and the OpenMM damping controls at both dt pass. It reads no Prolix drift contrast. A stop at stage 1 is aggregated from stage 1."
+# AMENDED after step one, before any new unit ran (review dsp_3ff73d383d339b46): the first text also
+# required the OpenMM damping checks, stricter than FR-10 and contrary to FR-6. [outcomes] and
+# [result_schema] are unchanged.
+stage_rule = "Stage 1: force gate and OpenMM O and ON on seeds 0 to n_water-1 (plus the 0.5 fs Prolix control when the water S3b cell is wholly absent). Stage 2 launches only if ref_gate_ok, not ref_out, and both ctl units (S3a 1 fs, S3b 0.5 fs) pass. It reads no Prolix drift contrast. A stop at stage 1 is aggregated from stage 1."
 launch_rule = "Nothing launches unless the water result has smoke=false, controls_ok=true, shake_broken=false, unsafe=false, its S3a (and, when present, S3b 0.5 fs) controls show active_s, active_h and misroute_tripped, and it belongs to the water directory (schema_version, n_seeds_dhfr against the pilot units, no diff of the hashed files from its git_sha)."
 estimator = "D = least-squares slope of total energy per dof against time, same drift_per_seed function for both engines; C_S = D_S - D_O and C_H = D_H - D_O, signed, per seed and dt; two-sided Student t over seeds (95%, 97.5% for residual_S)."
 prospectivity_rule = "When prospective_1fs (or prospective_05fs) is false, every condition using D_S, D_H, C_S or C_H at that dt is labelled non-prospective."
