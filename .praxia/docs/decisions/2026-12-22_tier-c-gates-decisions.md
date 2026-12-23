@@ -124,3 +124,14 @@ No full text read; no published eps equivalence tolerance; no same-protocol tabl
 - implemented_by: [".praxia/sprint_plans/261222_trustworthy_gates.toml"]
 - status: active
 - tags: ["legacy"]
+
+### D-06: Prolix equilibration driver with validated density; each build keeps its box; guard EnsemblePlan now, file SCR
+- id: D-06
+- date: 2026-12-22
+- decision: Settles the design D-03 left open. Build a minimise/NVT/NPT driver on ProlixSimulation plus a pre-registered TIP3P density run against OpenMM; production is blocked until density agrees (backlog 7386). Each independently equilibrated build keeps its own box. EnsemblePlan is to raise when pressure_atm would be ignored (backlog 7387), and the suspected SCR barostat error is filed (debt 4360). The existing NPT density shortfall is recorded as debt 4361.
+- owner_quote: Driver + validate (Recommended) | Each build keeps its box (Recommended) | Guard now, file SCR (Recommended)
+- source: AskUserQuestion, 2026-12-22
+- premises: ["ProlixSimulation with openmm.MonteCarloBarostat can minimise, run NVT and NPT, and hand off positions and box (unverified: static survey dsp_b13e393f767ca762, nothing run)","EnsemblePlan silently ignores pressure_atm outside the Morton runner (unverified: static reading)","SCR overestimates pressure for rigid water (unverified: static reading, debt 4360)","Prolix NPT density is 0.016-0.018 g/cm3 below OpenMM in the 261111 benchmark, Tier 3C script barostat, cause unknown (committed result, not re-run; debt 4361)"]
+- implemented_by: [".praxia/docs/specs/261222_tier-c-statistics-tooling.md"]
+- status: active
+- tags: ["tier-c","equilibration"]

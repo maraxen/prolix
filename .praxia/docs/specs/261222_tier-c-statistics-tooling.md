@@ -20,7 +20,7 @@ Give the later Tier C campaign a tested tool that says whether Prolix and OpenMM
 - New estimators for g_OO, diffusion, kappa_T, the alanine PMF or Jensen-Shannon divergence.
 - eps_0 for boxes with solute or ions, triclinic boxes, or boundary conditions other than conducting (tin-foil) PME.
 - Setting margins for observables other than eps_0.
-- Building equilibration inside Prolix (OQ3).
+- Building equilibration inside Prolix (OQ3; backlog 7386).
 
 ## Functional requirements
 
@@ -141,7 +141,7 @@ Queries:
 |----|----------|--------------|--------|----------|
 | OQ1 | What margin on eps_0 counts as agreement? A 10% margin means a ratio in [1/1.1, 1.1] | 5% (about 43 ns per engine); 10% (about 11 ns); 15% (about 5.2 ns); 20% (about 3 ns, too loose to catch much) | Resolved | 10%, with a 15% fallback ([1/1.15, 1.15]) that may be chosen only before production, from a reference-only pilot (its g, variance or the budget, never the observed engine difference), and never after an inconclusive result (D-02, `.praxia/docs/decisions/2026-12-22_tier-c-gates-decisions.md`, which holds the reasoning and its limits). The ns figures are analytic (D-02) |
 | OQ2 | How much sampling, at a fixed registered length with no extension? Unrecorded bootstrap-era probes (assuming A10, no build variance, no discard, no frame floor) gave 38% power at 5.6 ns per engine and 81% at 11.2 ns; re-derive for the jackknife, discard and joint power across observables | 8 builds x 1.4 ns per engine after a pilot measures g; keep 5 ns; 16 builds x 0.7 ns | Resolved | 8 builds x 1.4 ns per engine, after the pilot |
-| OQ3 | How are builds equilibrated, and in which ensemble? Parent line 83 makes TIP3P NPT at 1 bar and the current Prolix Tier 4 stepper shows no barostat | Equilibration in Prolix (chosen); separate OpenMM equilibrations; independently packed boxes; one shared start (stays descriptive only) | Open | Owner: equilibration is to run in Prolix, possibly a feature to build. The capability is being surveyed separately; ensemble and design are not decided. The campaign is blocked on this; Tasks 1-3 are not |
+| OQ3 | How are builds equilibrated, and in which ensemble? Parent line 83 makes TIP3P NPT at 1 bar and the current Prolix Tier 4 stepper shows no barostat | Equilibration in Prolix (chosen); separate OpenMM equilibrations; independently packed boxes; one shared start (stays descriptive only) | Resolved | In Prolix (D-03): a minimise/NVT/NPT driver on ProlixSimulation, each build keeping its own box (D-06, backlog 7386). The campaign stays blocked until a pre-registered TIP3P density run agrees with OpenMM; Tasks 1-3 are not blocked |
 | OQ4 | Which margins apply to other observables, given that joint power falls with each one added? | Register per observable in the campaign sidecar, reusing the parent's density 0.005 g/cm³; derive from a pilot; leave them descriptive | Resolved | Registered per campaign |
 | OQ5 | Does the owner accept these parent amendments? (a) D1 and D5 replace the KS and "within 2 sigma" gates for eps_0 and scalar means; (b) parent line 153 reads "controls_held = true when the corruption is caught", with "at least 20% dipole corruption" read as eps at least 1.2 times; (c) protein KS `D <= 0.12` is kept on the thinned statistic | Accept all three; keep the old and new gates side by side | Resolved | Replace: all three accepted. The parent file is not yet edited |
 | OQ6 | Which method computes `se` (FR-3)? | J, paired delete-one-build jackknife; B, registered build bootstrap with seed | Resolved | J. B rejected (D4). Parent line 80 wording is to be amended to jackknife intervals |
@@ -156,7 +156,7 @@ Queries:
 | Curve observables (g_OO, PMF) under the same verdicts | a margin for a curve distance is registered |
 | Solute, ion, triclinic or NPT-specific dielectric handling | such a system is added to Tier C (per-frame volume already works) |
 | Moving the core into `src/prolix` | a second consumer outside `scripts/` needs it |
-| Equilibration inside Prolix, which the Tier C campaign needs (OQ3) | the capability survey reports and the owner decides ensemble and design |
+| Equilibration inside Prolix, which the Tier C campaign needs (OQ3, backlog 7386) | tracked in backlog 7386; the campaign opens when its TIP3P density run agrees with OpenMM (D-06) |
 
 ## Fixer Tasks
 
@@ -217,3 +217,4 @@ flowchart LR
 - r1: Applied challenge dsp_1167240f8b252ae4 per adjudication of defence dsp_38a9afe4d34a8255: lower-limit, build-unit and exact controls; FR-2 removed; self-computing public entry points; pure-water, non-finite and per-engine volume checks; stopping and control rules; jackknife against bootstrap opened as OQ6.
 - r2: Recorded owner answers. OQ6 jackknife (bootstrap rejected); OQ2 8 x 1.4 ns after pilot; OQ4 registered per campaign; OQ5 all amendments accepted; OQ3 equilibration to run in Prolix, design open, campaign blocked; OQ1 open pending research.
 - r3: OQ1 resolved (10%, 15% fallback; D-02); sizing note on g of |M|^2 added. Decision records D-02 to D-05.
+- r4: OQ3 resolved (D-03, D-06): driver on ProlixSimulation, each build keeps its box; campaign still blocked on density validation (backlog 7386).
