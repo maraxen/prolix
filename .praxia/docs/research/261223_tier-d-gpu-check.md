@@ -26,3 +26,14 @@ Registered outcome: `invalid_or_incomplete`; `tier_d_pass` is false. All 8 regim
 - Unmeasured or unthresholded include the TIP4P-Ew final PE difference (1.4e-2, no limit) and custom VJP gradient error.
 
 Not done: cause of any failure; no limit was changed.
+
+## Blind step-back review (rev_a84d2f80ad55): HOLD, escalation level 2
+
+Scores: question validity 3, empirical progress 3, theoretical grounding 2, resource efficiency 3, risk and confound 2. Report: `.praxia/subagent_outputs/dsp_b5c1c24529774c63.1.md` (main checkout).
+
+- Neither pass nor fail was reachable (null checks, `git_sha` unknown), so the 5 failures and 1 unmet expectation appear only as `invalid_or_incomplete`.
+- New claim, not yet verified: after NPT steps, 2-4 protein bonds are split across the box, so pressure samples are unreliable; the finiteness check did not catch it. Under investigation.
+- Resume force RMSE == 0 and restraint 1e-6 limits are judged threshold problems; triclinic force undetermined; the triclinic expected fallback is judged stale in the spec (owner decision); 10 nulls are harness gaps.
+- Resume volume and finiteness checks could not usefully fail.
+
+Do not loosen limits to turn this run green; owner decisions are needed on the restraint and resume limits.
