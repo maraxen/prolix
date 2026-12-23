@@ -190,3 +190,14 @@ No full text read; no published eps equivalence tolerance; no same-protocol tabl
 - implemented_by: ["src/prolix/physics/settle.py"]
 - status: active
 - tags: ["4071"]
+
+### D-12: parity assessment uses a broad metric set; 1vii compared at a finer grid to thermal noise
+- id: D-12
+- date: 2026-12-23
+- decision: Parity is assessed with a large set of metrics and distributional qualities from the outset, with a procedure to localise and fix a failure. For 1vii, compare at a finer PME grid with the energy limit at thermal noise (kT at 300 K, 0.596 kcal/mol; the value is the agent's reading of "thermal noise"). The strict xfail stays until the spec for this is reviewed.
+- owner_quote: "generally, we should consider a large set of metrics and distributional qualities when assessing parity at the outset. i think finer grid at thermal noise is reasonable, but how will we identify what the issue is and how we can solve it?"
+- source: AskUserQuestion, 2026-12-23
+- premises: ["Run 27bdb3eb: spline order explains the 32^3 gap; 64^3 errors -0.27 and +0.02 kcal/mol"]
+- implemented_by: [".praxia/docs/specs/261223_parity-diagnostic-ladder.md"]
+- status: active
+- tags: ["parity","1vii"]

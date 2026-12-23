@@ -1,0 +1,233 @@
+---
+title: Pre-registered comparison of the Horn and reference-SHAKE water constraints on GPU kernels and DHFR
+description: Decides, on numbers registered before any run, whether water_position_solver "reference_shake" should replace "horn" as the default (D-11, debt 4071).
+status: draft
+task_id: 261222_trustworthy_gates
+date: '261223'
+sources: '.praxia/docs/decisions/2026-12-22_tier-c-gates-decisions.md (D-11); .praxia/docs/research/261222_water-constraint-4071-result.md; .praxia/docs/research/261222_nve-4071-drift-scout.md; scripts/benchmarks/bench_water_constraint_4071.py and .bth.toml on branch run/4071-water; scripts/benchmarks/bench_lever4_ensemble_nve_and_mps.py; scripts/explore/nve_bisect_4071_arms_de.py'
+---
+
+# Spec: Horn against reference SHAKE, pre-registered
+
+## Goal
+
+Give the owner the numbers needed to keep or change the default water position solver. The comparison runs the compiled GPU Pallas kernels, ending on DHFR, and reports energy drift, constraint accuracy, temperature and speed with pass, fail and inconclusive rules fixed before the first run.
+
+## Non-goals
+
+- Changing the default. The owner does that after reading the result (D-11).
+- Explaining any DHFR drift that remains after the solver is swapped.
+- Triclinic boxes, implicit solvent, Brownian dynamics (rejected for `reference_shake`), NPT and barostats, multi-replica batch scaling.
+- Paths that never receive the option and stay on Horn (`applyConstraints` snaps, CSVR-NPT re-projection, `step_system`, `prolix.simulate`, `api.export_run`), listed at `src/prolix/openmm/config.py:77-82`.
+- Testing the Horn fit against OpenMM. No OpenMM run is part of this spec.
+
+## Functional requirements
+
+- FR-1: The comparison is registered before it runs.
+  A script `scripts/benchmarks/bench_water_solver_old_vs_new.py`, its `.bth.toml` with the outcomes in FR-9, and a bathos campaign are committed before the first GPU run. The script has `--self-test` (numpy only, no JAX) that drives the decision rule with synthetic cells for every outcome, and `--smoke`.
+- FR-2: A compile gate runs every compiled precision path once on the GPU before any trajectory.
+  Stage S0 calls the pre-force and post-force kernels with `interpret=False`, both solvers, for the four paths in the table below, and runs `tests/physics/test_water_position_solver.py` on the GPU. A `reference_shake` compile or launch failure (including `CUDA_ERROR_ILLEGAL_ADDRESS`) on a path where Horn succeeds makes the run `unsafe`.
+
+  | Path | Settings | What it exercises |
+  |---|---|---|
+  | `hybrid` | `precision="mixed"`, `PROLIX_BAOAB_F64_INTERNAL` unset, accumulator `auto` | what `mixed` runs on GPU by default (float64 accumulators, float32 constraint internals) |
+  | `f64int` | `precision="mixed"`, `PROLIX_BAOAB_F64_INTERNAL=1` | float64 internals |
+  | `fltflt` | `precision="mixed"`, `accumulator_mode="fltflt"` | `_settle_water_fltflt_vec3` |
+  | `single` | `precision="single"` | float32 state; the default of `ProlixOpenMMConfig` and `KnobSurface` |
+
+- FR-3: The comparison runs in stages, each with its own arms.
+  Arms are `H` (horn), `S` (reference_shake) and `N` (S with deliberate damping). `precision="double"` is not a separate cell, because float64 state on GPU takes one of the paths above.
+
+  | Stage | System | Paths | gamma (ps^-1) | dt (fs) | Arms | Seeds | Length per seed | Gates the verdict |
+  |---|---|---|---|---|---|---|---|---|
+  | S1 | 32 rigid TIP3P, open boundary, the energy function of `bench_water_constraint_4071.py`, compiled kernels | all four | 0 | 0.5, 1, 2 | H, S; N at 1 fs on `f64int` and `hybrid` | 16 | 200 ps | constraints and safety only |
+  | S1p | same system, pure-JAX `settle_langevin` (CPU) | pure-JAX f64 | 0 / 10 | 0.5 / 1 | H, S | 16 | 50 ps | constraints and safety only |
+  | S2 | 512 TIP3P, orthorhombic, PME, neighbor rebuilds | `hybrid`, `f64int` | 0 | 1, 2 | H, S | 8 | 100 ps | constraints and safety only |
+  | S3a | DHFR 23,558 atoms, PME | `hybrid` | 0 | 1, 2 | H, S, N | n from FR-5 | 100 ps | yes, primary |
+  | S3b | DHFR | `hybrid`, `f64int` | 0 | 0.5 (`hybrid`); 1 (`f64int`) | H, S | 4 | 100 ps | no, descriptive |
+  | S3c | DHFR | `hybrid` | 1 and 10 | 2 | H, S | 8 | 20 ps discarded + 100 ps | temperature at gamma = 1; gamma = 10 descriptive |
+  | S3d | DHFR | `single` | 0 | 2 | H, S | 4 | 100 ps | safety only (finite and constraints) |
+  | S4 | DHFR through `EnsemblePlan.run`, inference mode | `hybrid` | 1 | 2 | H, S | 1 | 10 ps timing, 10 steps routing | routing and speed |
+
+  The pure-JAX dt values follow the unconstrained-solute rigid-water bounds in `AGENTS.md`. The DHFR runs use HBonds constraints plus rigid water, where 2 fs is the documented standard.
+  DHFR uses the `9a_ewald_60` operating point (`bench_lever4_ensemble_nve_and_mps.py:48-54,386-402`): method `pme`, cutoff 9 A, grid 60x60x60, PME order 4, no dispersion correction. S2 is 512 waters placed on a cubic lattice with seeded random orientations in a 24.83 A cubic box, same method, cutoff and order, grid 32x32x32. Both use the default 2.0 A neighbor skin, a half-skin rebuild check every step and `nl_update_every=20`; the effective values are stamped.
+- FR-4: The DHFR harness passes the solver to the kernel itself.
+  The existing harnesses call `_pallas_baoab_pre_force_batch` without `water_position_solver` (`bench_lever4_ensemble_nve_and_mps.py:771-799`, `nve_bisect_4071_arms_de.py:266`), so setting only the knob surface would run Horn in both arms. The new harness passes the keyword on every kernel call and also sets `ConstraintControls(water_position_solver=...)`. It follows the fused step pattern of the `EnsemblePlan` Morton runner (`ensemble_plan.py:2626-2684`: one unfused first step, fused inner steps, post kernel at chunk end). One S3b-style descriptive cell at 1 fs, 4 seeds, uses `fuse_prev_post=False` to relate to the older baseline. It runs with `interpret=False`, `cmm_frequency=0`, `PROLIX_FFI_NONBONDED` and `PROLIX_FFI_SPME` unset, and fails if `jax.default_backend()` is not `gpu`. It checks positions and energies are finite at every sample (direct kernel calls skip `check_water_positions_finite`), and fails if the tile-pair count reaches `max_pairs`. The `fltflt` path carries `positions_lo` and `momentum_lo` between steps with `return_lo_accumulators=True`.
+- FR-5: Independent units are seeds, paired between solvers, with the DHFR seed count set by a Horn-only pilot.
+  A seed is one velocity draw plus its own 20 ps equilibration (gamma = 1 ps^-1, 300 K, 1 fs, Horn) from the fixture structure, then removal of centre-of-mass momentum. The resulting positions and momenta are hashed and used unchanged by every arm and dt. All DHFR results are conditional on that single built structure; they do not cover build-to-build variation. The pilot runs 4 Horn seeds of 100 ps at 1 and 2 fs, on seed ids never used again. With `s` the larger of the two sample SDs of per-seed drift, `n` is the smallest integer in [8, 24] with `t(0.975, n-1) * sqrt(2) * s / sqrt(n) <= delta/2`, else 24 and the result is flagged `underpowered_by_pilot`. `sqrt(2) * s` assumes pairing removes no variance, because trajectories decorrelate quickly. The droplet uses 16 seeds to match run `2703b563`; the periodic box uses 8 because it gates only safety.
+- FR-6: Every cell proves which solver ran, and the check is shown to catch a wrong setting.
+  Before a cell's trajectories, one compiled pre-force step is taken from a shared stressed state (water rotation about 0.3 rad per half drift, per-atom non-rigid displacement standard deviation 0.02 A, inside the solver's stated 0.5 rad / 0.05 A range), using that cell's path, dt argument and keyword. Let `tol` be the path's bond tolerance in FR-8. The check `active_S` passes when the compiled `S` output is within `tol` of an independent float64 reference and differs from the float64 Horn reference by at least `10 * tol`. For S1 the reference is the `_water_step` transcription with the independent 8-iteration SHAKE from `bench_water_constraint_4071.py`; for S2 and S3, which are periodic, it is the same kernel in `interpret=True` float64, and the Horn difference is taken between the two compiled outputs. `active_H` is the mirror check. The mis-route control calls the same cell labelled `S` with the keyword omitted; the run is valid only if `active_S` fails there. The second negative control is arm `N`: after each step, momenta are multiplied by `exp(-g*dt)` with `g = delta / (kB*T)` per ns, so the expected extra drift is `-delta`. It passes when the 95% interval of `drift_N - drift_S` is below 0 and its mean is between 0.5 and 1.5 times the expectation. At S1, arm `N` uses `delta = 0.001`; at S3a, `delta = 0.005`.
+- FR-7: Drift is measured only at gamma = 0, and temperature only as a paired difference at gamma > 0.
+  Drift is the least-squares slope of (total energy - initial total energy) / N_dof against time, one value per seed, in kcal/(mol*ns*dof), with energies sampled every 100 fs and the first 5 ps discarded. N_dof is `6*n_waters` for the restrained droplet, `3N - 3W - 3` for the water box and `3*23558 - 3*7023 - 1221 - 3 = 48381` for DHFR. Intervals are two-sided 95% Student t over seeds. At gamma > 0 the script records per-seed mean total, water translational, water rotational and solute temperatures in K, and forms the paired difference of distances from the target, `|T_S - 300| - |T_H - 300|`, with a 90% interval, so that correcting a cold Horn run does not count as harm. `temp_ok` is true when the upper bound is below 1 K for both total and water rotational temperature; `temp_bad` is true when the lower bound is above 1 K for either.
+- FR-8: Constraint accuracy is checked on absolute coordinates at every sample, with a tolerance per precision.
+  The maximum water bond-length error (minimum image) must be at most 1e-6 A on `hybrid`, `f64int`, `fltflt` and pure-JAX, and 5e-5 A on `single`, for both solvers. The maximum water velocity residual along bonds for `S` must be at most twice that of `H` in the same cell, or below 1e-8 A per AKMA time unit. The maximum solute HBonds constraint error on DHFR must, for `S`, be at most twice that of `H`.
+- FR-9: The verdict follows these definitions and outcomes, fixed before the run.
+  All drifts are on DHFR `hybrid` at S3a, with `delta = 0.005` kcal/(mol*ns*dof) and both dt required. For seed `s`, `gain_s = |drift_H,s| - |drift_S,s|`. `gain_lo` and `gain_hi` bound the 95% interval of its mean; `shake_lo` and `shake_hi` bound that of `drift_S`.
+  Three flags separate a broken harness, a broken option and a broken side stage.
+  `controls_ok` covers S3a, S3c and S4 only: every `H` cell finite and within tolerance, every `active_S` and `active_H` pass, every mis-route control tripped, both damping controls passed and all units complete. `secondary_ok` is true when S1, S1p, S2 and S3d are complete and both solvers meet FR-8 there. `shake_broken` is true when, in any cell of any stage including S0, `S` fails to compile, goes non-finite or misses FR-8 while `H` passes that same cell; it does not depend on `controls_ok`.
+  `unsafe` is `shake_broken`, or `controls_ok` together with `temp_bad` or `gain_hi < -delta` at either dt. `speed_ratio` is median ms/step of `S` divided by `H` in S4.
+
+  | Outcome | Condition (all require `smoke = false`) | Decision |
+  |---|---|---|
+  | `unsafe` | `unsafe` | Keep `horn`; fix or retire the option. |
+  | `adopt_candidate` | `controls_ok`, `secondary_ok`, not `unsafe`, `temp_ok`, `gain_lo > delta` and `shake_lo >= -delta` and `shake_hi <= delta` at both dt, `speed_ratio <= 1.05` | Recommend `reference_shake` as default. |
+  | `improves_too_slow` | as `adopt_candidate` but `speed_ratio > 1.05` | Owner trades accuracy against speed. |
+  | `improves_floor_remains` | `controls_ok`, not `unsafe`, `temp_ok`, `gain_lo > delta` at both dt, and at one or both dt the `drift_S` interval lies wholly outside +/-delta | Report how much drift disappeared. Owner decides; open a task for the remainder. |
+  | `equivalent` | `controls_ok`, not `unsafe`, `temp_ok`, the interval of `gain` inside +/-delta at both dt | Keep `horn`; the swap does not change DHFR drift. |
+  | `inconclusive_or_invalid` (`is_residual = true`) | `TRUE` | No verdict, including an improvement whose residual interval straddles a band edge or a failed side stage. Read the flags, failed units and intervals. Any rerun needs a new registration. |
+
+  Registered predictions, which gate nothing: S1 `f64int` at 1 fs gives `H` drift near -0.099 and `S` inside +/-0.001 (run `2703b563`), and DHFR `H` minus `S` at 1 fs is near `-0.099 * 42138/48381 = -0.087` if water drift simply adds by degrees of freedom. The result field `water_share_explained` reports observed over predicted.
+- FR-10: Speed is measured apart from the drift runs.
+  S4 times `EnsemblePlan.run` in inference mode on DHFR at 2 fs on the same GPU, `H` and `S` alternating in ABBA order, 5 repeats of 5,000 steps after a discarded compile call, no energy sampling. It reports median and interquartile range in ms/step.
+  The routing check through the public API is separate: 10 steps with `deterministic_forces=True`, same seed, run as `H`, `H` again and `S`. It passes when the maximum position difference of `S` from `H` exceeds ten times the `H` to `H` difference and exceeds 1e-6 A. `plan.water_position_solver` is stamped.
+- FR-11: A preempted run resumes without reusing stale or partial work.
+  Each unit (equilibrated state, control, or one stage x path x gamma x dt x arm x seed, droplet seeds batched) runs in its own process with its own timeout, because `PROLIX_BAOAB_F64_INTERNAL` is read at trace time. It writes `<unit>.npz` then a stamp, both atomically. A unit is reused only if its input sha256 (config, script, `settle.py`, `ensemble_plan.py`, `constants.py`, `pallas_tile_pairs.py`, fixture, initial-state hash, jax and jaxlib versions, `PROLIX_*` variables, GPU model) and artifact sha256 both match. The output lists `reused_units` with their source and `failed_units`. Resume never changes the outcomes. The unit directory is an explicit `--unit-dir` argument with no default.
+- FR-12: The output records enough provenance to tell what ran.
+  It stamps git sha (not "unknown"), dirty flag, GPU model, jax version, `PROLIX_*` variables, FFI flags, the solver read at each call site, pair-capacity headroom, seed count and the pilot SD.
+
+## Acceptance
+
+- [FR-1] `git log --format=%H -1 -- scripts/benchmarks/bench_water_solver_old_vs_new.bth.toml && uv run python scripts/benchmarks/bench_water_solver_old_vs_new.py --self-test`
+- [FR-2] `bth run --tags water-solver-prereg --campaign-id <id> --output-paths outputs/water_solver/s0.json -- uv run python scripts/benchmarks/bench_water_solver_old_vs_new.py --stage s0 --out outputs/water_solver/s0.json --unit-dir <dir>`
+- [FR-3] `jq -e '.planned_cells == .completed_cells' outputs/water_solver/result.json`
+- [FR-4] `jq -e '.backend == "gpu" and .interpret == false and .tile_pairs_saturated == false' outputs/water_solver/result.json`
+- [FR-5] `jq -e '.n_seeds_dhfr >= 8 and .n_seeds_dhfr <= 24 and .pilot_sd != null' outputs/water_solver/result.json`
+- [FR-6] `jq -e '.active_checks_ok and .misroute_tripped and .damping_controls_ok' outputs/water_solver/result.json`
+- [FR-7] `uv run python scripts/benchmarks/bench_water_solver_old_vs_new.py --self-test`
+- [FR-8] `jq -e '.horn_constraints_ok and (.shake_broken != null)' outputs/water_solver/result.json`
+- [FR-9] `bth run --tags water-solver-prereg --campaign-id <id> --output-paths outputs/water_solver/result.json -- uv run python scripts/benchmarks/bench_water_solver_old_vs_new.py --stage aggregate --out outputs/water_solver/result.json --unit-dir <dir>`
+- [FR-10] `jq -e '.speed_ratio > 0 and .routing_check_ok' outputs/water_solver/result.json`
+- [FR-11] `uv run python scripts/benchmarks/bench_water_solver_old_vs_new.py --self-test`
+- [FR-12] `jq -e '.git_sha != "unknown" and .gpu_model != null' outputs/water_solver/result.json`
+
+## Assumptions
+
+No code was run while writing this spec. Rows tagged `verified` were read in the code.
+
+| id | text | load_bearing | status | evidence |
+|----|------|--------------|--------|----------|
+| A1 | The option takes values "horn" and "reference_shake" with 5 fixed Newton iterations, and unconverged waters are set non-finite | yes | verified | read: src/prolix/physics/settle.py:406-447 |
+| A2 | `EnsemblePlan` reads the solver from the knob surface and defaults to horn without one | yes | verified | read: src/prolix/api/ensemble_plan.py:1232-1236 |
+| A3 | The Morton runner passes the solver to both fused and unfused pre-force calls | yes | verified | read: src/prolix/api/ensemble_plan.py:2626-2684 |
+| A4 | The existing DHFR NVE harness does not pass the solver to the kernel | yes | verified | read: scripts/benchmarks/bench_lever4_ensemble_nve_and_mps.py:771-799 |
+| A5 | Float32 constraint internals are selected on GPU float64 state unless `PROLIX_BAOAB_F64_INTERNAL=1` | yes | verified | read: src/prolix/physics/settle.py:7169-7173 |
+| A6 | The DHFR fixture has 23,558 atoms, 7,023 waters and 1,221 solute HBonds constraints | yes | verified | read: scripts/benchmarks/bench_lever4_ensemble_nve_and_mps.py:273-274 (constraints); deferred: atom and water counts came from counting residue names in data/pdb/dhfr_jac_benchmark.pdb, the script asserts them |
+| A7 | `reference_shake` compiles and runs on the GPU on all four paths, including per-thread stack limits | yes | unverified | deferred: needs a GPU allocation; FR-2 is the gate |
+| A8 | The tests in `test_water_position_solver.py`, including the GPU-only ones, pass | yes | unverified | deferred: running is outside this task; FR-2 runs them first |
+| A9 | The Horn drain on DHFR is about -0.08 to -0.12 kcal/(mol*ns*dof) | no | unverified | deferred: quoted from a docstring; outputs are not local |
+| A10 | A 20 ps equilibration per seed gives states independent enough for seed to be the unit of drift variation | yes | unverified | deferred: needs GPU trajectories |
+| A11 | DHFR seed-to-seed drift SD lets n <= 24 resolve delta/2 | yes | unverified | deferred: measured by the FR-5 pilot |
+| A12 | The stressed state separates Horn from SHAKE by at least 10 tol on every path, including `single` | yes | unverified | deferred: needs a run; a failure makes the run invalid, not passing |
+| A13 | The 1e-6 and 5e-5 A tolerances are attainable by Horn on each path | yes | unverified | deferred: needs a run; `--smoke` must check it before registration is run in full |
+| A14 | The post-force kernel and harness can carry `fltflt` low words across steps | yes | unverified | deferred: signatures exist at settle.py:8352 and 7089-7091, never driven this way |
+| A15 | The compiled kernels accept a 32-water open box with `interpret=False` | yes | unverified | deferred: the earlier parity check used `interpret=True` |
+| A16 | DHFR GPU time is 0.4 to 1.2 ms/step | no | unverified | deferred: taken from two older benchmark reports on other harnesses |
+| A17 | The default precision of `ProlixOpenMMConfig` and `KnobSurface` is `single` | yes | verified | read: src/prolix/openmm/config.py:88; read: src/prolix/knob_surface.py:158 |
+| A18 | In the Morton runner `mixed` with accumulator `auto` gives float64 accumulators, not fltflt, when `PROLIX_BAOAB_ACCUMULATOR` is unset | yes | verified | read: src/prolix/api/ensemble_plan.py:1564-1566; read: src/prolix/physics/settle.py:3216-3237 |
+| A19 | With no precision set, the Morton runner picks `mixed` for float64 bundles and `single` otherwise | no | verified | read: src/prolix/api/ensemble_plan.py:1557-1559 |
+
+## Prior art
+
+- `scripts/benchmarks/bench_water_constraint_4071.py` and `.bth.toml` (branch `run/4071-water`): float64 CPU droplet, resume stamps, statistics, independent reference SHAKE. Fetch with `git checkout run/4071-water -- <paths>`.
+- `scripts/benchmarks/bench_lever4_ensemble_nve_and_mps.py`: DHFR fixture builder, operating points and Morton NVE loop.
+- `scripts/explore/nve_bisect_4071_arms_de.py`: the same loop with variable dt.
+- `tests/physics/test_water_position_solver.py`: GPU kernel routing test at lines 471-495.
+
+Queries:
+- `grep -rn "water_position_solver|reference_shake" src/ tests/`
+- `git ls-tree -r run/4071-water | grep -i -E "water|4071|nve|dhfr"`
+- `grep -rn "34105036|34105048|33487383" .praxia/ docs/`
+
+## Risks
+
+| Risk | Mitigation |
+|------|-----------|
+| Both arms silently run Horn | FR-4 passes the keyword at each call; FR-6 checks the compiled output and proves the check trips |
+| Float32 forces or solute RATTLE leave a drift floor that hides the water effect | The gain and the residual drift are judged separately (`improves_floor_remains`) |
+| The pilot shows the SD is too large for n <= 24 | Flag `underpowered_by_pilot`; the honest result is inconclusive |
+| A changed default also reaches paths this run does not test | The owner sees the list in Non-goals before changing anything (open question Q6) |
+| Jobs 34105036 / 34105048 (dt scaling of the DHFR drain) finish and change the picture | Read them before registering; if found, record them in the sidecar. Thresholds do not change after a run starts |
+| Preemption on long jobs | FR-11 per-unit stamps |
+
+## Design decisions
+
+- **D1. Primary endpoint.** DHFR on the `hybrid` path (`mixed` precision) at both 1 and 2 fs, because 2 fs is the usual step and 1 fs is where the drain was measured. Other cells gate only safety. The default precision is `single`, so `single` has its own DHFR safety cell (S3d); it is not the drift endpoint because float32 state adds its own drift.
+- **D2. Improvement and smallness are separate.** A solver can remove most of the drift and still leave some from another source.
+- **D3. Gain uses absolute drift.** A solver that turns cooling into equal heating has not improved.
+- **D4. Drift only at gamma = 0.** A thermostat removes the drain: at 1 ps^-1 a 0.1 drain shifts temperature by roughly 0.05 K (estimate), so equal temperatures are no evidence that the solvers are equivalent.
+- **D5. One GPU model for every paired arm.** The job pins the model and stamps it.
+- **D6. Wall time estimate (not measured).** DHFR S3a with pilot and equilibration 1.5 to 5 h; S3b, S3c, S3d and S4 1 to 2 h; S1 and S2 1 to 3 h; the CPU cell S1p 1 to 3 h; compile overhead over hundreds of processes 2 to 4 h (a persistent compile cache reduces it). Total about 7 to 17 h.
+
+## Open Design Questions
+
+These thresholds are judgement calls. The stated value applies unless the owner changes it before registration.
+
+| ID | Question | Alternatives | Status | Decision |
+|----|----------|--------------|--------|----------|
+| Q1 | DHFR drift band and minimum gain `delta` | 0.005 (proposed, about 5% of the quoted drain); 0.001 as for float64 water; 0.01 | open | |
+| Q2 | Largest acceptable slowdown | 5% (proposed); 2%; 10% | open | |
+| Q3 | Temperature non-inferiority margin | 1 K (proposed); 2 K | open | |
+| Q4 | Which friction is "production" | 1 ps^-1 gates (proposed, `context.py:6629`); 10 ps^-1, the `EnsemblePlan.run` default | open | |
+| Q5 | Require the improvement at both dt | both (proposed); 2 fs only | open | |
+| Q6 | What "change the default" covers | `KnobSurface`, `ProlixOpenMMConfig` and function keyword defaults together (proposed); only the two config objects | open | |
+| Q7 | Bond tolerances per precision | 1e-6 / 5e-5 A (proposed) | open | |
+| Q8 | Which precision path is the DHFR drift endpoint | `mixed` hybrid (proposed, comparable with earlier drift work); `single`, the config default; both | open | |
+
+## Deferred (with triggers)
+
+| Deferred item | Reopen when |
+|---|---|
+| Triclinic boxes | A production user runs triclinic with `reference_shake` |
+| Multiple DHFR builds | The verdict is within delta of a boundary |
+| NPT and barostat paths | The default is changed |
+| Source of any remaining drift | Outcome is `improves_floor_remains` |
+
+## Fixer Tasks
+
+### Task 1: Harness, controls and decision rule (FR-1, FR-4, FR-6, FR-7, FR-8, FR-9, FR-11, FR-12)
+
+**Files**: `scripts/benchmarks/bench_water_solver_old_vs_new.py`, `scripts/benchmarks/bench_water_solver_old_vs_new.bth.toml`, `scripts/benchmarks/bench_water_constraint_4071.py`
+**Gate**: `uv run python scripts/benchmarks/bench_water_solver_old_vs_new.py --self-test`
+**Scope estimate**: ~1100 LOC
+
+1. Restore the 4071 script and sidecar from `run/4071-water`; import its statistics, stamping and reference step rather than copying them.
+2. Write the DHFR and water-box drivers (FR-4) and the droplet kernel driver.
+3. Write the controls (FR-6) and the aggregator; write the outcomes so their conditions are mutually exclusive.
+4. Self-test one synthetic case per outcome, plus: mis-route not tripping, missing unit, NaN in `S`, NaN in `H`, S0 failure of `S` only (gives `unsafe`), a side-stage `H` failure (blocks `adopt_candidate`), `S` warmer than a cold `H` (not `temp_bad`), a wide `drift_S` interval (residual), and a resume after a changed input hash (unit rerun).
+
+### Task 2: Stages, routing, speed and Slurm (FR-2, FR-3, FR-5, FR-10)
+
+**Files**: `scripts/benchmarks/bench_water_solver_old_vs_new.py`, `scripts/slurm/bench_water_solver_old_vs_new.slurm`
+**Gate**: S0 and `--smoke` pass on the cluster
+**Scope estimate**: ~400 LOC
+
+1. Add S0, the pilot and seed rule, S4 and `--smoke` (every cell briefly at production shapes, timing the compiled call, checking Horn meets FR-8, projecting wall time against unit and job limits).
+2. Wrap with `bth run` and `_bth_env.sh`; split S1/S2, S3a and S3b/c into separate jobs.
+
+### Task 3: Register and run (FR-1, FR-9)
+
+**Files**: `scripts/benchmarks/bench_water_solver_old_vs_new.bth.toml`
+**Gate**: `outcome` evaluated in the bathos record and claimed output paths resolve
+**Scope estimate**: ~0 LOC
+
+1. Get owner answers to Q1-Q8, commit the sidecar, create the campaign, run S0 and smoke, then the stages.
+2. Report the outcome to the owner. Do not edit the default.
+
+## Diagram
+
+```mermaid
+flowchart TD
+  R[Register script, sidecar, campaign FR-1] --> C[GPU compile gate FR-2]
+  C --> P[Pilot sets DHFR seed count FR-5]
+  P --> A[Prove which solver ran, and that a wrong setting is caught FR-6]
+  A --> T[Droplet, water box, DHFR runs FR-3 FR-4]
+  T --> M[Drift, temperature, constraints FR-7 FR-8]
+  T --> S[Speed through the public API FR-10]
+  M --> V[Registered verdict FR-9]
+  S --> V
+  V --> O[Owner decides the default]
+```
+
+## Revision log
+
+- r0: Initial draft.
