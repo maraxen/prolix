@@ -153,4 +153,27 @@ steps = [
 ]
 gates = ["sphinx-build -W --keep-going passes"]
 
+# Added 2026-12-22 after the owner's equilibration answers (decision D-06).
+[[tracks]]
+id = "f"
+is_research = true
+
+[[tracks.items]]
+backlog_id = 7386
+phase_name = "Track F1 - equilibration driver and TIP3P density check"
+depends_on = []
+waits_on_229 = false
+where = "Engaging GPU"
+steps = ["Run the pre-registered scripts/benchmarks/bench_tip3p_npt_density (campaign b956d472)."]
+gates = ["outcome equivalent; production stays blocked otherwise"]
+
+[[tracks.items]]
+backlog_id = 7387
+phase_name = "Track F2 - EnsemblePlan refuses an ignored pressure"
+depends_on = []
+waits_on_229 = false
+where = "Engaging CPU"
+steps = ["Run tests/test_ensemble_plan_pressure_guard.py."]
+gates = ["tests pass"]
+
 # Excluded: debt 4021 (owner). Backlog 4824 (re-measure after sprint 229, then decide).
