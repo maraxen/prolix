@@ -15,6 +15,7 @@ reference worker run without JAX or Prolix. JAX/Prolix code is in ``_tier_d_ood_
 from __future__ import annotations
 
 import argparse
+import ast
 import copy
 import json
 import logging
@@ -36,8 +37,29 @@ logger = logging.getLogger("validate_tier_d_ood")
 
 SCHEMA_VERSION = "tier_d_ood.v1"
 MANIFEST_NAME = "fast_path_activation_manifest.json"
-# Step-0 relative E/F limit, triclinic and large-box regimes (decision D-08; spec 3.4 says 1e-4).
+# Step-0 relative E/F limit against OpenMM, every regime with a parity check. Triclinic and large
+# box: decision D-08 (spec 3.4 says 1e-4). NPT, TIP4P-Ew, CMAP, restrained and softcore: D-09.
 STEP0_EF_REL_LIMIT = 5e-4
+# Limits the spec does not state, registered unchanged from
+# .praxia/docs/research/261222_tier-d-tolerance-proposal.md (decision D-09). All are "<" except volume.
+VIRIAL_PRESSURE_ABS_LIMIT_BAR = 88.0
+CUSTOM_VJP_REL_LIMIT = 1e-5  # the harness does not measure this quantity yet
+RESUME_ENERGY_ABS_LIMIT_KJ = 1.0
+RESUME_TEMPERATURE_ABS_LIMIT_K = 0.05
+RESUME_VOLUME_ABS_LIMIT_NM3 = 0.0  # "=="
+# check name -> (op, constant) that its check() call in the regimes file must use.
+REGISTERED_CHECKS = {
+    "virial_pressure_abs_diff_bar": ("<", "VIRIAL_PRESSURE_ABS_LIMIT_BAR"),
+    "custom_vjp_grad_rel_err": ("<", "CUSTOM_VJP_REL_LIMIT"),
+    "post_resume_energy_abs_diff_kj": ("<", "RESUME_ENERGY_ABS_LIMIT_KJ"),
+    "post_resume_temperature_abs_diff_k": ("<", "RESUME_TEMPERATURE_ABS_LIMIT_K"),
+    "post_resume_volume_abs_diff_nm3": ("==", "RESUME_VOLUME_ABS_LIMIT_NM3"),
+    # f"{label}..." names built in parity_checks
+    "energy_rel_err": ("<", "STEP0_EF_REL_LIMIT"),
+    "force_rel_l2": ("<", "STEP0_EF_REL_LIMIT"),
+}
+# No defensible value exists (one frame from each of two stochastic runs): must stay unthresholded.
+UNTHRESHOLDED_CHECKS = ("final_pe_rel_diff_vs_openmm",)
 
 # The 8 regimes of spec 3.4. ``expected_status`` is what the spec states; None where it states none.
 REGIMES: dict[str, dict[str, Any]] = {
@@ -102,7 +124,7 @@ def classify(obs: dict[str, Any]) -> dict[str, Any]:
 
 
 def evaluate_check(check: dict[str, Any]) -> bool | None:
-    """True/False, or None when unmeasured or when the spec gives no threshold."""
+    """True/False, or None when unmeasured or when no threshold is registered."""
     value, op, thr = check.get("value"), check.get("op"), check.get("threshold")
     if check.get("non_finite"):
         return False
@@ -254,6 +276,45 @@ def build_manifest(
     }
 
 
+def wiring_problems(source: str) -> list[str]:
+    """Static check that the regimes file applies the registered limits (parsed, never imported).
+
+    Args:
+        source: text of ``_tier_d_ood_regimes.py``.
+
+    Returns:
+        One entry per ``check()`` call with the wrong op or limit, and per expected name never seen.
+    """
+    problems: list[str] = []
+    seen: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        if not (isinstance(node, ast.Call) and getattr(node.func, "id", None) == "check"):
+            continue
+        kwargs = {k.arg: k.value for k in node.keywords}
+        args = dict(zip(("name", "value", "kind", "op", "threshold", "path"), node.args, strict=False)) | kwargs
+        name_node = args["name"]
+        if isinstance(name_node, ast.JoinedStr):
+            name_node = name_node.values[-1]
+        name = name_node.value if isinstance(name_node, ast.Constant) else None
+        op_node, thr = args.get("op"), args.get("threshold")
+        op = "<" if op_node is None else getattr(op_node, "value", None)
+        unset = thr is None or (isinstance(thr, ast.Constant) and thr.value is None)
+        if name in REGISTERED_CHECKS:
+            seen.add(name)
+            want_op, want_thr = REGISTERED_CHECKS[name]
+            if op != want_op or getattr(thr, "id", None) != want_thr:
+                problems.append(f"{name}: expected {want_op} {want_thr}")
+        elif name in UNTHRESHOLDED_CHECKS:
+            seen.add(name)
+            if not unset:
+                problems.append(f"{name}: has a threshold but none is registered")
+        elif unset:
+            problems.append(f"{name or ast.unparse(name_node)}: no threshold")
+    expected = (*REGISTERED_CHECKS, *UNTHRESHOLDED_CHECKS)
+    problems += [f"{name}: check() call not found" for name in expected if name not in seen]
+    return problems
+
+
 def synthetic_controls() -> dict[str, bool]:
     """Classifier and manifest logic on inputs with known answers. Every entry must be True."""
     good = {
@@ -340,6 +401,54 @@ def synthetic_controls() -> dict[str, bool]:
     cases["skipped_is_not_an_unmet_expectation"] = (
         manifest({"restraints": {"skipped": "x"}})["n_expectation_unmet"] == 0
     )
+
+    # D-09 limits, pinned with literals on both sides (never derived from the constant under test).
+    def judged(value: float | None, op: str, threshold: float) -> bool | None:
+        return evaluate_check({**ok_check, "value": value, "op": op, "threshold": threshold})
+
+    virial = VIRIAL_PRESSURE_ABS_LIMIT_BAR
+    vjp = CUSTOM_VJP_REL_LIMIT
+    energy = RESUME_ENERGY_ABS_LIMIT_KJ
+    temperature = RESUME_TEMPERATURE_ABS_LIMIT_K
+    volume = RESUME_VOLUME_ABS_LIMIT_NM3
+    for label, value, op, thr, want in (
+        ("step0_just_below", 4.99e-4, "<", STEP0_EF_REL_LIMIT, True),
+        ("step0_at_limit", 5e-4, "<", STEP0_EF_REL_LIMIT, False),
+        ("virial_below", 87.9, "<", virial, True),
+        ("virial_at_limit", 88.0, "<", virial, False),
+        ("virial_c6_bias", 353.0, "<", virial, False),
+        ("vjp_below", 9.95e-6, "<", vjp, True),
+        ("vjp_at_limit", 1e-5, "<", vjp, False),
+        ("vjp_unmeasured", None, "<", vjp, None),
+        ("resume_energy_below", 0.99, "<", energy, True),
+        ("resume_energy_at_limit", 1.0, "<", energy, False),
+        ("resume_temperature_below", 0.0499, "<", temperature, True),
+        ("resume_temperature_at_limit", 0.05, "<", temperature, False),
+        ("resume_volume_equal", 0.0, "==", volume, True),
+        ("resume_volume_changed", 1e-9, "==", volume, False),
+    ):
+        cases[label] = judged(value, op, thr) is want
+    over = {**ok_check, "value": 89.0, "threshold": virial}
+    cases["failed_new_limit_blocks_pass"] = not manifest({"restraints": {"checks": [over]}})[
+        "tier_d_pass"
+    ]
+    for label, extra in (
+        ("unmeasured_vjp", {**ok_check, "value": None, "threshold": vjp}),
+        ("unthresholded_final_pe", {**ok_check, "threshold": None}),
+    ):
+        doc = manifest({"restraints": {"checks": [ok_check, extra]}})
+        cases[f"{label}_blocks_pass"] = not doc["tier_d_pass"] and doc["n_checks_failed"] == 0
+
+    source = (HERE / "_tier_d_ood_regimes.py").read_text()
+    cases["regimes_apply_registered_limits"] = not wiring_problems(source)
+    for label, old, new in (
+        ("dropped_limit", "threshold=VIRIAL_PRESSURE_ABS_LIMIT_BAR", "threshold=None"),
+        ("wrong_op", 'op="==", threshold=RESUME_VOLUME', "threshold=RESUME_VOLUME"),
+        ("dropped_parity_limit", "threshold=STEP0_EF_REL_LIMIT", "threshold=None"),
+        ("invented_limit", '"continuity"))  # no limit', '"continuity", threshold=1.0))  # no limit'),
+    ):
+        mutated = source.replace(old, new)
+        cases[f"wiring_catches_{label}"] = mutated != source and bool(wiring_problems(mutated))
     return {k: bool(v) for k, v in cases.items()}
 
 

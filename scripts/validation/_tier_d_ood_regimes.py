@@ -25,7 +25,14 @@ for _p in (str(ROOT / "src"), str(HERE), str(ROOT / "scripts" / "benchmarks")):
 
 import equilibrate_prolix as eq  # noqa: E402
 import jax  # noqa: E402
-from validate_tier_d_ood import STEP0_EF_REL_LIMIT  # noqa: E402
+from validate_tier_d_ood import (  # noqa: E402
+    CUSTOM_VJP_REL_LIMIT,
+    RESUME_ENERGY_ABS_LIMIT_KJ,
+    RESUME_TEMPERATURE_ABS_LIMIT_K,
+    RESUME_VOLUME_ABS_LIMIT_NM3,
+    STEP0_EF_REL_LIMIT,
+    VIRIAL_PRESSURE_ABS_LIMIT_BAR,
+)
 
 jax.config.update("jax_enable_x64", True)
 
@@ -54,7 +61,7 @@ def check(
     threshold: float | None = None,
     path: str | None = None,
 ) -> dict[str, Any]:
-    """One measured quantity. ``threshold=None`` means spec 3.4 gives none (pass stays null)."""
+    """One measured quantity. ``threshold=None`` means none is registered (pass stays null)."""
     if isinstance(value, (np.floating, np.integer, np.bool_)):
         value = value.item()
     non_finite = isinstance(value, float) and not np.isfinite(value)
@@ -230,7 +237,6 @@ def parity_checks(
     pos_nm: np.ndarray,
     probe: Probe,
     *,
-    threshold: float | None,
     label: str = "",
     params: dict[str, float] | None = None,
 ) -> list[dict[str, Any]]:
@@ -243,8 +249,8 @@ def parity_checks(
     m = ref.massive
     df = float(np.linalg.norm(f[m] - out["f_0"][m]) / max(np.linalg.norm(out["f_0"][m]), 1e-12))
     return [
-        check(f"{label}energy_rel_err", de, "step0", threshold=threshold, path=path),
-        check(f"{label}force_rel_l2", df, "step0", threshold=threshold, path=path),
+        check(f"{label}energy_rel_err", de, "step0", threshold=STEP0_EF_REL_LIMIT, path=path),
+        check(f"{label}force_rel_l2", df, "step0", threshold=STEP0_EF_REL_LIMIT, path=path),
     ]
 
 
@@ -395,11 +401,13 @@ def regime_npt(work: Path, args: Any) -> tuple[Probe, list, dict]:
     probe = Probe()
     ctx = probe.attach(make_context(system, pos))
     ctx.setVelocitiesToTemperature(TEMPERATURE_K * unit.kelvin, 42)
-    checks = parity_checks(ctx, ref, pos, probe, threshold=None)
+    checks = parity_checks(ctx, ref, pos, probe)
     molecules = [list(m) for m in mm.Context(system, mm.VerletIntegrator(0.001),
                  mm.Platform.getPlatformByName("Reference")).getMolecules()]  # fmt: skip
     p0 = _pressure_fd(ctx, ref, system, molecules)
-    checks.append(check("virial_pressure_abs_diff_bar", abs(p0["prolix_bar"] - p0["openmm_bar"]), "step0"))
+    dp = abs(p0["prolix_bar"] - p0["openmm_bar"])
+    checks.append(check("virial_pressure_abs_diff_bar", dp, "step0",
+                        threshold=VIRIAL_PRESSURE_ABS_LIMIT_BAR))  # fmt: skip
     total_mass = sum(
         system.getParticleMass(i).value_in_unit(unit.dalton) for i in range(system.getNumParticles())
     )
@@ -430,7 +438,7 @@ def regime_triclinic(work: Path, args: Any) -> tuple[Probe, list, dict]:
     probe = Probe()
     ctx = probe.attach(make_context(system, pos))
     ctx.setVelocitiesToTemperature(TEMPERATURE_K * unit.kelvin, 42)
-    checks = parity_checks(ctx, ref, pos, probe, threshold=STEP0_EF_REL_LIMIT)
+    checks = parity_checks(ctx, ref, pos, probe)
     ctx.step(5 if args.cpu_smoke else 100)
     checks.append(finite_after_stepping(ctx, "finite_state_after_steps"))
     return probe, checks, {"system": f"tip3p_rhombic_dodecahedron_{edge}nm"}
@@ -450,7 +458,7 @@ def regime_tip4pew(work: Path, args: Any) -> tuple[Probe, list, dict]:
     probe = Probe()
     ctx = probe.attach(make_context(system, pos))
     ctx.setVelocitiesToTemperature(TEMPERATURE_K * unit.kelvin, 42)
-    checks = parity_checks(ctx, ref, pos, probe, threshold=None)
+    checks = parity_checks(ctx, ref, pos, probe)
     n_steps = 20 if args.cpu_smoke else 1000
     ctx.step(n_steps)
     st = ctx.getState(getEnergy=True, getVelocities=True)
@@ -461,9 +469,9 @@ def regime_tip4pew(work: Path, args: Any) -> tuple[Probe, list, dict]:
     md = ref.run("md", [{"pos": pos}], steps=n_steps)
     pe = float(st.getPotentialEnergy().value_in_unit(KJ))
     checks.append(check("final_pe_rel_diff_vs_openmm", abs(pe - float(md["pe"])) / abs(float(md["pe"])),
-                        "continuity"))  # fmt: skip
+                        "continuity"))  # no limit: single frames of two stochastic runs  # fmt: skip
     # Spec 3.4 also asks for @jax.custom_vjp parity; this harness does not measure it.
-    checks.append(check("custom_vjp_grad_rel_err", None, "regime"))
+    checks.append(check("custom_vjp_grad_rel_err", None, "regime", threshold=CUSTOM_VJP_REL_LIMIT))
     metrics = {"n_massless": n_massless, "n_steps": n_steps, "pe_kj": pe,
                "openmm_pe_kj": float(md["pe"]), "openmm_ke_kj": float(md["ke"])}  # fmt: skip
     return probe, checks, {"system": f"tip4pew_{edge}nm", "metrics": metrics}
@@ -481,7 +489,7 @@ def regime_cmap(work: Path, args: Any) -> tuple[Probe, list, dict]:
     probe = Probe()
     ctx = probe.attach(make_context(system, pos))
     ctx.setVelocitiesToTemperature(TEMPERATURE_K * unit.kelvin, 42)
-    checks = parity_checks(ctx, ref, pos, probe, threshold=None)
+    checks = parity_checks(ctx, ref, pos, probe)
     e_cmap = state_arrays(ctx, {1})[0]
     e_ref = float(ref.run("eval", [{"pos": pos, "groups": {1}}])["e_0"])
     # A per-group query leaves the fused runner, so this does not exercise pallas_cmap_torsions.
@@ -515,7 +523,7 @@ def regime_restraints(work: Path, args: Any) -> tuple[Probe, list, dict]:
     probe = Probe()
     ctx = probe.attach(make_context(system, pos))
     ctx.setVelocitiesToTemperature(TEMPERATURE_K * unit.kelvin, 42)
-    checks = parity_checks(ctx, ref, pos, probe, threshold=None)
+    checks = parity_checks(ctx, ref, pos, probe)
     for label, group in (("harmonic", 1), ("flat_bottom", 2)):
         e, f = state_arrays(ctx, {group})
         out = ref.run("eval", [{"pos": pos, "groups": {group}}])
@@ -537,7 +545,7 @@ def regime_large_box(work: Path, args: Any) -> tuple[Probe | None, list, dict]:
     probe = Probe()
     ctx = probe.attach(make_context(system, pos))
     ctx.setVelocitiesToTemperature(TEMPERATURE_K * unit.kelvin, 42)
-    checks = parity_checks(ctx, ref, pos, probe, threshold=STEP0_EF_REL_LIMIT)
+    checks = parity_checks(ctx, ref, pos, probe)
     ctx.step(100)
     checks.append(finite_after_stepping(ctx, "finite_state_after_steps"))
     state = ctx._morton_tp_state
@@ -578,7 +586,7 @@ def regime_softcore(work: Path, args: Any) -> tuple[Probe, list, dict]:
         params = {"lambda_q": lam, "lambda_lj": lam}
         for name, value in params.items():
             ctx.setParameter(name, value)
-        checks += parity_checks(ctx, ref, pos, probe, threshold=None, label=f"lam{lam}_", params=params)
+        checks += parity_checks(ctx, ref, pos, probe, label=f"lam{lam}_", params=params)
         analytic = ctx.getState(getParameterDerivatives=True).getEnergyParameterDerivatives()
         for name in params:
             energies = []
@@ -653,9 +661,12 @@ def regime_resume(work: Path, args: Any) -> tuple[Probe, list, dict]:
         check("state_resume_force_rmse", rmse_set, "step0", "==", 0.0),
         check("checkpoint_resume_force_rmse", rmse_chk, "step0", "==", 0.0),
         check("post_warmup_compiles", n_compiles if counter_works else None, "regime", "==", 0),
-        check("post_resume_energy_abs_diff_kj", abs(resumed["e"] - uninterrupted["e"]), "continuity"),
-        check("post_resume_temperature_abs_diff_k", abs(resumed["t"] - uninterrupted["t"]), "continuity"),
-        check("post_resume_volume_abs_diff_nm3", abs(resumed["v"] - uninterrupted["v"]), "continuity"),
+        check("post_resume_energy_abs_diff_kj", abs(resumed["e"] - uninterrupted["e"]), "continuity",
+              threshold=RESUME_ENERGY_ABS_LIMIT_KJ),
+        check("post_resume_temperature_abs_diff_k", abs(resumed["t"] - uninterrupted["t"]), "continuity",
+              threshold=RESUME_TEMPERATURE_ABS_LIMIT_K),
+        check("post_resume_volume_abs_diff_nm3", abs(resumed["v"] - uninterrupted["v"]), "continuity",
+              op="==", threshold=RESUME_VOLUME_ABS_LIMIT_NM3),
         finite_after_stepping(ctx, "finite_state_after_steps"),
     ]
     metrics = {"n_steps_each_side": n_steps, "position_rmse_vs_uninterrupted_nm":

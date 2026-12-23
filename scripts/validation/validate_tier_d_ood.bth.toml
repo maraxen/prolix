@@ -8,14 +8,26 @@ declares it (triclinic box, reason "triclinic_box"), and meets the parity tolera
 Activation is observed, not read from configuration: jit_step calls > 0, jax backend gpu, kernels not
 interpreted. The reference is OpenMM CUDA double in its own interpreter.
 
-Triclinic and large-box E/F relative < 5e-4 (owner decision D-08 in
-.praxia/docs/decisions/2026-12-22_tier-c-gates-decisions.md, set before any regime produced a number;
-it replaces the spec's 1e-4). Spec-stated tolerances used: CMAP |dE| < 1e-4 kcal/mol;
-restraint E/F relative < 1e-6; dU/dlambda vs f64 finite difference < 1e-5 relative; resume force RMSE
-== 0.0; zero post-warmup compiles. The spec gives NO tolerance for NPT virial pressure, step-0 E/F in
-NPT / TIP4P-Ew / CMAP total / restrained total / softcore windows, the TIP4P-Ew 1000-step comparison,
-or post-resume (E, T, V) continuity. Those are recorded as raw values with pass = null, and custom_vjp
-parity is not measured at all, so tier_d_pass cannot be true until the owner sets them.
+Step-0 E/F against OpenMM: relative < 5e-4 in every regime that has the check. Triclinic and large
+box by owner decision D-08 (set before any regime was executed; it replaces the spec's 1e-4); NPT, TIP4P-Ew, CMAP total, restrained total
+and softcore windows by D-09. Spec-stated tolerances used: CMAP |dE| < 1e-4 kcal/mol; restraint E/F
+relative < 1e-6; dU/dlambda vs f64 finite difference < 1e-5 relative; resume force RMSE == 0.0; zero
+post-warmup compiles.
+
+Registered unchanged from .praxia/docs/research/261222_tier-d-tolerance-proposal.md by owner decision
+D-09 (.praxia/docs/decisions/2026-12-22_tier-c-gates-decisions.md): the step-0 E/F above; NPT virial
+pressure difference < 88 bar; custom_vjp gradient relative error < 1e-5; post-resume |dE| < 1 kJ/mol,
+|dT| < 0.05 K, |dV| == 0 nm3. The resume energy and temperature limits and the energy half of step-0
+have no base-tier derivation (judgement). The 88 bar limit is derived from the Tier C density limit
+with a recalled compressibility; spending the whole density budget is judgement. D-09 records that the values were written before any Tier D
+number, and that CPU host-path values of 5.1e-4 to 5.4e-4, above the 5e-4 force limit, had been seen
+at approval.
+
+Unthresholded: the TIP4P-Ew 1000-step final potential energy comparison (no defensible value).
+Unmeasured: custom_vjp parity (limit registered, value always null). On an activated row a passing
+host-path check (CMAP group query, restraint group queries, softcore dU/dlambda) is also recorded as
+null. Any of these nulls keeps tier_d_pass false, so outcome "pass" cannot be reached by the current
+harness; a GPU run that meets none of the fail conditions lands in invalid_or_incomplete.
 """
 stage_name = "validation"
 novel = true
@@ -27,7 +39,7 @@ novel = true
 
 [outcomes.pass]
 condition = "cpu_smoke = false AND openmm_platform = 'CUDA' AND git_sha != 'unknown' AND git_dirty = false AND n_regimes = 8 AND manifest_complete = true AND controls_held = true AND all_finite = true AND n_stand_in = 0 AND tier_d_pass = true"
-decision = "All 8 regimes behave as spec 3.4 states, within every stated tolerance (D-08 limits included)."
+decision = "All 8 regimes behave as spec 3.4 states, within every registered tolerance (spec, D-08, D-09)."
 reasoning = "Complete manifest on GPU, live and synthetic controls held, every check passed."
 is_residual = false
 
