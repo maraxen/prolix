@@ -48,6 +48,7 @@ from scripts.benchmarks.openmm_cuda_guard import require_openmm_cuda_context  # 
 from scripts.validation._md_statistics import (  # noqa: E402
     MIN_BUILDS,
     MIN_FRAMES_PER_G,
+    _check_physical_constants,
     _dielectric_engine,
     _dipole_builds,
     dielectric_from_sums,
@@ -1977,6 +1978,7 @@ def compute_water_static_dielectric(
     )
     engine = _dielectric_engine(builds)
     kt = BOLTZMANN_KCAL_PER_MOL_K * temperature_k
+    _check_physical_constants(kt, COULOMB_CONSTANT)
     constants = {"kT": kt, "coulomb_constant": COULOMB_CONSTANT}
     return {
         "eps": float(dielectric_from_sums(engine.sums.sum(axis=0), **constants)),
@@ -1998,11 +2000,13 @@ def strip_private_arrays(obs: dict[str, Any]) -> dict[str, Any]:
 
 def _decorrelated_comparison(
     name: str, obs_a: dict[str, Any], obs_b: dict[str, Any]
-) -> dict[str, float | None]:
+) -> dict[str, float | bool | None]:
     """Autocorrelation-aware numbers for the pooled observable `_{name}_pooled`.
 
     All four values are `None` when `g` is undefined (fewer than 4 frames per replica, or an
-    ensemble whose replicas are all constant), so that short smoke runs still report.
+    ensemble whose replicas are all constant), so that short smoke runs still report. A
+    non-finite series (a blown-up run) also gives `None`, plus `{name}_nonfinite = True`, so
+    the rest of the protein's record is kept. `None` is never a passing value.
     """
     series = [
         np.asarray(obs[f"_{name}_pooled"], dtype=np.float64).reshape(
@@ -2011,6 +2015,8 @@ def _decorrelated_comparison(
         for obs in (obs_a, obs_b)
     ]
     keys = (f"{name}_g", f"{name}_n_eff_a", f"{name}_n_eff_b", f"{name}_ks_stat_decorrelated")
+    if not all(np.isfinite(x).all() for x in series):
+        return dict.fromkeys(keys) | {f"{name}_nonfinite": True}
     if any(x.shape[1] < 4 or np.all(np.ptp(x, axis=1) == 0) for x in series):
         return dict.fromkeys(keys)
     g = max(pooled_statistical_inefficiency(list(x)) for x in series)

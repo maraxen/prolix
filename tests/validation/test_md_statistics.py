@@ -124,6 +124,22 @@ def test_equivalence_negative_shift() -> None:
     assert res.verdict == "different"
 
 
+@pytest.mark.parametrize("sign", [1.0, -1.0], ids=["above", "below"])
+def test_equivalence_log_ratio_limit_is_log1p(sign: float) -> None:
+    # The 90% interval, about 0.0972 to 0.0988, lies between ln(1.1) = 0.0953 and 0.1.
+    means = np.exp(sign * (0.098 + 0.001 * np.array([-1.0, -0.6, -0.2, 0.2, 0.6, 1.0])))
+    res = _compare_sums(
+        np.ones((6, 2)),
+        np.stack([np.ones(6), means], axis=1),
+        estimator=_mean_from_sums,
+        contrast="log_ratio",
+        margin=MARGIN,
+    )
+    bounds = sorted(abs(x) for x in res.ci90)
+    assert np.log1p(MARGIN) < bounds[0] < bounds[1] < MARGIN, res.ci90
+    assert res.verdict == "different"
+
+
 # --- equivalence: Monte Carlo ----------------------------------------------
 
 
@@ -426,6 +442,31 @@ def test_c8_one_build() -> None:
     out = _c8(1, wrap_input=True)
     assert out["verdict"] == "descriptive_only"
     assert out["controls_held"] is False
+
+
+@pytest.mark.parametrize(
+    "constants",
+    [
+        {"kT": 300.0},  # a temperature in K
+        {"kT": 2.494},  # kJ/mol
+        {"kT": 0.02585},  # eV
+        {"kT": 0.0},
+        {"kT": -KT},
+        {"coulomb_constant": 0.0},
+        {"coulomb_constant": 1.0},
+        {"coulomb_constant": 1389.35},  # kJ A/(mol e^2)
+    ],
+)
+def test_dielectric_wrong_constants_raise(constants: dict) -> None:
+    rng = np.random.default_rng(42)
+    ref = {i: 20.0 * rng.standard_normal((2000, 3)) for i in range(6)}
+    test = {i: 1.15 * ref[i] for i in ref}
+    volumes = dict.fromkeys(ref, VOLUME)
+    good = {"kT": KT, "coulomb_constant": COULOMB}
+    kwargs = {"volume_ref": volumes, "volume_test": volumes, "margin": MARGIN}
+    assert compare_dielectric(ref, test, **kwargs, **good).verdict == "different"
+    with pytest.raises(ValueError, match=r"kT|coulomb_constant"):
+        compare_dielectric(ref, test, **kwargs, **(good | constants))
 
 
 # --- pure import (FR-8) ----------------------------------------------------

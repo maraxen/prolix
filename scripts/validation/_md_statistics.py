@@ -22,6 +22,9 @@ MIN_FRAMES_PER_G = 20
 _MIN_SERIES_FRAMES = 4
 _MAX_NET_WATER_CHARGE = 1e-4  # e
 _MAX_OH_DISTANCE = 2.0  # A
+_COULOMB_KCAL_A = 332.06371329919216  # kcal A / (mol e^2)
+_COULOMB_REL_TOL = 1e-3
+_KT_RANGE = (0.19, 2.0)  # kcal/mol, about 96 K to 1000 K
 _CONTRASTS = ("difference", "log_ratio")
 
 
@@ -435,6 +438,23 @@ def water_box_dipoles(
     return out
 
 
+def _check_physical_constants(kT: float, coulomb_constant: float) -> None:
+    """Refuse constants in the wrong units.
+
+    A kT that is too large, or a Coulomb constant that is too small, drives both engines'
+    eps towards 1 and their log ratio towards 0, which would read as ``equivalent``.
+    """
+    if not _KT_RANGE[0] <= kT <= _KT_RANGE[1]:
+        msg = f"kT must be in kcal/mol within {_KT_RANGE}, got {kT} (a temperature in K?)"
+        raise ValueError(msg)
+    if not abs(coulomb_constant / _COULOMB_KCAL_A - 1.0) <= _COULOMB_REL_TOL:
+        msg = (
+            f"coulomb_constant must be {_COULOMB_KCAL_A} kcal A/(mol e^2), "
+            f"got {coulomb_constant}"
+        )
+        raise ValueError(msg)
+
+
 def dipole_sums(M: np.ndarray, volume: np.ndarray | float) -> np.ndarray:
     """Sufficient statistics ``(..., 6) = (n, sum Mx, sum My, sum Mz, sum |M|^2, sum V)``.
 
@@ -465,6 +485,9 @@ def dielectric_from_sums(sums: np.ndarray, *, kT: float, coulomb_constant: float
     sums = np.asarray(sums, dtype=np.float64)
     if not (np.isfinite(sums).all() and np.isfinite(kT) and np.isfinite(coulomb_constant)):
         msg = "non-finite dipole sums or constants"
+        raise ValueError(msg)
+    if kT <= 0 or coulomb_constant <= 0:
+        msg = f"kT and coulomb_constant must be positive, got {kT} and {coulomb_constant}"
         raise ValueError(msg)
     n = sums[..., 0]
     mean_m = sums[..., 1:4] / n[..., None]
@@ -549,8 +572,10 @@ def compare_dielectric(
     """Paired build-level comparison of eps_0 as ``ln(eps_test / eps_ref)``.
 
     ``M_ref`` / ``M_test`` map build id to ``(T, 3)`` or ``(S, T, 3)`` dipoles in e A; each
-    volume maps build id to a scalar, ``(T,)`` or ``(S, T)`` in A^3.
+    volume maps build id to a scalar, ``(T,)`` or ``(S, T)`` in A^3. ``kT`` (kcal/mol) and
+    ``coulomb_constant`` outside their physical ranges raise ``ValueError``.
     """
+    _check_physical_constants(kT, coulomb_constant)
     ids = _paired_build_ids(M_ref, M_test, volume_ref, volume_test)
     builds = [_dipole_builds(M_ref, volume_ref, ids), _dipole_builds(M_test, volume_test, ids)]
     engines = [_dielectric_engine(b) for b in builds]

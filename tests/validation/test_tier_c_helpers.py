@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from scipy import stats
 from scipy.signal import lfilter
 
 pytest.importorskip("openmm")
@@ -13,6 +14,7 @@ pytest.importorskip("openmm")
 from scripts.validation._md_statistics import (
     dielectric_from_sums,
     dipole_sums,
+    pooled_statistical_inefficiency,
     water_box_dipoles,
 )
 from scripts.validation._release_observables_helpers import (
@@ -92,6 +94,17 @@ def test_static_dielectric_refusals(overrides: dict) -> None:
         )
 
 
+def test_static_dielectric_refuses_wrong_temperature() -> None:
+    with pytest.raises(ValueError, match="kT"):
+        compute_water_static_dielectric(
+            _positions(2, 10),
+            _spec(),
+            box_L=BOX_L,
+            build_ids=[0, 1],
+            temperature_k=300.0 * 0.0019872,  # kT passed as a temperature
+        )
+
+
 def _ar1(seed: int, shape: tuple[int, int]) -> np.ndarray:
     noise = np.random.default_rng(seed).standard_normal(shape) * np.sqrt(1.0 - 0.9**2)
     return lfilter([1.0], [1.0, -0.9], noise, axis=-1)
@@ -123,13 +136,22 @@ def _obs(seed: int, *, ligand: bool, shape: tuple[int, int] = (4, 2000)) -> dict
 
 @pytest.mark.parametrize("ligand", [False, True])
 def test_protein_comparison_reports_decorrelated_keys(ligand: bool) -> None:
-    res = compare_protein_ensembles(_obs(71, ligand=ligand), _obs(81, ligand=ligand))
+    obs_a, obs_b = _obs(71, ligand=ligand), _obs(81, ligand=ligand)
+    res = compare_protein_ensembles(obs_a, obs_b)
     names = ["ca_rmsd", "rg"] + (["lig_rmsd"] if ligand else [])
     for name in names:
         assert 10.0 < res[f"{name}_g"] < 30.0
         assert res[f"{name}_n_eff_a"] == pytest.approx(8000 / res[f"{name}_g"])
         assert res[f"{name}_n_eff_b"] == pytest.approx(8000 / res[f"{name}_g"])
-        assert 0.0 <= res[f"{name}_ks_stat_decorrelated"] <= 1.0
+        a, b = (obs[f"_{name}_pooled"].reshape(4, 2000) for obs in (obs_a, obs_b))
+        g = max(pooled_statistical_inefficiency(list(x)) for x in (a, b))
+        assert res[f"{name}_g"] == pytest.approx(g, rel=1e-12)
+        step = int(np.ceil(g))
+        thinned = stats.ks_2samp(a[:, ::step].ravel(), b[:, ::step].ravel()).statistic
+        assert res[f"{name}_ks_stat_decorrelated"] == pytest.approx(thinned, rel=1e-12)
+        # Neither no thinning nor thinning across replica boundaries gives this number.
+        for wrong_a, wrong_b in ((a.ravel(), b.ravel()), (a.ravel()[::step], b.ravel()[::step])):
+            assert abs(stats.ks_2samp(wrong_a, wrong_b).statistic - thinned) > 1e-6
     assert ("lig_rmsd_g" in res) is ligand
     assert "ca_rmsd_ks_pvalue" in res
 
@@ -141,3 +163,19 @@ def test_protein_comparison_short_run_reports_none() -> None:
     assert res["ca_rmsd_g"] is None
     assert res["rg_ks_stat_decorrelated"] is None
     assert "rg_ks_stat" in res
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf])
+@pytest.mark.parametrize("name", ["ca_rmsd", "rg", "lig_rmsd"])
+def test_protein_comparison_non_finite_is_flagged_not_raised(name: str, bad: float) -> None:
+    obs_a, obs_b = _obs(71, ligand=True), _obs(81, ligand=True)
+    obs_a[f"_{name}_pooled"][5] = bad
+    with pytest.raises(ValueError, match="non-finite"):
+        pooled_statistical_inefficiency(list(obs_a[f"_{name}_pooled"].reshape(4, 2000)))
+    res = compare_protein_ensembles(obs_a, obs_b)
+    for key in ("g", "n_eff_a", "n_eff_b", "ks_stat_decorrelated"):
+        assert res[f"{name}_{key}"] is None
+    assert res[f"{name}_nonfinite"] is True
+    for other in {"ca_rmsd", "rg", "lig_rmsd"} - {name}:
+        assert res[f"{other}_g"] > 1.0
+        assert f"{other}_nonfinite" not in res
