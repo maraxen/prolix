@@ -3,11 +3,18 @@
 Validates that the Prolix NL+switch engine matches the vendored OpenMM gold
 for a solvated protein (1vii) at the nonbonded-only energy/force level.
 No OpenMM import needed — this test reads only the precomputed gold JSON.
+
+The tests after ``test_1vii_dispersion_correction_flag_removes_only_the_tail`` are spec 261223
+FR-9: Prolix against the NumPy order-4 reference at 32^3 and 64^3, and against the OpenMM 64^3
+gold (skipped while that gold has not been generated).
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
+import os
 import sys
 from pathlib import Path
 
@@ -32,7 +39,22 @@ _SCRIPTS_EXP = Path(__file__).resolve().parents[2] / "scripts" / "experiments"
 if str(_SCRIPTS_EXP) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_EXP))
 
-from nl_omm_parity import _bundle_from_1vii_gold
+_SCRIPTS_VAL = _SCRIPTS_EXP.parent / "validation"
+if str(_SCRIPTS_VAL) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_VAL))
+
+import _parity_adapters as adapters  # noqa: E402
+import _parity_ladder as ladder  # noqa: E402
+from nl_omm_parity import _bundle_from_1vii_gold  # noqa: E402
+
+_ORACLE = Path(__file__).resolve().parents[2] / "data" / "oracles" / "openmm_8.3.1"
+log = logging.getLogger(__name__)
+
+
+@pytest.fixture(autouse=True)
+def _no_grid_override():
+    """An inherited grid override would silently change what every test here measures."""
+    assert not os.environ.get("PROLIX_PME_GRID_POINTS"), "unset PROLIX_PME_GRID_POINTS"
 
 
 @pytest.fixture(scope="module")
@@ -220,3 +242,101 @@ def test_1vii_dispersion_correction_flag_removes_only_the_tail(bundle_1vii, gold
     ))
     assert tail < -100.0, f"1vii tail should be ~-148 kcal/mol, got {tail:.2f}"
     assert diff == pytest.approx(tail, abs=1e-6)
+
+
+# --------------------------------------------------------------------------- spec 261223 FR-9
+# Limits. Force error is relative L2, RMS(diff)/RMS(ref). Decision D-15: the implementation force
+# limit has no measured basis, so it is recorded and not asserted on the first run.
+IMPL_ENERGY_KCAL = 0.2
+IMPL_FORCE_REL_REPORT_ONLY = 1e-4
+G64_ENERGY_KCAL = 0.596  # D-14
+G64_FORCE_REL = 5e-4
+G64_SOLUTE_MAX = 0.15
+
+
+def _prolix_energy_forces(bundle, grid: int):
+    """float32 production energy and forces on the CPU neighbor-list path."""
+    from prolix.api.bundle_md import energy_fn_from_bundle
+    from prolix.physics import neighbor_list as nl
+    from prolix.physics.pbc import create_periodic_space
+
+    energy_fn = energy_fn_from_bundle(
+        bundle,
+        include_nonbonded=True,
+        lj_switch_width=1.0,
+        pme_grid_points=grid,
+        use_dispersion_correction=False,
+    )
+    displacement_fn, _ = create_periodic_space(jnp.diag(bundle.box))
+    neighbor_fn = nl.make_neighbor_list_fn(
+        displacement_fn, jnp.diag(bundle.box), float(bundle.cutoff_distance),
+    )
+    nbr = neighbor_fn.update(bundle.positions, neighbor_fn.allocate(bundle.positions))
+    assert not bool(nbr.did_buffer_overflow), "Neighbor list buffer overflow detected"
+    energy, gradient = jax.value_and_grad(energy_fn)(bundle.positions, neighbor=nbr)
+    return float(energy), -np.asarray(gradient, dtype=np.float64)
+
+
+@pytest.fixture(scope="module", params=[32, 64], ids=["g32", "g64"])
+def against_reference(request, gold_1vii, bundle_1vii):
+    """(grid, Prolix (E, F), NumPy order-4 (E, F)) on the gold configuration."""
+    grid = request.param
+    inputs = adapters.inputs_from_record(gold_1vii, grid)
+    terms = adapters.run_reference(inputs, "reference4")
+    reference = (
+        sum(terms[f"E_{t}"] for t in ladder.TERMS),
+        sum(terms[f"F_{t}"] for t in ladder.TERMS),
+    )
+    return grid, _prolix_energy_forces(bundle_1vii, grid), reference
+
+
+def test_1vii_energy_matches_numpy_reference(against_reference):
+    grid, (energy, _), (ref_energy, _) = against_reference
+    assert abs(energy - ref_energy) <= IMPL_ENERGY_KCAL, f"grid {grid}: {energy - ref_energy}"
+
+
+def test_1vii_force_against_numpy_reference_is_recorded(against_reference, record_property):
+    """Report only (D-15): records the value; asserts only that it was measured."""
+    grid, (_, forces), (_, ref_forces) = against_reference
+    value = ladder.rel_l2(forces - ref_forces, ref_forces)
+    record_property(f"force_rel_l2_vs_numpy_order4_g{grid}", value)
+    log.warning("g%d force rel L2 vs NumPy order 4: %.3e (report-only limit %.0e)",
+                grid, value, IMPL_FORCE_REL_REPORT_ONLY)  # fmt: skip
+    assert np.isfinite(value)
+
+
+@pytest.fixture(scope="module")
+def against_gold_g64(gold_1vii, bundle_1vii):
+    """(gold record, Prolix (E, F), solute mask) at 64^3."""
+    path = _ORACLE / "nl_1vii_g64.json"
+    if not path.is_file():
+        pytest.skip(
+            "nl_1vii_g64.json has not been generated yet; "
+            "submit scripts/slurm/emit_nl_1vii_grid.slurm"
+        )
+    lines = dict(
+        x.split() for x in (_ORACLE / "MANIFEST").read_text().splitlines() if len(x.split()) == 2
+    )
+    assert lines.get(path.name) == hashlib.sha256(path.read_bytes()).hexdigest()
+    rec = json.loads(path.read_text())
+    inputs = adapters.inputs_from_record(gold_1vii, 64)
+    solute = adapters.atom_classes(inputs["charges"], inputs["exceptions"])["solute"]
+    return rec, _prolix_energy_forces(bundle_1vii, 64), solute
+
+
+def test_1vii_g64_energy_against_openmm(against_gold_g64):
+    rec, (energy, _), _ = against_gold_g64
+    assert abs(energy - rec["energy_kcal"]) <= G64_ENERGY_KCAL
+
+
+def test_1vii_g64_force_against_openmm(against_gold_g64):
+    rec, (_, forces), _ = against_gold_g64
+    gold = np.asarray(rec["forces_kcal_mol_A"])
+    assert ladder.rel_l2(forces - gold, gold) <= G64_FORCE_REL
+
+
+def test_1vii_g64_solute_force_against_openmm(against_gold_g64):
+    rec, (_, forces), solute = against_gold_g64
+    gold = np.asarray(rec["forces_kcal_mol_A"])
+    assert ladder.rel_l2((forces - gold)[solute], gold[solute]) <= G64_FORCE_REL
+    assert float(np.abs((forces - gold)[solute]).max()) <= G64_SOLUTE_MAX
