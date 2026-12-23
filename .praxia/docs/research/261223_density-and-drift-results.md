@@ -28,3 +28,13 @@ Drift in kcal/(mol ns dof), 5 ps, one trajectory per cell (no uncertainty estima
 - Arm E force relative L2 against float64: 4.38e-06 (scout bug threshold 1e-3). No force bug.
 - Consistent with, not proof of, the water-constraint cause (arm A, campaign 7507be9e: -0.0995 at 1 fs).
 - git_sha is unknown in both arm files.
+
+## Blind step-back, drift campaign (rev_1cf3d8795fca): HOLD, level 2, composite 3.15
+
+Scores 4/3/3/4, risk and confound 2. Report: `.praxia/subagent_outputs/dsp_9db9d2613422e9c3.1.md` (main checkout).
+
+- The ratios support only that most of the drift at 1 fs depends on the timestep, not an order or a cause: one seed, no error bars, no saved energy series. The sidecar's dt^2 wording would mean a ratio of 0.25.
+- Unexplained: drift at 0.5 fs (-0.006, -0.012) is 6 to 12 times the 0.001 gate; a 2.45 kcal/mol Morton vs float64 energy offset; source commit unknown.
+- The 32-water run 2703b563 implicates the Horn fit; DHFR is untested.
+- Record discrepancy: commit 798b018 (2026-12-22 08:15 local) indicates no arm D result existed, but run 81d52f10 (arm dt) completed at 11:12 UTC that day (03:12 local). The thresholds (commit 34ca558, 2026-12-21) predate the run.
+- Proposed next run: DHFR, Horn against reference SHAKE, dt 1.0 and 0.5 fs, paired seeds, saved energies, OpenMM reference.
