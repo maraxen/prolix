@@ -1,0 +1,30 @@
+[experiment]
+hypothesis = """
+The protocol of spec 261223 FR-3 yields 20 frames of solvated 1vii whose stored particle
+parameters and exceptions rebuild the source system's nonbonded energy within 0.01 kcal/mol on
+every frame (OpenMM Reference, double).
+"""
+claim_discriminates = ["H_readback_ok", "H_readback_garbage"]
+claim_isolates = ["C_frame_artifact"]
+
+# Written before any run. 100 ps discard and 10 ps spacing are judgement values.
+# Resume: each frame is written with a stamp (protocol + script + force field + gold sha256, and
+# artifact sha256); a rerun reuses matching frames and records how many. Resume never changes the
+# outcomes below. Wall time unmeasured (200 ps + 100 ps of 7.5k atoms on one GPU); job limit 2 h.
+
+[outcomes.pass]
+condition = "COALESCE(run_complete = 1 AND n_frames = 20 AND rebuild_max_abs_kcal <= 0.01, FALSE)"
+decision = "Commit nl_1vii_frames.npz with its MANIFEST line."
+reasoning = "All 20 frames exist and the stored arrays reproduce the source system."
+is_residual = false
+
+[outcomes.fail]
+condition = "NOT COALESCE(run_complete = 1 AND n_frames = 20 AND rebuild_max_abs_kcal <= 0.01, FALSE)"
+decision = "No frame set. The ladder then records every frame row not measured, which is fail."
+reasoning = "Residual: failed rebuild check or a partial run."
+is_residual = true
+
+[result_schema]
+run_complete = "int"
+n_frames = "int"
+rebuild_max_abs_kcal = "float"
