@@ -289,3 +289,25 @@ No full text read; no published eps equivalence tolerance; no same-protocol tabl
 - implemented_by: ["scripts/validation/_tier_d_ood_regimes.py"]
 - status: active
 - tags: ["tier-d"]
+
+### D-21: custom-gradient limit is 1e-5 relative L2, gating
+- id: D-21
+- date: 2026-12-23
+- decision: The Tier D custom_vjp check (direct-space gradient against an f64 central difference) gates at 1e-5 relative L2, registered before its first run.
+- owner_quote: 1e-5, gating (Recommended)
+- source: AskUserQuestion, 2026-12-23
+- premises: ["Spec 3.4 states no limit", "No value had been measured"]
+- implemented_by: ["scripts/validation/_tier_d_ood_regimes.py"]
+- status: active
+- tags: ["tier-d"]
+
+### D-22: the custom-gradient host pass counts
+- id: D-22
+- date: 2026-12-23
+- decision: Extends D-19. The custom_vjp check is added to the host-only list, so its host pass counts and the result lists it as host-only.
+- owner_quote: Yes, add it (Recommended)
+- source: AskUserQuestion, 2026-12-23
+- premises: ["The check can only run on the host path"]
+- implemented_by: ["scripts/validation/validate_tier_d_ood.py"]
+- status: active
+- tags: ["tier-d"]
