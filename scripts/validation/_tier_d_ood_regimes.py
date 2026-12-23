@@ -107,7 +107,7 @@ class Probe:
             return {**runner, **{k: counted(k, runner[k]) for k in self.calls}}
 
         ctx._ensure_morton_runner = ensure
-        if not patch_ffi:  # a side measurement must not add to the regime's FFI count
+        if not patch_ffi:  # this probe installs no FFI counter of its own
             return ctx
         ffi = pallas_tile_pairs.ffi_nonbonded_tile_pairs_fwd
 
@@ -484,7 +484,9 @@ def regime_triclinic(work: Path, args: Any) -> tuple[Probe, list, dict]:
     checks = parity_checks(ctx, ref, pos, probe)
     ctx.step(5 if args.cpu_smoke else 100)
     checks.append(finite_after_stepping(ctx, "finite_state_after_steps"))
+    ffi_calls = probe.ffi_calls  # the main wrapper also sees the side context's traces
     metrics = {"report_only_fine_c_grid": _fine_c_grid(work, args, system, pos)}
+    probe.ffi_calls = ffi_calls
     return probe, checks, {"system": f"tip3p_rhombic_dodecahedron_{edge}nm", "metrics": metrics}
 
 
@@ -694,7 +696,8 @@ def regime_resume(work: Path, args: Any) -> tuple[Probe, list, dict]:
 
     same_list = [reevaluate(False) for _ in range(RESUME_NOISE_REPEATS)]
     rebuilt = [reevaluate(True) for _ in range(RESUME_NOISE_REPEATS)]
-    resume_limit = resume_force_limit(same_list + rebuilt)
+    rms_force = float(np.sqrt(np.mean(snap["f"] ** 2)))  # per component, like rmse()
+    resume_limit = resume_force_limit(same_list + rebuilt, rms_force)
 
     # Route 1, as spec 3.4 words it: setPositions / setVelocities / getState.
     ctx.setPositions(snap["pos"] * unit.nanometer)
@@ -732,7 +735,7 @@ def regime_resume(work: Path, args: Any) -> tuple[Probe, list, dict]:
         "repeat_eval_force_rmse_same_list": same_list,
         "repeat_eval_force_rmse_rebuilt_list": rebuilt,
         "resume_force_rmse_limit": resume_limit,
-        "rms_force_kj_mol_nm": float(np.sqrt(np.mean(uninterrupted["f"] ** 2))),
+        "rms_force_kj_mol_nm": rms_force,
     }
     return probe, checks, {"system": f"tip3p_{edge}nm", "metrics": metrics}
 

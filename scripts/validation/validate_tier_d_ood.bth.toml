@@ -13,15 +13,16 @@ box by owner decision D-08 (set before any regime was executed; it replaces the 
 and softcore windows by D-09. Spec-stated tolerances used: CMAP |dE| < 1e-4 kcal/mol; restraint E/F
 relative < 1e-6; dU/dlambda vs f64 finite difference < 1e-5 relative; zero post-warmup compiles.
 
-Resume force RMSE (D-16, replaces == 0.0), for both restore routes: <= 3 x the largest force RMSE of
+Resume force RMSE (D-16, replaces == 0.0), for both restore routes: <= the smaller of 1e-6 x the
+per-component RMS force of the restored state (D-20) and 3 x the largest force RMSE of
 10 re-evaluations of one state with no restore, against the forces the stepping tile list gave:
 5 on that list and 5 with the list rebuilt from the same positions. The rebuild is included because
 both restore routes rebuild it (the harness sets ProlixContext's private dirty flags). Why 3: each
 RMSE averages thousands of components, the two judged values are single draws, and the floor is
 measured on a later state (after the uninterrupted run, which it therefore cannot disturb) than the
-restored one. A spread of exactly 0 demands exact equality. The limit is self-referential: a rebuild
-defect that raises the floor would loosen it, so both spreads, the limit and the RMS force are in
-the row metrics.
+restored one. A spread of exactly 0 demands exact equality. The floor is self-referential (a rebuild
+defect would raise it), which is what the D-20 ceiling bounds. Both spreads, the limit and the RMS
+force are in the row metrics.
 
 Registered unchanged from .praxia/docs/research/261222_tier-d-tolerance-proposal.md by owner decision
 D-09 (.praxia/docs/decisions/2026-12-22_tier-c-gates-decisions.md): the step-0 E/F above; NPT virial
@@ -32,13 +33,17 @@ with a recalled compressibility; spending the whole density budget is judgement.
 number, and that CPU host-path values of 5.1e-4 to 5.4e-4, above the 5e-4 force limit, had been seen
 at approval.
 
-Never gating, counted separately and with no effect on pass or fail: the TIP4P-Ew 1000-step final
-potential energy comparison (report-only, no defensible limit), custom_vjp parity (declared
-unmeasured; limit 1e-5 registered and applied if a value is ever produced), and the triclinic
-fine-c-grid discriminator (D-18, in the triclinic row metrics). Every other null blocks pass.
+Report-only, never gating while finite: the TIP4P-Ew 1000-step final potential energy comparison (no
+defensible limit) and the triclinic fine-c-grid discriminator (D-18, in the triclinic row metrics).
 
-Host-path results (CMAP group query, restraint group queries, softcore dU/dlambda) count the same
-whether they pass or fail. They say nothing about the fast kernels; n_checks_host_path counts them.
+custom_vjp parity (spec 3.4, limit 1e-5) is NOT measured by this harness. Its value is null and
+blocks pass, so outcome "pass" cannot be reached until the measurement exists. fail can be reached.
+
+D-19: host-path passes count only for checks with no fast-path form (CMAP group query, restraint
+group queries, softcore dU/dlambda); they say nothing about the fast kernels and are listed in
+host_only_checks. Main energy and force parity must be on the fast path, else it is unmeasured; a
+failure counts on either path.
+
 Checks labelled scope=blowup_only (finite state, finite NPT means) or scope=sanity_guard (NVT volume
 after resume) still gate but show little.
 
@@ -61,7 +66,7 @@ novel = true
 
 [outcomes.pass]
 condition = "cpu_smoke = false AND openmm_platform = 'CUDA' AND git_sha != 'unknown' AND git_dirty = false AND n_regimes = 8 AND manifest_complete = true AND controls_held = true AND all_finite = true AND n_stand_in = 0 AND tier_d_pass = true"
-decision = "All 8 regimes behave as expected (spec 3.4, D-18), within every gating tolerance (spec, D-08, D-09, D-16)."
+decision = "All 8 regimes behave as expected (spec 3.4, D-18), within every gating tolerance (spec, D-08, D-09, D-16, D-20). Excludes the report-only final PE comparison; host_only_checks were not on the fast path (D-19)."
 reasoning = "Complete manifest on GPU, live and synthetic controls held, every gating check passed."
 is_residual = false
 
@@ -104,8 +109,8 @@ n_checks = "int"
 n_checks_failed = "int"
 n_checks_unmeasured = "int"
 n_checks_report_only = "int"
-n_checks_declared_unmeasured = "int"
 n_checks_host_path = "int"
+host_only_checks = "str"
 n_expectation_unmet = "int"
 n_stand_in = "int"
 all_finite = "bool"

@@ -53,6 +53,11 @@ RESUME_VOLUME_ABS_LIMIT_NM3 = 0.0  # "=="
 # re-evaluated with no restore. See the sidecar for the reason.
 RESUME_FORCE_NOISE_MULTIPLE = 3.0
 RESUME_NOISE_REPEATS = 5  # per kind: same tile list, and tile list rebuilt
+RESUME_FORCE_REL_CEILING = 1e-6  # D-20: the limit never exceeds this fraction of the RMS force
+# D-19: a host-path pass counts only for checks with no fast-path form (CMAP and restraint group
+# queries, dU/dlambda). Main energy and force parity must come from the fast path.
+HOST_ONLY_SUFFIXES = ("_group_query", "_rel_err_vs_f64_fd")
+MAIN_PARITY_SUFFIXES = ("energy_rel_err", "force_rel_l2")
 # Paths whose changes make a live checkout dirty. Run outputs and .bth/log are not code.
 CODE_PATHS = ("src", "scripts", "data", "pyproject.toml", "uv.lock")
 # check name -> (op, constant) that its check() call in the regimes file must use.
@@ -71,8 +76,6 @@ REGISTERED_CHECKS = {
 }
 # Recorded, never gates: no defensible limit exists (one frame from each of two stochastic runs).
 REPORT_ONLY_CHECKS = ("final_pe_rel_diff_vs_openmm",)
-# Not measured by this harness. Does not gate while its value is None; any other null blocks pass.
-DECLARED_UNMEASURED_CHECKS = ("custom_vjp_grad_rel_err",)
 
 # The 8 regimes of spec 3.4. ``expected_status`` is what the spec states; None where it states none.
 REGIMES: dict[str, dict[str, Any]] = {
@@ -157,17 +160,23 @@ def evaluate_check(check: dict[str, Any]) -> bool | None:
 
 
 def is_gating(check: dict[str, Any]) -> bool:
-    """False only for the named report-only and declared-unmeasured checks."""
-    if check.get("name") in REPORT_ONLY_CHECKS:
-        return False
-    return not (check.get("name") in DECLARED_UNMEASURED_CHECKS and check.get("value") is None)
+    """False only for a finite value of a named report-only check."""
+    return check.get("name") not in REPORT_ONLY_CHECKS or bool(check.get("non_finite"))
 
 
-def resume_force_limit(noise_rmse: list[float]) -> float | None:
-    """D-16 limit from the repeat-evaluation spread; None (unmeasured) if it was not measured."""
-    if not noise_rmse or not all(math.isfinite(v) for v in noise_rmse):
+def host_pass_uncredited(check: dict[str, Any]) -> bool:
+    """D-19: True if a pass of this check does not count because of the path it was measured on."""
+    name = str(check.get("name"))
+    if name.endswith(MAIN_PARITY_SUFFIXES):
+        return check.get("path") != "fast"
+    return check.get("path") == "host" and not name.endswith(HOST_ONLY_SUFFIXES)
+
+
+def resume_force_limit(noise_rmse: list[float], rms_force: float) -> float | None:
+    """D-16 limit from the repeat-evaluation spread, capped by D-20; None if either is unmeasured."""
+    if not noise_rmse or not all(math.isfinite(v) for v in (*noise_rmse, rms_force)):
         return None
-    return RESUME_FORCE_NOISE_MULTIPLE * max(noise_rmse)
+    return min(RESUME_FORCE_NOISE_MULTIPLE * max(noise_rmse), RESUME_FORCE_REL_CEILING * rms_force)
 
 
 def combine(results: list[bool | None]) -> bool | None:
@@ -198,9 +207,12 @@ def build_row(regime: str, obs: dict[str, Any]) -> dict[str, Any]:
     cls = classify(obs)
     checks = copy.deepcopy(obs.get("checks", []))
     for c in checks:
-        # Host-path results count the same whether they pass or fail; "path" records which it was.
         c["gating"] = is_gating(c)
         c["pass"] = evaluate_check(c) if c["gating"] else None
+        # A failure counts on either path; a pass on the wrong path is left unmeasured (D-19).
+        if c["pass"] is True and host_pass_uncredited(c):
+            c["pass"] = None
+            c["note"] = "not measured on the fast path"
     completed = cls["status"] in ("activated", "declared_fallback", "silent_fallback")
 
     def group(kind: str) -> bool | None:
@@ -289,10 +301,13 @@ def build_manifest(
         "n_checks_failed": n_failed,
         "n_checks_unmeasured": n_unmeasured,
         "n_checks_report_only": sum(c.get("name") in REPORT_ONLY_CHECKS for c in recorded),
-        "n_checks_declared_unmeasured": sum(
-            not c["gating"] and c.get("name") in DECLARED_UNMEASURED_CHECKS for c in recorded
-        ),
         "n_checks_host_path": sum(c.get("path") == "host" for c in checks),
+        "host_only_checks": ",".join(
+            f"{regime}:{c['name']}"
+            for regime, r in full.items()
+            for c in r["checks"]
+            if c.get("path") == "host"
+        ),
         "n_expectation_unmet": n_unexpected,
         "n_stand_in": n_stand_in,
         "all_finite": all(r["all_finite"] for r in full.values()),
@@ -383,17 +398,27 @@ def synthetic_controls() -> dict[str, bool]:
         "below_d08_limit_passes": evaluate_check({**ok_check, "value": 4.41e-4}) is True,
         "above_d08_limit_fails": evaluate_check({**ok_check, "value": 6e-4}) is False,
         "no_checks_is_null": build_row("cmap", good)["step0_parity_pass"] is None,
-        "host_pass_counts": build_row("cmap", {**good, "checks": [{**ok_check, "path": "host"}]})[
-            "step0_parity_pass"
-        ]
-        is True,
-        "host_fail_counts": build_row(
-            "cmap", {**good, "checks": [{**ok_check, "path": "host", "value": 1e-3}]}
-        )["step0_parity_pass"]
-        is False,
-        "resume_limit_is_three_times_max": resume_force_limit([1e-4, 2e-4]) == 3.0 * 2e-4,
-        "resume_limit_unmeasured": resume_force_limit([]) is None
-        and resume_force_limit([float("nan")]) is None,
+        **{
+            label: build_row("cmap", {**good, "checks": [{**ok_check, **change}]})[
+                "step0_parity_pass"
+            ]
+            is want
+            for label, change, want in (
+                ("host_only_pass_counts", {"name": "x_group_query", "path": "host"}, True),
+                ("dudl_host_pass_counts", {"name": "x_rel_err_vs_f64_fd", "path": "host"}, True),
+                ("main_fast_pass_counts", {"name": "force_rel_l2", "path": "fast"}, True),
+                ("main_host_pass_uncredited", {"name": "force_rel_l2", "path": "host"}, None),
+                ("window_host_pass_uncredited", {"name": "lam0.5_energy_rel_err", "path": "host"}, None),
+                ("main_no_path_uncredited", {"name": "energy_rel_err"}, None),
+                ("main_host_fail_counts", {"name": "force_rel_l2", "path": "host", "value": 1.0}, False),
+                ("other_host_pass_uncredited", {"name": "other", "path": "host"}, None),
+            )
+        },
+        "resume_limit_is_three_times_max": resume_force_limit([1e-4, 2e-4], 1000.0) == 3.0 * 2e-4,
+        "resume_limit_capped": resume_force_limit([1e-2], 1000.0) == 1e-6 * 1000.0,
+        "resume_limit_unmeasured": resume_force_limit([], 1000.0) is None
+        and resume_force_limit([float("nan")], 1000.0) is None
+        and resume_force_limit([1e-4], float("nan")) is None,
         "error_row_never_passes": build_row(
             "cmap", {"error": "boom", "checks": [ok_check]}
         )["step0_parity_pass"]
@@ -478,7 +503,9 @@ def synthetic_controls() -> dict[str, bool]:
     ]
     for label, extra in (
         ("unexpected_null", {**ok_check, "value": None}),
+        ("unmeasured_vjp", {**ok_check, "name": "custom_vjp_grad_rel_err", "value": None}),
         ("measured_vjp_over_limit", {**ok_check, "name": "custom_vjp_grad_rel_err", "value": 1.0}),
+        ("nan_report_only", {**ok_check, "name": REPORT_ONLY_CHECKS[0], "non_finite": True}),
     ):
         cases[f"{label}_blocks_pass"] = not manifest({"restraints": {"checks": [extra]}})[
             "tier_d_pass"
@@ -580,11 +607,11 @@ def sidecar_reachability_controls() -> dict[str, bool]:
 
     def doc(change: dict[str, Any] | None = None, **meta_change: Any) -> dict[str, Any]:
         rows = {}
+        # 0.0 for custom_vjp stands for a future measurement; the harness emits None today.
         for regime, specific in _FIXTURE_CHECKS.items():
             checks = []
             for name, kind, path in (*_COMMON_CHECKS, *specific):
-                value = None if name in DECLARED_UNMEASURED_CHECKS else 0.0
-                value = (change or {}).get(name, value)
+                value = (change or {}).get(name, 0.0)
                 checks.append(
                     {"name": name, "kind": kind, "path": path, "value": value, "op": "<=",
                      "threshold": None if name in REPORT_ONLY_CHECKS else 1.0}  # fmt: skip
@@ -605,7 +632,11 @@ def sidecar_reachability_controls() -> dict[str, bool]:
         "fixture_names_match_regimes_file": bool(emitted)
         and all(any(f.endswith(tail) for f in fixture) for tail in emitted)
         and all(any(f.endswith(tail) for tail in emitted) for f in fixture),
-        "outcome_pass_reachable": outcome_of(sidecar, doc()) == "pass",
+        "outcome_pass_reachable_once_vjp_is_measured": outcome_of(sidecar, doc()) == "pass",
+        "outcome_unmeasured_vjp_cannot_pass": outcome_of(
+            sidecar, doc({"custom_vjp_grad_rel_err": None})
+        )
+        == "invalid_or_incomplete",
         "outcome_fail_reachable": outcome_of(sidecar, doc(host_fail)) == "fail",
         "outcome_unknown_sha_is_residual": all(
             outcome_of(sidecar, doc(c, git_sha="unknown")) == "invalid_or_incomplete"

@@ -94,7 +94,7 @@ Every release candidate MUST execute the 8-regime OOD suite and emit `fast_path_
 5. **Positional / Flat-Bottom Restraints** (`restraint_k_kcal_mol_a2=10.0`): Fast paths remain active (`fast_path_active=true`), restraint E/F `< 1e-6` rel.
 6. **Large Box `> 113 Å`** (`> 120 Å` solvated / `Cellulose_408k`): 30-bit spatial sort + Morton tile-pairs active (`fast_path_active=true`), zero spatial-hash overflow, E/F `< 1e-4` rel.
 7. **Alchemical Softcore ($\lambda \neq 1$)** (`ParticleParameterOffset`): Multi-$\lambda$ execution, analytical `dU/dlambda` vs `f64` FD `< 1e-5` rel.
-8. **Checkpoint & State Resume**: `ProlixContext.step(100)` -> `setPositions` / `setVelocities` / `getState` -> `step(100)`, asserting `state_resume_force_rmse == 0.0`, zero post-warmup recompilations, **and 100-step post-resume $(E, T, V)$ trajectory continuity** (`PB-08`).
+8. **Checkpoint & State Resume**: `ProlixContext.step(100)` -> `setPositions` / `setVelocities` / `getState` -> `step(100)`, asserting `state_resume_force_rmse` within the measured noise floor capped at `1e-6` of RMS force (decisions D-16, D-20), zero post-warmup recompilations, **and 100-step post-resume $(E, T, V)$ trajectory continuity** (`PB-08`).
 
 ---
 
