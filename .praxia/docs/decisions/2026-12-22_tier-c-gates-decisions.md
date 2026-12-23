@@ -267,3 +267,25 @@ No full text read; no published eps equivalence tolerance; no same-protocol tabl
 - implemented_by: ["scripts/validation/validate_tier_d_ood.py"]
 - status: active
 - tags: ["tier-d"]
+
+### D-19: host-path passes count only for checks with no fast-path form
+- id: D-19
+- date: 2026-12-23
+- decision: In Tier D, host-path passes count toward the outcome only for checks that have no fast-path form (CMAP, restraint groups, dU/dlambda). Main energy and force parity must come from the fast path. The result lists which checks were host-only.
+- owner_quote: Only those checks (Recommended)
+- source: AskUserQuestion, 2026-12-23
+- premises: ["Those checks cannot run on the fast path today"]
+- implemented_by: ["scripts/validation/validate_tier_d_ood.py"]
+- status: active
+- tags: ["tier-d"]
+
+### D-20: fixed ceiling on the resume force limit
+- id: D-20
+- date: 2026-12-23
+- decision: The D-16 noise-floor limit is capped at 1e-6 of the RMS force.
+- owner_quote: 1e-6 of RMS force (Recommended)
+- source: AskUserQuestion, 2026-12-23
+- premises: ["Observed resume error about 2e-7 of RMS force", "A tile-rebuild defect would raise floor and measurement together"]
+- implemented_by: ["scripts/validation/_tier_d_ood_regimes.py"]
+- status: active
+- tags: ["tier-d"]
