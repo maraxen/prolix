@@ -24,3 +24,11 @@ force error; whether -0.29 at 64^3 is within tolerance (it exceeds 0.1).
 
 Next probe: Prolix against OpenMM at matched spline order and grid. It needs Prolix to support the
 order OpenMM uses, which is unchecked.
+
+## Blind step-back review (`rev_d3c5d1820aac`)
+
+PIVOT (scores 4/4/3/4/3). "localized" is supported; the cause is not. Open explanations: (a) spline order 4
+against 5 (OpenMM's order is inferred from upstream source, not recorded in the run); (b) a Prolix
+spread/deconvolution defect; (c) a constant offset up to about 0.29. Caveats: dirty tree at run time, campaign
+created after the run, the JSON is not hash-verified against the catalog, and the JSON records float64
+positions where the sidecar says float32. Next: exact Ewald k-sum plus SPME at orders 4 and 5 on the gold arrays.
