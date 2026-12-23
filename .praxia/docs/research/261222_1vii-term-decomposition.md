@@ -1,0 +1,26 @@
+# 1vii neighbor-list residual: per-term decomposition against OpenMM
+
+Run `29d1497c` (job 34166883, CPU, jax 0.10.2, OpenMM 8.3.1 Reference), sidecar
+`scripts/experiments/nl_1vii_term_decomp.bth.toml`, registered outcome **localized**. All controls held.
+The remote checkout had no git metadata (`git_sha` "unknown"); the code was pushed from branch
+`exp/261222-1vii-term-decomp` at 4982122.
+
+| Term | Prolix - OpenMM (kcal/mol) |
+|---|---|
+| Total (production path) | -8.649 |
+| Reciprocal | -8.599 |
+| LJ direct | -0.052 (float64: -2e-11) |
+| Coulomb direct | +0.002 (float64: +2e-9) |
+| 1-4 exceptions | +0.00004 |
+
+Reciprocal carries 99.4% of the summed absolute differences. This is **not parity**: the strict xfail stays.
+
+Diagnostics (they gate nothing): with both engines at a 64^3 grid the reciprocal difference is
+-0.286 kcal/mol, against -8.599 at the gold's 32^3 grid. Prolix uses spline order 4. The sidecar notes
+this does not by itself separate discretisation settings from a defect.
+
+Not established: that OpenMM's spline order explains the rest (OpenMM's order was not read in this run);
+force error; whether -0.29 at 64^3 is within tolerance (it exceeds 0.1).
+
+Next probe: Prolix against OpenMM at matched spline order and grid. It needs Prolix to support the
+order OpenMM uses, which is unchecked.
