@@ -344,3 +344,36 @@ No full text read; no published eps equivalence tolerance; no same-protocol tabl
 - implemented_by: []
 - status: active
 - tags: ["4071"]
+
+### D-26: DHFR drift limits
+- id: D-26
+- date: 2026-12-23
+- decision: DHFR NVE drift run uses a pass band of 0.001 kcal/(mol ns dof), at most 32 seeds, and a force-error gate of 1e-3.
+- owner_quote: Accept all three (Recommended)
+- source: AskUserQuestion, 2026-12-23
+- premises: ["The 0.001 band comes from a gate that assumed smooth force switching, which this run lacks"]
+- implemented_by: [".praxia/docs/specs/261223_dhfr-nve-drift.md"]
+- status: active
+- tags: ["4071", "threshold"]
+
+### D-27: the water comparison governs the default
+- id: D-27
+- date: 2026-12-23
+- decision: If the water comparison and the DHFR run disagree, the water comparison's verdict governs; DHFR is reported beside it. Changing the default still needs owner approval (D-13).
+- owner_quote: Water run governs (Recommended)
+- source: AskUserQuestion, 2026-12-23
+- premises: ["The water comparison uses a 0.005 band, DHFR a 0.001 band"]
+- implemented_by: [".praxia/docs/specs/261223_dhfr-nve-drift.md"]
+- status: active
+- tags: ["4071"]
+
+### D-28: DHFR launches after a clean water run
+- id: D-28
+- date: 2026-12-23
+- decision: Launch DHFR only after the water comparison has finished cleanly, OpenMM reference cells first.
+- owner_quote: After a clean water run (Recommended)
+- source: AskUserQuestion, 2026-12-23
+- premises: ["The sidecar must be committed before anyone opens the water run's drift outputs"]
+- implemented_by: []
+- status: active
+- tags: ["4071"]
