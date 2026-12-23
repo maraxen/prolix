@@ -582,6 +582,31 @@ def test_from_openmm_systems_honours_config_solver(use_pallas, case):
     _assert_option_reached(run)
 
 
+@pytest.mark.parametrize("form", ["bare_nm", "quantity_nm", "quantity_angstrom"])
+def test_from_openmm_systems_reads_bare_positions_as_nm(form):
+    """First-seen and repeated Systems both place the same coordinates, in Angstrom.
+
+    Bare nm arrays were once read as Angstrom for the first-seen System only, giving 0.096 A
+    O-H reference bonds that ``reference_shake`` cannot solve (Horn ignores the reference).
+    """
+    openmm = pytest.importorskip("openmm")
+    from prolix.api.ensemble_plan import EnsemblePlan
+
+    unit = openmm.unit
+    _, system, pos = _openmm_waters()
+    given = {
+        "bare_nm": pos,
+        "quantity_nm": pos * unit.nanometer,
+        "quantity_angstrom": 10.0 * pos * unit.angstrom,
+    }[form]
+    plan = EnsemblePlan.from_openmm_systems([system, system], [given, given])
+
+    for bundle in plan.bundles:
+        got = np.asarray(bundle.positions)[: len(pos)]
+        np.testing.assert_allclose(got, 10.0 * pos, rtol=0, atol=1e-5)
+        assert np.linalg.norm(got[1] - got[0]) == pytest.approx(ROH, abs=1e-5)
+
+
 def test_from_openmm_systems_rejects_conflicting_knob_surface():
     """A SHAKE config with a Horn knob surface is an error, not a silent Horn run."""
     from prolix.api.ensemble_plan import EnsemblePlan
