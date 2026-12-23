@@ -234,12 +234,12 @@ Queries:
 
 | ID | Question | Alternatives | Status | Decision |
 |----|----------|--------------|--------|----------|
-| OQ1 | Is 0.596 kcal/mol at 300 K the thermal noise meant? D-12 records it as the agent's reading | kT total (drafted); another unit; dE spread only | Open | |
+| OQ1 | Is 0.596 kcal/mol at 300 K the thermal noise meant? D-12 records it as the agent's reading | kT total (drafted); another unit; dE spread only | Resolved | D-14: kT at 300 K (0.596 kcal/mol) on the total nonbonded energy at 64^3 |
 | OQ2 | How should the energy limit scale beyond 1vii? | fixed kT; dE spread only; per atom | Open | |
 | OQ3 | Should quantile rows be gated? | report only (drafted); ratio to O - X; values from a calibration system | Open | |
 | OQ4 | If order-4 forces fail 5e-4, which fix? Other systems gave 5.1e-4 to 5.4e-4 | finer grid; order 5 from `lj_pme.py` splines (cost unmeasured); a looser limit registered before a new run | Open | |
 | OQ5 | Should 1vii get trajectory observables? | frames only (drafted); add 1vii to Tier C | Open | |
-| OQ6 | Accept the judgement limits (SD bound 0.5 kT, all-atom max 0.30, implementation force 1e-4 and 1e-6, direct float64 1e-4, ceiling 1.1 times)? | accept; revise before the sidecar | Open | |
+| OQ6 | Accept the judgement limits (SD bound 0.5 kT, all-atom max 0.30, implementation force 1e-4 and 1e-6, direct float64 1e-4, ceiling 1.1 times)? | accept; revise before the sidecar | Resolved | D-15: limits with no measured basis are report-only at first; gates are set later from measured values |
 
 ## Deferred (with triggers)
 
