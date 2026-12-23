@@ -239,7 +239,7 @@ Wave 3 runs strictly **after** Wave 2 locks the `#4018` + `#4021` + `baoab_fltfl
 2. **Confirmatory Multi-ns Physics Battery (`W3-TIER-B-NVE`, `W3-TIER-C-MULTINS`, `W3-TIER-D-OOD`)**:
    - **Tier B (`prolix-tier-ab-nve-fltflt`)**: `>= 100 ps` (`100k x 1 fs`, `50k x 2 fs`) NVE on `DHFR_24k` across `single`, `mixed/fltflt`, `mixed/f64` vs OpenMM `CUDA mixed` (`|dE/dt| <= 0.001 kcal/(mol*ns*dof)`, `etot_to_pe_std_ratio <= 0.02`, `|drift(fltflt) - drift(f64)| <= 0.0005`).
    - **Tier C (`prolix-tier-c-multi-ns`)**: Implement `tau_int`/`N_eff` subsampling + 95% block-bootstrap CIs (`_release_observables_helpers.py`) and `compute_water_static_dielectric` whole-water MIC unwrapping + `C-8` negative control; run `TIP3P` (`>= 5 ns`, `rho`, `g_OO`, `D`, `kappa_T`, `eps_0`), `ACE-ALA-NME` (`>= 5 ns`, `B=16`, JS `<= 0.02`, `|ΔF| <= 0.3`), and `DHFR_PME` / `Holo_DHFR` (`>= 1 ns`) calibrated against `OMM-A vs OMM-B` & `Prolix-A vs Prolix-B` (`C+1`).
-   - **Tier D (`prolix-tier-d-ood`)**: Run the 8-regime OOD fast-path activation suite (`NPT`, triclinic, `TIP4P-Ew` verifying `m_M == 0` COM zero-NaN, CMAP `first_is_psi=False`, restraints, `>113 Å` box, softcore $\lambda \neq 1$, checkpoint/state resume `0.0` RMSE + 100-step continuity), emitting `fast_path_activation_manifest`.
+   - **Tier D (`prolix-tier-d-ood`)**: Run the 8-regime OOD fast-path activation suite (`NPT`, triclinic fast path (D-18), `TIP4P-Ew` verifying `m_M == 0` COM zero-NaN, CMAP `first_is_psi=False`, restraints, `>113 Å` box, softcore $\lambda \neq 1$, checkpoint/state resume force RMSE within the measured noise floor (D-16) + 100-step continuity), emitting `fast_path_activation_manifest`.
 
 ---
 
@@ -868,7 +868,7 @@ items:
     depends_on: ["W3-TIER-B-NVE", "EXIST-832", "EXIST-567"]
     spec_ref: "Spec 1 §3.4 (PB-08)"
     acceptance_criteria:
-      - "Verify all 8 OOD regimes: NPT barostat, triclinic fallback, TIP4P-Ew (asserting zero NaN in COM removal for m_M==0), CHARMM CMAP (first_is_psi=False), positional/flat-bottom restraints, >113 A box, softcore lambda!=1, and checkpoint resume (0.0 force RMSE + 100-step continuity)."
+      - "Verify all 8 OOD regimes: NPT barostat, triclinic fast path (D-18), TIP4P-Ew (asserting zero NaN in COM removal for m_M==0), CHARMM CMAP (first_is_psi=False), positional/flat-bottom restraints, >113 A box, softcore lambda!=1, and checkpoint resume (force RMSE within the measured noise floor, D-16 + 100-step continuity)."
       - "Emit complete fast_path_activation_manifest under --mode confirmatory."
     bathos_campaign_or_sidecar: "prolix-tier-d-ood (validate_tier_d_ood.bth.toml)"
     publication_deliverable: "OOD fast-path activation table & negative-control proof"
