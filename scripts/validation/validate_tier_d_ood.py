@@ -25,6 +25,7 @@ import sqlite3
 import subprocess
 import sys
 import tomllib
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -45,7 +46,14 @@ STEP0_EF_REL_LIMIT = 5e-4
 # Limits the spec does not state, registered unchanged from
 # .praxia/docs/research/261222_tier-d-tolerance-proposal.md (decision D-09). All are "<" except volume.
 VIRIAL_PRESSURE_ABS_LIMIT_BAR = 88.0
-CUSTOM_VJP_REL_LIMIT = 1e-5  # the harness does not measure this quantity yet
+CUSTOM_VJP_REL_LIMIT = 1e-5  # relative L2 against an f64 central difference (D-09, spec control C+2)
+# Central-difference step (spec control C+2; its test works in Angstrom) and a second, report-only
+# step that shows convergence. Waters with a pair within VJP_CUTOFF_MARGIN_NM of the unswitched cutoff
+# are not sampled: a crossing inside the stencil would put a jump into the difference.
+VJP_FD_STEP_NM = 1e-6
+VJP_FD_STEP_CHECK_NM = 1e-5
+VJP_CUTOFF_MARGIN_NM = 5e-5
+VJP_N_WATERS = 4
 RESUME_ENERGY_ABS_LIMIT_KJ = 1.0
 RESUME_TEMPERATURE_ABS_LIMIT_K = 0.05
 RESUME_VOLUME_ABS_LIMIT_NM3 = 0.0  # "=="
@@ -177,6 +185,86 @@ def resume_force_limit(noise_rmse: list[float], rms_force: float) -> float | Non
     if not noise_rmse or not all(math.isfinite(v) for v in (*noise_rmse, rms_force)):
         return None
     return min(RESUME_FORCE_NOISE_MULTIPLE * max(noise_rmse), RESUME_FORCE_REL_CEILING * rms_force)
+
+
+def central_difference_forces(
+    energy_fn: Callable[[Any], float], pos: Any, atoms: list[int], step: float
+) -> Any:
+    """-dE/dx of ``atoms`` by central difference, shape (len(atoms), 3); uses energies only."""
+    import numpy as np
+
+    out = np.zeros((len(atoms), 3))
+    for row, atom in enumerate(atoms):
+        for axis in range(3):
+            energies = []
+            for sign in (+1.0, -1.0):
+                moved = np.array(pos, dtype=np.float64)
+                moved[atom, axis] += sign * step
+                energies.append(energy_fn(moved))
+            out[row, axis] = -(energies[0] - energies[1]) / (2.0 * step)
+    return out
+
+
+def rel_l2(value: Any, reference: Any) -> float:
+    """Relative L2 difference; NaN if either side is non-finite or the reference is zero."""
+    import numpy as np
+
+    norm = float(np.linalg.norm(reference))
+    if not norm > 0.0:
+        return float("nan")
+    return float(np.linalg.norm(np.asarray(value) - np.asarray(reference)) / norm)
+
+
+def drop_vsite_share(forces: Any, sites: list[tuple[int, list[int], list[float]]]) -> Any:
+    """Negative control: parent forces without what the linear virtual sites passed on to them.
+
+    ``forces`` holds the redistributed parent forces and, on each site slot, the raw site force.
+    """
+    import numpy as np
+
+    out = np.array(forces, dtype=np.float64)
+    for site, parents, weights in sites:
+        for parent, weight in zip(parents, weights, strict=True):
+            out[parent] -= weight * out[site]
+    return out
+
+
+def pick_molecules(
+    pos: Any,
+    box_diag: Any,
+    molecules: list[list[int]],
+    cutoff: float,
+    margin: float,
+    count: int,
+    seed: int = 20261222,
+) -> list[int]:
+    """Seeded choice of ``count`` molecules with no intermolecular pair within ``margin`` of cutoff."""
+    import numpy as np
+
+    picked: list[int] = []
+    for i in np.random.default_rng(seed).permutation(len(molecules)):
+        own = molecules[int(i)]
+        other = np.ones(len(pos), dtype=bool)
+        other[own] = False
+        dr = pos[own][:, None, :] - pos[other][None, :, :]
+        dr -= box_diag * np.round(dr / box_diag)
+        if np.all(np.abs(np.linalg.norm(dr, axis=-1) - cutoff) > margin):
+            picked.append(int(i))
+        if len(picked) == count:
+            return picked
+    raise ValueError(f"only {len(picked)} of {count} molecules are clear of the cutoff")
+
+
+def vjp_check_value(err: float | None, control_err: float | None) -> float | None:
+    """Value of the gradient check: unmeasured unless the negative control exceeds the limit.
+
+    A non-finite ``err`` is returned as it is, so that it fails.
+    """
+    if err is None or not math.isfinite(err):
+        return err
+    if control_err is None or not math.isfinite(control_err) or control_err < CUSTOM_VJP_REL_LIMIT:
+        return None
+    return err
 
 
 def combine(results: list[bool | None]) -> bool | None:
@@ -510,6 +598,7 @@ def synthetic_controls() -> dict[str, bool]:
         cases[f"{label}_blocks_pass"] = not manifest({"restraints": {"checks": [extra]}})[
             "tier_d_pass"
         ]
+    cases.update(vjp_controls())
     cases.update(sidecar_reachability_controls())
 
     source = (HERE / "_tier_d_ood_regimes.py").read_text()
@@ -525,6 +614,58 @@ def synthetic_controls() -> dict[str, bool]:
     return {k: bool(v) for k, v in cases.items()}
 
 
+def vjp_controls() -> dict[str, bool]:
+    """The gradient comparator on a NumPy system with a massless linear site and a known gradient."""
+    import numpy as np
+
+    parents, weights = [0, 1, 2], [0.8, 0.1, 0.1]
+    charge = np.array([0.4, 0.4, 0.2, -1.0])
+    anchor = np.array([0.9, 0.7, 0.5])
+
+    def place(pos: Any) -> Any:
+        full = np.array(pos, dtype=np.float64)
+        full[3] = sum(w * full[p] for p, w in zip(parents, weights, strict=True))
+        return full
+
+    def energy(pos: Any) -> float:
+        return float(np.sum(charge / np.linalg.norm(place(pos) - anchor, axis=1)))
+
+    pos = place(np.array([[0.1, 0.0, 0.0], [0.2, 0.1, 0.0], [0.0, 0.2, 0.1], [0.0, 0.0, 0.0]]))
+    dr = pos - anchor
+    raw = charge[:, None] * dr / np.linalg.norm(dr, axis=1)[:, None] ** 3
+    good = raw.copy()
+    for p, w in zip(parents, weights, strict=True):
+        good[p] += w * raw[3]
+    fd = central_difference_forces(energy, pos, parents, VJP_FD_STEP_NM)
+    good_err = rel_l2(good[parents], fd)
+    control_err = rel_l2(drop_vsite_share(good, [(3, parents, weights)])[parents], fd)
+    scaled_err = rel_l2(good[parents] * (1.0 + 2e-5), fd)
+
+    # Molecule 0 has a partner exactly at the cutoff (through the periodic boundary); molecule 2 not.
+    sites = np.array([[0.1, 0.0, 0.0], [2.2, 0.0, 0.0], [0.1, 1.5, 1.5]])
+    box = np.array([3.0, 3.0, 3.0])
+    molecules = [[0], [1], [2]]
+    clear = pick_molecules(sites, box, molecules, 0.9, VJP_CUTOFF_MARGIN_NM, 1)
+    try:
+        pick_molecules(sites, box, molecules, 0.9, VJP_CUTOFF_MARGIN_NM, 2)
+        too_many_raises = False
+    except ValueError:
+        too_many_raises = True
+    nan = float("nan")
+    return {
+        "vjp_correct_gradient_passes": good_err < CUSTOM_VJP_REL_LIMIT,
+        "vjp_no_redistribution_is_caught": control_err > CUSTOM_VJP_REL_LIMIT,
+        "vjp_scaled_gradient_is_caught": scaled_err > CUSTOM_VJP_REL_LIMIT,
+        "vjp_zero_reference_is_nan": math.isnan(rel_l2(good, np.zeros_like(good))),
+        "vjp_value_kept_when_control_rejected": vjp_check_value(1e-7, 0.5) == 1e-7,
+        "vjp_value_null_when_control_not_rejected": vjp_check_value(1e-7, 1e-7) is None
+        and vjp_check_value(1e-7, nan) is None
+        and vjp_check_value(1e-7, None) is None,
+        "vjp_nan_error_is_not_hidden": math.isnan(vjp_check_value(nan, nan) or 0.0),
+        "vjp_pick_avoids_cutoff_pairs": clear == [2] and too_many_raises,
+    }
+
+
 # One entry per check() the regimes file emits: (name, kind, path) with the real names.
 _FIXTURE_CHECKS: dict[str, tuple[tuple[str, str, str | None], ...]] = {
     "npt_barostat": (
@@ -536,7 +677,7 @@ _FIXTURE_CHECKS: dict[str, tuple[tuple[str, str, str | None], ...]] = {
     "tip4pew_vsite": (
         ("nan_velocity_components_with_com_removal", "regime", None),
         ("final_pe_rel_diff_vs_openmm", "continuity", None),
-        ("custom_vjp_grad_rel_err", "regime", None),
+        ("custom_vjp_grad_rel_err", "regime", "host"),
     ),
     "cmap": (("delta_e_cmap_kcal_mol_group_query", "step0", "host"),),
     "restraints": (
@@ -605,15 +746,19 @@ def sidecar_reachability_controls() -> dict[str, bool]:
     }  # fmt: skip
     good = {"n_jit_step_calls": 3, "jax_backend": "gpu", "interpret": False}
 
-    def doc(change: dict[str, Any] | None = None, **meta_change: Any) -> dict[str, Any]:
+    def doc(
+        change: dict[str, Any] | None = None, credit_vjp: bool = True, **meta_change: Any
+    ) -> dict[str, Any]:
         rows = {}
-        # 0.0 for custom_vjp stands for a future measurement; the harness emits None today.
+        # credit_vjp drops the host label of the gradient check, to reach the other conditions; with
+        # the real label D-19 does not credit its pass.
         for regime, specific in _FIXTURE_CHECKS.items():
             checks = []
             for name, kind, path in (*_COMMON_CHECKS, *specific):
                 value = (change or {}).get(name, 0.0)
+                credited = credit_vjp and name == "custom_vjp_grad_rel_err"
                 checks.append(
-                    {"name": name, "kind": kind, "path": path, "value": value, "op": "<=",
+                    {"name": name, "kind": kind, "path": None if credited else path, "value": value, "op": "<=",
                      "threshold": None if name in REPORT_ONLY_CHECKS else 1.0}  # fmt: skip
                 )
             rows[regime] = build_row(regime, {**good, "checks": checks})
@@ -632,7 +777,13 @@ def sidecar_reachability_controls() -> dict[str, bool]:
         "fixture_names_match_regimes_file": bool(emitted)
         and all(any(f.endswith(tail) for f in fixture) for tail in emitted)
         and all(any(f.endswith(tail) for tail in emitted) for f in fixture),
-        "outcome_pass_reachable_once_vjp_is_measured": outcome_of(sidecar, doc()) == "pass",
+        "outcome_pass_reachable_if_vjp_pass_is_credited": outcome_of(sidecar, doc()) == "pass",
+        "outcome_host_vjp_pass_is_not_credited": outcome_of(sidecar, doc(credit_vjp=False))
+        == "invalid_or_incomplete",
+        "outcome_host_vjp_failure_counts": outcome_of(
+            sidecar, doc({"custom_vjp_grad_rel_err": 2.0}, credit_vjp=False)
+        )
+        == "fail",
         "outcome_unmeasured_vjp_cannot_pass": outcome_of(
             sidecar, doc({"custom_vjp_grad_rel_err": None})
         )

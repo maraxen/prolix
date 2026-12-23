@@ -33,7 +33,16 @@ from validate_tier_d_ood import (  # noqa: E402
     RESUME_VOLUME_ABS_LIMIT_NM3,
     STEP0_EF_REL_LIMIT,
     VIRIAL_PRESSURE_ABS_LIMIT_BAR,
+    VJP_CUTOFF_MARGIN_NM,
+    VJP_FD_STEP_CHECK_NM,
+    VJP_FD_STEP_NM,
+    VJP_N_WATERS,
+    central_difference_forces,
+    drop_vsite_share,
+    pick_molecules,
+    rel_l2,
     resume_force_limit,
+    vjp_check_value,
 )
 
 jax.config.update("jax_enable_x64", True)
@@ -490,6 +499,73 @@ def regime_triclinic(work: Path, args: Any) -> tuple[Probe, list, dict]:
     return probe, checks, {"system": f"tip3p_rhombic_dodecahedron_{edge}nm", "metrics": metrics}
 
 
+def _vjp_gradient(
+    ctx: Any, system: mm.System, pos: np.ndarray, probe: Probe
+) -> tuple[float | None, str, dict[str, Any]]:
+    """Reverse-mode forces of ``ctx`` against an f64 central difference of energies.
+
+    A group query leaves the Morton runner (which returns explicit kernel forces) and differentiates
+    the energy, so the direct-space tile-pair ``custom_vjp`` is on the path when a tile list exists.
+    PME reciprocal space is plain autodiff there, and TIP4P-Ew sites are linear averages, so neither
+    the SPME nor the local-coordinates-site ``custom_vjp`` is exercised.
+
+    Returns:
+        Check value (None if unmeasured), measurement path, metrics.
+    """
+    path = "host"
+    info: dict[str, Any] = {}
+    try:
+        if {f.getForceGroup() for f in system.getForces()} != {0}:
+            raise RuntimeError("expected every force in group 0")
+        before = probe.calls["jit_energy_and_forces"]
+        _, forces = state_arrays(ctx, {0})
+        path = "fast" if probe.calls["jit_energy_and_forces"] > before else "host"
+        on_path = bool(ctx._use_pallas and ctx._tile_pair_nl is not None)
+
+        fd_ctx = make_context(system, pos, precision="double")
+
+        def energy(x: np.ndarray) -> float:
+            fd_ctx.setPositions(x * unit.nanometer)  # also places the M sites
+            st = fd_ctx.getState(getEnergy=True, groups={0})
+            return float(st.getPotentialEnergy().value_in_unit(KJ))
+
+        molecules = [list(m) for m in mm.Context(system, mm.VerletIntegrator(0.001),
+                     mm.Platform.getPlatformByName("Reference")).getMolecules()]  # fmt: skip
+        box = system.getDefaultPeriodicBoxVectors()
+        box_diag = np.array([box[i][i].value_in_unit(unit.nanometer) for i in range(3)])
+        cutoff = _nonbonded(system).getCutoffDistance().value_in_unit(unit.nanometer)
+        picked = pick_molecules(pos, box_diag, molecules, cutoff, VJP_CUTOFF_MARGIN_NM, VJP_N_WATERS)
+        massive = [
+            i for m in picked for i in molecules[m]
+            if system.getParticleMass(i).value_in_unit(unit.dalton) > 0.0
+        ]  # fmt: skip
+        sites = []
+        for m in picked:
+            for i in molecules[m]:
+                if system.isVirtualSite(i):
+                    site = system.getVirtualSite(i)
+                    n = site.getNumParticles()
+                    sites.append((i, [site.getParticle(j) for j in range(n)],
+                                  [site.getWeight(j) for j in range(n)]))  # fmt: skip
+        fd = central_difference_forces(energy, pos, massive, VJP_FD_STEP_NM)
+        fd_check = central_difference_forces(energy, pos, massive, VJP_FD_STEP_CHECK_NM)
+        err = rel_l2(forces[massive], fd)
+        control_err = rel_l2(drop_vsite_share(forces, sites)[massive], fd)
+        fd_ctx.setPositions(pos * unit.nanometer)
+        f64 = state_arrays(fd_ctx, {0})[1]
+        info = {
+            "rel_err": err, "control_no_redistribution_rel_err": control_err,
+            "f64_autodiff_rel_err": rel_l2(f64[massive], fd),  # report-only
+            "fd_step_convergence_rel": rel_l2(fd_check, fd),  # report-only
+            "atoms": massive, "custom_vjp_on_path": on_path, "use_pallas": bool(ctx._use_pallas),
+            "use_pallas_pme": bool(ctx._use_pallas_pme),
+        }  # fmt: skip
+        return (vjp_check_value(err, control_err) if on_path else None), path, info
+    except Exception as exc:  # unmeasured, and recorded; the regime's other checks still stand
+        logger.exception("custom_vjp gradient measurement failed")
+        return None, path, {**info, "error": f"{type(exc).__name__}: {exc}"}
+
+
 def regime_tip4pew(work: Path, args: Any) -> tuple[Probe, list, dict]:
     edge = 2.0 if args.cpu_smoke else 3.0
     system, _, pos = water_system(edge, model="tip4pew")
@@ -505,6 +581,7 @@ def regime_tip4pew(work: Path, args: Any) -> tuple[Probe, list, dict]:
     ctx = probe.attach(make_context(system, pos))
     ctx.setVelocitiesToTemperature(TEMPERATURE_K * unit.kelvin, 42)
     checks = parity_checks(ctx, ref, pos, probe)
+    vjp_value, vjp_path, vjp_metrics = _vjp_gradient(ctx, system, pos, probe)
     n_steps = 20 if args.cpu_smoke else 1000
     ctx.step(n_steps)
     st = ctx.getState(getEnergy=True, getVelocities=True)
@@ -516,10 +593,11 @@ def regime_tip4pew(work: Path, args: Any) -> tuple[Probe, list, dict]:
     pe = float(st.getPotentialEnergy().value_in_unit(KJ))
     checks.append(check("final_pe_rel_diff_vs_openmm", abs(pe - float(md["pe"])) / abs(float(md["pe"])),
                         "continuity"))  # no limit: single frames of two stochastic runs  # fmt: skip
-    # Spec 3.4 also asks for @jax.custom_vjp parity; this harness does not measure it.
-    checks.append(check("custom_vjp_grad_rel_err", None, "regime", threshold=CUSTOM_VJP_REL_LIMIT))
+    checks.append(check("custom_vjp_grad_rel_err", vjp_value, "regime",
+                        threshold=CUSTOM_VJP_REL_LIMIT, path=vjp_path))  # fmt: skip
     metrics = {"n_massless": n_massless, "n_steps": n_steps, "pe_kj": pe,
-               "openmm_pe_kj": float(md["pe"]), "openmm_ke_kj": float(md["ke"])}  # fmt: skip
+               "openmm_pe_kj": float(md["pe"]), "openmm_ke_kj": float(md["ke"]),
+               "custom_vjp": vjp_metrics}  # fmt: skip
     return probe, checks, {"system": f"tip4pew_{edge}nm", "metrics": metrics}
 
 

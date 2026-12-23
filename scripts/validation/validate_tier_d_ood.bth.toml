@@ -36,8 +36,19 @@ at approval.
 Report-only, never gating while finite: the TIP4P-Ew 1000-step final potential energy comparison (no
 defensible limit) and the triclinic fine-c-grid discriminator (D-18, in the triclinic row metrics).
 
-custom_vjp parity (spec 3.4, limit 1e-5) is NOT measured by this harness. Its value is null and
-blocks pass, so outcome "pass" cannot be reached until the measurement exists. fail can be reached.
+custom_vjp gradient (spec 3.4; limit 1e-5 from D-09 and spec control C+2, spec 3.4 states none). In
+TIP4P-Ew at the step-0 frame: reverse-mode forces of the mixed-precision context (a force-group query,
+which differentiates the energy through the direct-space tile-pair custom_vjp and redistributes M-site
+forces) against a central difference of double-precision energies, relative L2, step 1e-6 nm. Sample:
+all components of the massive atoms of 4 waters drawn with a fixed seed among those with no
+intermolecular pair within 5e-5 nm of the cutoff. Negative control: the same forces with the M-site
+share removed from the parents must exceed the limit, else the value is null. It is also null if no
+tile-pair custom_vjp is on the path or the measurement raises. Report-only, in the row metrics: the
+double context's autodiff error and the change of the difference at step 1e-5 nm. Not covered: PME
+reciprocal space has no custom_vjp on this path, parameter gradients, and Panel 4's limits.
+
+The gradient is a host-path result and D-19 does not list it, so a passing value is not credited and
+outcome "pass" cannot be reached until the owner decides otherwise. A failing value counts.
 
 D-19: host-path passes count only for checks with no fast-path form (CMAP group query, restraint
 group queries, softcore dU/dlambda); they say nothing about the fast kernels and are listed in
