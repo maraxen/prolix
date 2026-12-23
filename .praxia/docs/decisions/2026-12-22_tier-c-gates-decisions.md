@@ -311,3 +311,36 @@ No full text read; no published eps equivalence tolerance; no same-protocol tabl
 - implemented_by: ["scripts/validation/validate_tier_d_ood.py"]
 - status: active
 - tags: ["tier-d"]
+
+### D-23: water comparison and 1vii parity specs approved
+- id: D-23
+- date: 2026-12-23
+- decision: The specs 261223_water-solver-old-vs-new-prereg.md and 261223_parity-diagnostic-ladder.md are approved as written; their queued jobs run as registered.
+- owner_quote: Approve both (Recommended)
+- source: AskUserQuestion, 2026-12-23
+- premises: ["Both passed adversarial review and lint; no results existed at approval"]
+- implemented_by: [".praxia/docs/specs/261223_water-solver-old-vs-new-prereg.md", ".praxia/docs/specs/261223_parity-diagnostic-ladder.md"]
+- status: active
+- tags: ["spec"]
+
+### D-24: merge passing fixes and open one draft PR
+- id: D-24
+- date: 2026-12-23
+- decision: Each of the barostat, units and Tier D fixes is merged into the sprint branch once its tests pass; then one draft PR against main. The agent does not merge the PR.
+- owner_quote: Merge and draft PR (Recommended)
+- source: AskUserQuestion, 2026-12-23
+- premises: ["The three fixes were untested on the cluster"]
+- implemented_by: []
+- status: active
+- tags: ["process"]
+
+### D-25: next spec is the DHFR drift run
+- id: D-25
+- date: 2026-12-23
+- decision: Specify a DHFR NVE drift comparison: Horn against reference SHAKE, dt 1.0 and 0.5 fs, paired seeds, saved energies, OpenMM reference. The temperature offset waits (debt 4445).
+- owner_quote: Drift on DHFR (Recommended)
+- source: AskUserQuestion, 2026-12-23
+- premises: ["Drift step-back rev_1cf3d8795fca was HOLD: one seed, no error bars, DHFR untested"]
+- implemented_by: []
+- status: active
+- tags: ["4071"]
