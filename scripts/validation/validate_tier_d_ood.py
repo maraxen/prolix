@@ -611,8 +611,10 @@ def sidecar_reachability_controls() -> dict[str, bool]:
             outcome_of(sidecar, doc(c, git_sha="unknown")) == "invalid_or_incomplete"
             for c in (None, host_fail)
         ),
-        "outcome_dirty_tree_cannot_pass": outcome_of(sidecar, doc(git_dirty=True))
-        == "invalid_or_incomplete",
+        "outcome_dirty_tree_is_residual": all(
+            outcome_of(sidecar, doc(c, git_dirty=True)) == "invalid_or_incomplete"
+            for c in (None, host_fail)
+        ),
         "outcome_unexpected_null_is_residual": outcome_of(
             sidecar, doc({"post_warmup_compiles": None})
         )

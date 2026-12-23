@@ -1736,7 +1736,8 @@ def _eval_system_potential_energy(  # noqa: PLR0913
             dy = pos[idx_s, 1] - pr.y0
             dz = pos[idx_s, 2] - pr.z0
             e_pr = pr.k_x * dx**2 + pr.k_y * dy**2 + pr.k_z * dz**2
-            e = e + jnp.sum(jnp.where(valid, e_pr, 0.0))
+            # float64 anchors must not change the energy dtype callers and minimizers see.
+            e = e + jnp.sum(jnp.where(valid, e_pr, 0.0)).astype(e.dtype)
 
     # Custom Forces
     for cf in custom_forces:

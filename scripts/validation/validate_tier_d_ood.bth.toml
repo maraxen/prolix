@@ -42,13 +42,14 @@ whether they pass or fail. They say nothing about the fast kernels; n_checks_hos
 Checks labelled scope=blowup_only (finite state, finite NPT means) or scope=sanity_guard (NVT volume
 after resume) still gate but show little.
 
-Provenance is required by pass and fail: a GPU run without a git SHA exits before any regime.
+Provenance is required by pass and fail alike (a git SHA and git_dirty = false): a GPU run without a
+git SHA exits before any regime.
 git_dirty covers src, scripts, data, pyproject.toml and uv.lock on a live checkout; with
 git_sha_source env or file it is only what the writer of the SHA asserted.
 
 Known before this registration (run 81def4be): the values that failed then. Its restraint failures
-are not expected to clear: a NumPy reconstruction from its saved frame attributes them to the host
-path casting positions to float32 in mixed precision, which D-17's float64 anchors do not change.
+may not clear: in mixed precision _pure_compute_energy_and_forces casts positions to float32, which
+D-17's float64 anchors do not change.
 """
 stage_name = "validation"
 novel = true
@@ -65,7 +66,7 @@ reasoning = "Complete manifest on GPU, live and synthetic controls held, every g
 is_residual = false
 
 [outcomes.fail]
-condition = "cpu_smoke = false AND openmm_platform = 'CUDA' AND git_sha != 'unknown' AND n_regimes = 8 AND controls_held = true AND (n_checks_failed > 0 OR n_expectation_unmet > 0 OR n_silent_fallback > 0 OR n_error > 0)"
+condition = "cpu_smoke = false AND openmm_platform = 'CUDA' AND git_sha != 'unknown' AND git_dirty = false AND n_regimes = 8 AND controls_held = true AND (n_checks_failed > 0 OR n_expectation_unmet > 0 OR n_silent_fallback > 0 OR n_error > 0)"
 decision = "Read the manifest rows: fix or explicitly declare each silent fallback, error or failed tolerance."
 reasoning = "At least one regime violates the spec."
 is_residual = false
@@ -79,7 +80,7 @@ is_residual = false
 [outcomes.invalid_or_incomplete]
 condition = "TRUE"
 decision = "No verdict. Check controls_held, n_skipped, n_not_run, n_checks_unmeasured and git provenance."
-reasoning = "Catch-all: failed control, partial run, unknown git SHA, or no failure but an unexpected null, a non-finite metric or a dirty tree."
+reasoning = "Catch-all: failed control, partial run, unknown git SHA or dirty tree, or no failure but an unexpected null or a non-finite metric."
 is_residual = true
 
 [result_schema]

@@ -1616,7 +1616,9 @@ class CompiledCustomExternalForce(CompiledLeptonForce):
         if box is not None:
             env["_box_vectors"] = box
         u_per_particle = self.eval_fn(env, box)
-        return jnp.sum(u_per_particle)
+        # Evaluated with float64 parameters, returned in the dtype positions and globals imply.
+        out_dtype = jnp.result_type(positions_nm.dtype, jnp.float32, *global_params.values())
+        return jnp.sum(u_per_particle).astype(out_dtype)
 
 
 class CompiledCustomCompoundBondForce(CompiledLeptonForce):
