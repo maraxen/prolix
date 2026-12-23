@@ -16,3 +16,9 @@ Drift, kcal/(mol*ns*dof), mean [95% CI]:
 
 Not covered (from the sidecar): float32 forces, hybrid float32 SETTLE/RATTLE, periodic boundaries, PME,
 solute. So this does not show how much of the DHFR drift it explains.
+
+## Blind step-back review (rev_821b1c34f5ec): CONTINUE, composite 4.25
+
+Scores: question validity 5, empirical progress 5, theoretical grounding 4, resource efficiency 4, risk and confound 3. Run 2703b563, escalation level 0, independent reviewer.
+
+Read the result with these limits: A is only the gamma = 0, float64 Pallas water step. Hybrid float32, fltflt, periodic boundaries with PME, DHFR and dt = 2 fs are untested. Arm D shows the Horn fit is necessary for the drift; sufficiency without the R-step and angular-momentum restore is untested.
