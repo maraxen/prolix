@@ -97,6 +97,7 @@ class ConstraintControls:
     rattle_tolerance: float = 1e-5
     max_shake_iterations: int = 50
     virtual_site_mode: str = "auto"
+    water_position_solver: str = "horn"  # "horn" | "reference_shake" (D-11, non-default)
 
 
 @dataclass(frozen=True)

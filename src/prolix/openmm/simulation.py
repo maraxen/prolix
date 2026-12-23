@@ -2773,6 +2773,7 @@ class ProlixBatchSimulation:
             rattle_tolerance=float(self.config.constraint_tolerance),
             max_shake_iterations=int(self.config.shake_iterations),
             virtual_site_mode=str(self.config.virtual_site_mode),
+            water_position_solver=str(self.config.water_position_solver),
         )
         imp_ctrl = (
             ImplicitSolventControls(

@@ -2497,6 +2497,7 @@ def _build_context_morton_runner(  # noqa: PLR0913
     cutoff_elec: float | None = None,
     split_coulomb_only_tiles: bool = False,
     predictive_skin: bool = False,
+    water_position_solver: str = "horn",
 ) -> dict[str, Any]:
     """Build a persistent B=1 GPU-resident BAOAB + Morton 32x32 tile-pair + SPME/LJPME/RF + VS/PR/CF + NPT runner."""
     validate_precision_accumulator_mode(precision, accumulator_mode)
@@ -3528,6 +3529,7 @@ def _build_context_morton_runner(  # noqa: PLR0913
                 morton_pad=n_act_pad,
                 prebuilt_soa=(px, py, pz, mx, my, mz, fx_m, fy_m, fz_m, soa_plan),
                 is_triclinic=bool(is_triclinic and pre_has_tri_kw),
+                water_position_solver=water_position_solver,
             )
             pos_wr_next0 = jnp.stack([px[:n_act], py[:n_act], pz[:n_act]], axis=-1)
             dr_step0 = _mic_dr(pos_wr_next0 - pos_wr_prev0, bx_d0)
@@ -3625,6 +3627,7 @@ def _build_context_morton_runner(  # noqa: PLR0913
                         soa_plan,
                     ),
                     is_triclinic=bool(is_triclinic and pre_has_tri_kw),
+                    water_position_solver=water_position_solver,
                 )
                 pos_wr_next_s = jnp.stack(
                     [px_s[:n_act], py_s[:n_act], pz_s[:n_act]], axis=-1
@@ -4549,6 +4552,7 @@ def _build_context_gbsa_runner(  # noqa: PLR0913
     param_names: tuple[str, ...] = (),
     init_positions: jnp.ndarray,
     accumulator_mode: str = "auto",
+    water_position_solver: str = "horn",
 ) -> dict[str, Any]:
     """Build a persistent B=1 GPU-resident BAOAB + 2-pass OBC2 GBSA + bonded + VS/PR runner."""
     validate_precision_accumulator_mode(precision, accumulator_mode)
@@ -4950,6 +4954,7 @@ def _build_context_gbsa_runner(  # noqa: PLR0913
                 morton_inv_perm=None,
                 morton_pad=0,
                 prebuilt_soa=(px, py, pz, mx, my, mz, fx_c, fy_c, fz_c, soa_plan),
+                water_position_solver=water_position_solver,
             )
             px, py, pz, fx_c, fy_c, fz_c = _eval_gbsa_forces(px, py, pz)
 
@@ -5000,6 +5005,7 @@ def _build_context_gbsa_runner(  # noqa: PLR0913
                         fz_s,
                         soa_plan,
                     ),
+                    water_position_solver=water_position_solver,
                 )
                 px_s, py_s, pz_s, fx_s, fy_s, fz_s = _eval_gbsa_forces(px_s, py_s, pz_s)
                 return (px_s, py_s, pz_s, mxh_s, myh_s, mzh_s, fx_s, fy_s, fz_s)
@@ -5464,6 +5470,23 @@ class ProlixContext:
             settle_velocity_tol=self._config.settle_velocity_tol,
             shake_iterations=self._config.shake_iterations,
             constraint_tolerance=self._config.constraint_tolerance,
+            water_position_solver=self._config.water_position_solver,
+        )
+        # applyConstraints snaps possibly non-rigid positions onto themselves. The
+        # reference-direction solve needs a near-rigid reference, so the snap keeps Horn.
+        self._snap_constraints: ConstraintAlgorithm = (
+            self._constraints
+            if self._config.water_position_solver == "horn"
+            else make_constraint(
+                water_indices=water_indices,
+                constraint_pairs=constraint_pairs,
+                constraint_lengths=constraint_lengths,
+                r_OH=self._converted_system.system_metadata.get("water_r_OH_akma"),
+                r_HH=self._converted_system.system_metadata.get("water_r_HH_akma"),
+                settle_velocity_tol=self._config.settle_velocity_tol,
+                shake_iterations=self._config.shake_iterations,
+                constraint_tolerance=self._config.constraint_tolerance,
+            )
         )
 
         # Molecular topology graph & flat-CSR arrays for O(N) wrap/unwrap
@@ -5932,7 +5955,9 @@ class ProlixContext:
                 "use_pallas": self._use_pallas,
                 "use_pallas_pme": self._use_pallas_pme,
             }
-        return plan_cls.from_bundle(bnd, **candidate_kwargs)
+        plan = plan_cls.from_bundle(bnd, **candidate_kwargs)
+        plan.water_position_solver = str(self._config.water_position_solver)
+        return plan
 
     # --- Core Getters ---
     def getSystem(self) -> openmm.System:
@@ -6449,6 +6474,7 @@ class ProlixContext:
             bool(self._predictive_skin),
             cf_sig,
             param_names,
+            str(self._config.water_position_solver),
         )
         if self._morton_runner is None or self._morton_runner_key != r_key:
             self._sync_bundle_box()
@@ -6542,6 +6568,7 @@ class ProlixContext:
                     cutoff_elec=self._cutoff_elec,
                     split_coulomb_only_tiles=self._split_coulomb_only_tiles,
                     predictive_skin=self._predictive_skin,
+                    water_position_solver=self._config.water_position_solver,
                 )
                 if len(_MORTON_RUNNER_CACHE) >= 16:
                     _MORTON_RUNNER_CACHE.pop(next(iter(_MORTON_RUNNER_CACHE)))
@@ -6776,6 +6803,7 @@ class ProlixContext:
                 str(self._accumulator_mode),
                 cf_sig_gb,
                 param_names_gb,
+                str(self._config.water_position_solver),
             )
             if self._gbsa_runner is None or self._gbsa_runner_key != gb_key:
                 r_oh = float(
@@ -6815,6 +6843,7 @@ class ProlixContext:
                     param_names=param_names_gb,
                     init_positions=self._positions[: self._n_particles],
                     accumulator_mode=self._accumulator_mode,
+                    water_position_solver=self._config.water_position_solver,
                 )
                 self._gbsa_runner = gb_runner
                 self._gbsa_runner_key = gb_key
@@ -8024,7 +8053,7 @@ class ProlixContext:
         """Apply distance constraints on current positions (SETTLE and SHAKE)."""
         self._sync_bundle_box()
         masses = self._bundle.masses[: self._n_particles]
-        self._positions = self._constraints.apply_positions(
+        self._positions = self._snap_constraints.apply_positions(
             self._positions, self._positions, masses[:, None], self._box_vectors
         ).astype(self._positions.dtype)
         self.computeVirtualSites()

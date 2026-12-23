@@ -301,6 +301,7 @@ class SETTLEConstraint(ConstraintAlgorithm):
   mass_hydrogen: float
   n_iters: int
   settle_velocity_tol: float | None
+  water_position_solver: str = "horn"
 
   def apply_positions(
       self, pos_start: Array, pos_unconstrained: Array, mass: Array, box: Array | None = None
@@ -314,6 +315,7 @@ class SETTLEConstraint(ConstraintAlgorithm):
         self.mass_oxygen,
         self.mass_hydrogen,
         box,
+        water_position_solver=self.water_position_solver,
     )
 
   def apply_velocities(
@@ -455,6 +457,7 @@ def make_constraint(
     settle_velocity_tol: float | None = None,
     shake_iterations: int = 25,
     constraint_tolerance: float = 1e-5,
+    water_position_solver: str = "horn",
 ) -> ConstraintAlgorithm:
   """Factory function: build appropriate constraint algorithm from topology.
 
@@ -473,6 +476,7 @@ def make_constraint(
       settle_velocity_tol: Adaptive SETTLE tolerance or None (uses fixed n_iters).
       shake_iterations: Max iterations for SHAKE solute constraints.
       constraint_tolerance: Convergence tolerance for SHAKE solute constraints.
+      water_position_solver: Water position solver, "horn" or "reference_shake".
 
   Returns:
       A ConstraintAlgorithm instance.
@@ -506,6 +510,7 @@ def make_constraint(
             mass_hydrogen=mass_hydrogen,
             n_iters=n_iters,
             settle_velocity_tol=settle_velocity_tol,
+            water_position_solver=settle.check_water_position_solver(water_position_solver),
         )
     )
 

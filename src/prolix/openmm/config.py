@@ -137,6 +137,8 @@ class ProlixOpenMMConfig:
     water_constraint_mode: WaterConstraintModeType = "settle"
     solute_constraint_mode: SoluteConstraintModeType = "shake"
     virtual_site_mode: VirtualSiteModeType = "auto"
+    # "horn" (default rigid fit) or "reference_shake" (SHAKE along old bond vectors, D-11).
+    water_position_solver: str = "horn"
     shake_iterations: int = 25
     constraint_tolerance: float = 1e-5
     settle_velocity_tol: float = 1e-6
@@ -399,6 +401,11 @@ class ProlixOpenMMConfig:
                 f"Invalid water_constraint_mode: {self.water_constraint_mode!r}. "
                 "Allowed: 'settle', 'none'."
             )
+        if self.water_position_solver not in ("horn", "reference_shake"):
+            raise ValueError(
+                f"Invalid water_position_solver: {self.water_position_solver!r}. "
+                "Allowed: 'horn', 'reference_shake'."
+            )
         if self.solute_constraint_mode not in ("shake", "none"):
             raise ValueError(
                 f"Invalid solute_constraint_mode: {self.solute_constraint_mode!r}. "
@@ -596,6 +603,7 @@ _FIELD_PARSERS: dict[str, Any] = {
     "barostat_frequency_override": _parse_opt_int,
     "anisotropic_barostat": _parse_bool,
     "water_constraint_mode": _parse_str,
+    "water_position_solver": _parse_str,
     "solute_constraint_mode": _parse_str,
     "virtual_site_mode": _parse_str,
     "shake_iterations": _parse_int,
@@ -649,6 +657,7 @@ _CANONICAL_NAMES: dict[str, str] = {
     "barostat_frequency_override": "BarostatFrequencyOverride",
     "anisotropic_barostat": "AnisotropicBarostat",
     "water_constraint_mode": "WaterConstraintMode",
+    "water_position_solver": "WaterPositionSolver",
     "solute_constraint_mode": "SoluteConstraintMode",
     "virtual_site_mode": "VirtualSiteMode",
     "shake_iterations": "ShakeIterations",
@@ -728,6 +737,7 @@ _EXTRA_ALIASES: dict[str, str] = {
     "barostatfrequency": "barostat_frequency_override",
     "anisotropicbarostat": "anisotropic_barostat",
     "waterconstraintmode": "water_constraint_mode",
+    "waterpositionsolver": "water_position_solver",
     "soluteconstraintmode": "solute_constraint_mode",
     "virtualsitemode": "virtual_site_mode",
     "shakeiterations": "shake_iterations",

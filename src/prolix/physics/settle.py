@@ -156,6 +156,7 @@ def settle_positions(
   mass_hydrogen: float = 1.008,
   box: Array | None = None,
   water_mask: Array | None = None,
+  water_position_solver: str = "horn",
 ) -> Array:
   r"""Apply SETTLE position constraints to water molecules.
 
@@ -182,6 +183,7 @@ def settle_positions(
   Returns:
       Constrained positions array.
   """
+  check_water_position_solver(water_position_solver)
   if water_indices.shape[0] == 0:
     return positions_unconstrained
 
@@ -211,6 +213,7 @@ def settle_positions(
     mass_oxygen,
     mass_hydrogen,
     box,
+    water_position_solver=water_position_solver,
   )
 
   # Re-wrap constrained positions using minimum-image relative to the
@@ -400,6 +403,149 @@ def project_tip3p_waters_momentum_rigid(
   return mom_out
 
 
+# Water position-constraint solvers. "horn" is the default rigid-body fit; "reference_shake"
+# (decision D-11, debt 4071) is SHAKE along the bond vectors of the reference geometry.
+WATER_POSITION_SOLVERS: tuple[str, ...] = ("horn", "reference_shake")
+# Fixed Newton iteration count of the "reference_shake" solve. See `_shake_water_core`.
+_SHAKE_WATER_ITERS: int = 5
+
+
+def check_water_position_solver(name: str) -> str:
+  """Return ``name`` if it is a known water position solver, else raise ``ValueError``."""
+  if name not in WATER_POSITION_SOLVERS:
+    msg = f"invalid water_position_solver={name!r}; expected one of {WATER_POSITION_SOLVERS}"
+    raise ValueError(msg)
+  return name
+
+
+def _shake_water_newton_delta(
+  r: tuple[tuple[Array, Array, Array], ...],
+  s: tuple[tuple[Array, Array, Array], ...],
+  sigma: tuple[Array, Array, Array],
+  inv_mO: Array,
+  inv_mH: Array,
+) -> tuple[Array, Array, Array]:
+  """Solve ``J delta = sigma`` for one Newton step of the three water constraints.
+
+  ``J_kl = 2 A_kl (r_k . s_l)`` with ``A`` the mass coupling of bonds (O-H1, O-H2, H1-H2).
+  ``J`` is not symmetric. A singular ``J`` (padding row, degenerate reference) gives a zero step.
+  """
+  zero = jnp.asarray(0.0, dtype=sigma[0].dtype)
+  one = jnp.asarray(1.0, dtype=sigma[0].dtype)
+  two = jnp.asarray(2.0, dtype=sigma[0].dtype)
+  diag = inv_mO + inv_mH
+  coupling = (
+    (diag, inv_mO, zero - inv_mH),
+    (inv_mO, diag, inv_mH),
+    (zero - inv_mH, inv_mH, two * inv_mH),
+  )
+
+  def _entry(k: int, col: int) -> Array:
+    dot = r[k][0] * s[col][0] + r[k][1] * s[col][1] + r[k][2] * s[col][2]
+    return two * coupling[k][col] * dot
+
+  j0 = (_entry(0, 0), _entry(0, 1), _entry(0, 2))
+  j1 = (_entry(1, 0), _entry(1, 1), _entry(1, 2))
+  j2 = (_entry(2, 0), _entry(2, 1), _entry(2, 2))
+
+  def _cross(a, b):
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+  c0, c1, c2 = _cross(j1, j2), _cross(j2, j0), _cross(j0, j1)
+  det = j0[0] * c0[0] + j0[1] * c0[1] + j0[2] * c0[2]
+  valid = jnp.abs(det) > jnp.asarray(1e-12, dtype=det.dtype)
+  inv_det = jnp.where(valid, one / jnp.where(valid, det, one), zero)
+  return (
+    (sigma[0] * c0[0] + sigma[1] * c1[0] + sigma[2] * c2[0]) * inv_det,
+    (sigma[0] * c0[1] + sigma[1] * c1[1] + sigma[2] * c2[1]) * inv_det,
+    (sigma[0] * c0[2] + sigma[1] * c1[2] + sigma[2] * c2[2]) * inv_det,
+  )
+
+
+def _shake_water_core(
+  o_new: tuple[Array, Array, Array],
+  h1_new: tuple[Array, Array, Array],
+  h2_new: tuple[Array, Array, Array],
+  s1: tuple[Array, Array, Array],
+  s2: tuple[Array, Array, Array],
+  r_OH: float,
+  r_HH: float,
+  mass_oxygen: float,
+  mass_hydrogen: float,
+  jac_dtype: Any = None,
+  n_iters: int = _SHAKE_WATER_ITERS,
+) -> tuple[tuple[Array, Array, Array], tuple[Array, Array, Array], tuple[Array, Array, Array]]:
+  r"""SHAKE of one block of waters along reference bond vectors (no PBC handling).
+
+  Solves ``x = x_new + M^-1 C^T (g s)`` for the three multipliers ``g`` with
+  ``|bond(x)| = (r_OH, r_OH, r_HH)``, where ``s = (s1, s2, s2 - s1)`` are the reference bonds
+  ``H1-O``, ``H2-O``, ``H2-H1``. COM is preserved and the mass-weighted correction of each atom
+  is a combination of the reference bonds. ``o_new``, ``h1_new``, ``h2_new`` and ``s1``, ``s2``
+  must already be whole molecules (minimum image applied by the caller).
+
+  Newton from ``g = 0`` with a fixed ``n_iters``. The residual is evaluated in the input dtype;
+  ``jac_dtype`` (e.g. float32 under float64 state) is used only for the Jacobian solve.
+
+  Convergence (numpy check in ``tests/physics/test_water_position_solver.py``): from a rigid
+  reference, 5 iterations reach the rounding floor for rigid-body rotations up to 0.5 rad per
+  constraint application plus per-atom displacements of standard deviation 0.05 A. The reference
+  need not be exactly rigid (lengths still converge), but a degenerate or grossly distorted
+  reference, or a large rotation (0.8 rad with 0.1 A displacements diverges), does not converge
+  and is not detected here.
+  """
+  dtype = o_new[0].dtype
+  j_dtype = dtype if jac_dtype is None else jac_dtype
+  inv_mO = jnp.asarray(1.0 / float(mass_oxygen), dtype=dtype)
+  inv_mH = jnp.asarray(1.0 / float(mass_hydrogen), dtype=dtype)
+  inv_mO_j = jnp.asarray(1.0 / float(mass_oxygen), dtype=j_dtype)
+  inv_mH_j = jnp.asarray(1.0 / float(mass_hydrogen), dtype=j_dtype)
+  len_sq = (
+    jnp.asarray(float(r_OH) * float(r_OH), dtype=dtype),
+    jnp.asarray(float(r_OH) * float(r_OH), dtype=dtype),
+    jnp.asarray(float(r_HH) * float(r_HH), dtype=dtype),
+  )
+  s3 = (s2[0] - s1[0], s2[1] - s1[1], s2[2] - s1[2])
+  s = (s1, s2, s3)
+  s_j = cast("Any", tuple(tuple(v.astype(j_dtype) for v in sv) for sv in s))
+  u1 = (h1_new[0] - o_new[0], h1_new[1] - o_new[1], h1_new[2] - o_new[2])
+  u2 = (h2_new[0] - o_new[0], h2_new[1] - o_new[1], h2_new[2] - o_new[2])
+
+  def _displacements(g):
+    w = tuple((g[k] * s[k][0], g[k] * s[k][1], g[k] * s[k][2]) for k in range(3))
+    d_o = tuple((w[0][a] + w[1][a]) * inv_mO for a in range(3))
+    d_h1 = tuple((w[0][a] - w[2][a]) * inv_mH for a in range(3))
+    d_h2 = tuple((w[1][a] + w[2][a]) * inv_mH for a in range(3))
+    # d_o carries the opposite sign: the O displacement is -d_o.
+    return d_o, d_h1, d_h2
+
+  zero = o_new[0] - o_new[0]
+  g = (zero, zero, zero)
+  for _ in range(n_iters):
+    d_o, d_h1, d_h2 = _displacements(g)
+    b1 = tuple(u1[a] + d_h1[a] + d_o[a] for a in range(3))
+    b2 = tuple(u2[a] + d_h2[a] + d_o[a] for a in range(3))
+    b3 = tuple(b2[a] - b1[a] for a in range(3))
+    bonds = (b1, b2, b3)
+    sigma = tuple(
+      bonds[k][0] * bonds[k][0] + bonds[k][1] * bonds[k][1] + bonds[k][2] * bonds[k][2] - len_sq[k]
+      for k in range(3)
+    )
+    delta = _shake_water_newton_delta(
+      cast("Any", tuple(tuple(v.astype(j_dtype) for v in bv) for bv in bonds)),
+      s_j,
+      cast("Any", tuple(v.astype(j_dtype) for v in sigma)),
+      inv_mO_j,
+      inv_mH_j,
+    )
+    g = tuple(g[k] - delta[k].astype(dtype) for k in range(3))
+
+  d_o, d_h1, d_h2 = _displacements(g)
+  o_c = (o_new[0] - d_o[0], o_new[1] - d_o[1], o_new[2] - d_o[2])
+  h1_c = (h1_new[0] + d_h1[0], h1_new[1] + d_h1[1], h1_new[2] + d_h1[2])
+  h2_c = (h2_new[0] + d_h2[0], h2_new[1] + d_h2[1], h2_new[2] + d_h2[2])
+  return o_c, h1_c, h2_c
+
+
 def _settle_water_batch(
   pos_oxygen_old: Array,
   pos_h1_old: Array,
@@ -412,6 +558,7 @@ def _settle_water_batch(
   mass_oxygen: float,
   mass_hydrogen: float,
   box: Array | None = None,
+  water_position_solver: str = "horn",
 ) -> tuple[Array, Array, Array]:
   r"""Analytical SETTLE algorithm for a batch of water molecules.
 
@@ -495,6 +642,23 @@ def _settle_water_batch(
 
     pos_h1_new = to_oxygen_image(pos_h1_new, pos_oxygen_new)
     pos_h2_new = to_oxygen_image(pos_h2_new, pos_oxygen_new)
+
+  if check_water_position_solver(water_position_solver) == "reference_shake":
+    # The reference bond vectors are read here, so the OLD molecule must be made whole too.
+    s1 = pos_h1_old - pos_oxygen_old
+    s2 = pos_h2_old - pos_oxygen_old
+    if box is not None:
+      s1 = _min_image_delta(s1, box)
+      s2 = _min_image_delta(s2, box)
+
+    def comps(a):
+      return (a[:, 0], a[:, 1], a[:, 2])
+
+    o_c, h1_c, h2_c = _shake_water_core(
+      comps(pos_oxygen_new), comps(pos_h1_new), comps(pos_h2_new), comps(s1), comps(s2),
+      r_OH, r_HH, mass_oxygen, mass_hydrogen,
+    )
+    return jnp.stack(o_c, axis=-1), jnp.stack(h1_c, axis=-1), jnp.stack(h2_c, axis=-1)
 
   mass_total = mass_oxygen + 2 * mass_hydrogen
 
@@ -1357,8 +1521,13 @@ def _settle_water_vec3(
   box_xyz: tuple[Array, ...] | None,
   has_box: bool,
   use_f32_math: bool = False,
+  water_position_solver: str = "horn",
 ) -> tuple[tuple[Array, Array, Array], tuple[Array, Array, Array], tuple[Array, Array, Array]]:
-  """Vectorized 3-component analytical Horn-SETTLE + PBC re-wrap for a block of waters."""
+  """Vectorized 3-component analytical Horn-SETTLE + PBC re-wrap for a block of waters.
+
+  With ``water_position_solver="reference_shake"`` the Horn fit is replaced by
+  `_shake_water_core` along the ``*_old`` bond vectors; PBC handling is the same.
+  """
   dtype = o_new[0].dtype
   w_dtype = jnp.float32 if (use_f32_math and dtype == jnp.float64) else dtype
   zero_d = jnp.asarray(0.0, dtype=dtype)
@@ -1384,6 +1553,26 @@ def _settle_water_vec3(
     h2_u = (o_u[0] + dh2_x, o_u[1] + dh2_y, o_u[2] + dh2_z)
   else:
     o_u, h1_u, h2_u = o_new, h1_new, h2_new
+
+  if check_water_position_solver(water_position_solver) == "reference_shake":
+    s1 = (h1_old[0] - o_old[0], h1_old[1] - o_old[1], h1_old[2] - o_old[2])
+    s2 = (h2_old[0] - o_old[0], h2_old[1] - o_old[1], h2_old[2] - o_old[2])
+    if has_box and box_xyz is not None:
+      s1 = _min_image_vec3_std(s1[0], s1[1], s1[2], box_xyz)
+      s2 = _min_image_vec3_std(s2[0], s2[1], s2[2], box_xyz)
+    o_c, h1_c, h2_c = _shake_water_core(
+      o_u, h1_u, h2_u, s1, s2, r_OH, r_HH, mass_oxygen, mass_hydrogen, jac_dtype=w_dtype
+    )
+    if has_box and box_xyz is not None:
+      do_x, do_y, do_z = o_c[0] - o_new[0], o_c[1] - o_new[1], o_c[2] - o_new[2]
+      m_x, m_y, m_z = _min_image_vec3_std(do_x, do_y, do_z, box_xyz)
+      ic = (m_x - do_x, m_y - do_y, m_z - do_z)
+      o_c, h1_c, h2_c = (
+        (o_c[0] + ic[0], o_c[1] + ic[1], o_c[2] + ic[2]),
+        (h1_c[0] + ic[0], h1_c[1] + ic[1], h1_c[2] + ic[2]),
+        (h2_c[0] + ic[0], h2_c[1] + ic[1], h2_c[2] + ic[2]),
+      )
+    return o_c, h1_c, h2_c
 
   m_tot_f = float(mass_oxygen + 2.0 * mass_hydrogen)
   m_O_d = jnp.asarray(mass_oxygen, dtype=dtype)
@@ -3299,6 +3488,89 @@ def _ff_sq(a: FltFlt) -> FltFlt:
   return ff_sq(a)
 
 
+def _shake_water_fltflt_core(
+  o_new: tuple[FltFlt, FltFlt, FltFlt],
+  h1_new: tuple[FltFlt, FltFlt, FltFlt],
+  h2_new: tuple[FltFlt, FltFlt, FltFlt],
+  s1: tuple[Array, Array, Array],
+  s2: tuple[Array, Array, Array],
+  r_OH: float,
+  r_HH: float,
+  mass_oxygen: float,
+  mass_hydrogen: float,
+  n_iters: int = _SHAKE_WATER_ITERS,
+) -> tuple[
+  tuple[FltFlt, FltFlt, FltFlt],
+  tuple[FltFlt, FltFlt, FltFlt],
+  tuple[FltFlt, FltFlt, FltFlt],
+]:
+  """`_shake_water_core` in ``FltFlt`` pairs (zero FP64 ops).
+
+  Positions, multipliers and residual are ``FltFlt``; the reference bonds ``s1``, ``s2`` and the
+  Jacobian solve are float32.
+  """
+
+  def _const_ff(val: float) -> FltFlt:
+    v = np.float64(val)
+    hi = np.float32(v)
+    lo = np.float32(v - np.float64(hi))
+    return FltFlt(jnp.asarray(hi, dtype=jnp.float32), jnp.asarray(lo, dtype=jnp.float32))
+
+  inv_mO = _const_ff(1.0 / float(mass_oxygen))
+  inv_mH = _const_ff(1.0 / float(mass_hydrogen))
+  inv_mO_f = jnp.asarray(1.0 / float(mass_oxygen), dtype=jnp.float32)
+  inv_mH_f = jnp.asarray(1.0 / float(mass_hydrogen), dtype=jnp.float32)
+  len_sq = (
+    _const_ff(float(r_OH) * float(r_OH)),
+    _const_ff(float(r_OH) * float(r_OH)),
+    _const_ff(float(r_HH) * float(r_HH)),
+  )
+  zero_f = jnp.asarray(0.0, dtype=jnp.float32)
+  s = (s1, s2, (s2[0] - s1[0], s2[1] - s1[1], s2[2] - s1[2]))
+  u1 = tuple(ff_sub(h1_new[a], o_new[a]) for a in range(3))
+  u2 = tuple(ff_sub(h2_new[a], o_new[a]) for a in range(3))
+
+  def _displacements(g):
+    w = tuple(tuple(ff_mul_f32(g[k], s[k][a]) for a in range(3)) for k in range(3))
+    d_o = tuple(ff_mul(ff_add(w[0][a], w[1][a]), inv_mO) for a in range(3))
+    d_h1 = tuple(ff_mul(ff_sub(w[0][a], w[2][a]), inv_mH) for a in range(3))
+    d_h2 = tuple(ff_mul(ff_add(w[1][a], w[2][a]), inv_mH) for a in range(3))
+    # d_o carries the opposite sign: the O displacement is -d_o.
+    return d_o, d_h1, d_h2
+
+  z = jnp.zeros_like(o_new[0].hi)
+  g = (FltFlt(z, z), FltFlt(z, z), FltFlt(z, z))
+  for _ in range(n_iters):
+    d_o, d_h1, d_h2 = _displacements(g)
+    b1 = tuple(ff_add(u1[a], ff_add(d_h1[a], d_o[a])) for a in range(3))
+    b2 = tuple(ff_add(u2[a], ff_add(d_h2[a], d_o[a])) for a in range(3))
+    b3 = tuple(ff_sub(b2[a], b1[a]) for a in range(3))
+    bonds = (b1, b2, b3)
+    sigma = tuple(
+      ff_to_f32(
+        ff_sub(
+          ff_add(ff_add(_ff_sq(bonds[k][0]), _ff_sq(bonds[k][1])), _ff_sq(bonds[k][2])),
+          len_sq[k],
+        )
+      )
+      for k in range(3)
+    )
+    delta = _shake_water_newton_delta(
+      cast("Any", tuple(tuple(ff_to_f32(v) for v in bv) for bv in bonds)),
+      s,
+      cast("Any", sigma),
+      inv_mO_f,
+      inv_mH_f,
+    )
+    g = tuple(ff_add_f32(g[k], zero_f - delta[k]) for k in range(3))
+
+  d_o, d_h1, d_h2 = _displacements(g)
+  o_c = tuple(ff_sub(o_new[a], d_o[a]) for a in range(3))
+  h1_c = tuple(ff_add(h1_new[a], d_h1[a]) for a in range(3))
+  h2_c = tuple(ff_add(h2_new[a], d_h2[a]) for a in range(3))
+  return cast("Any", (o_c, h1_c, h2_c))
+
+
 def _settle_water_fltflt_vec3(
   o_old: tuple[FltFlt, FltFlt, FltFlt],
   h1_old: tuple[FltFlt, FltFlt, FltFlt],
@@ -3312,12 +3584,17 @@ def _settle_water_fltflt_vec3(
   mass_hydrogen: float,
   box_xyz: tuple[Array, ...] | None,
   has_box: bool,
+  water_position_solver: str = "horn",
 ) -> tuple[
   tuple[FltFlt, FltFlt, FltFlt],
   tuple[FltFlt, FltFlt, FltFlt],
   tuple[FltFlt, FltFlt, FltFlt],
 ]:
-  """Analytical Horn-SETTLE in ~48-bit ``rn.f32`` ``FltFlt`` pairs (zero FP64 ops)."""
+  """Analytical Horn-SETTLE in ~48-bit ``rn.f32`` ``FltFlt`` pairs (zero FP64 ops).
+
+  With ``water_position_solver="reference_shake"`` the Horn fit is replaced by
+  `_shake_water_fltflt_core` along the ``*_old`` bond vectors; PBC handling is the same.
+  """
   zero = jnp.asarray(0.0, dtype=jnp.float32)
   one = jnp.asarray(1.0, dtype=jnp.float32)
   two = jnp.asarray(2.0, dtype=jnp.float32)
@@ -3345,6 +3622,24 @@ def _settle_water_fltflt_vec3(
     h2_u = (ff_add(o_u[0], dh2_x), ff_add(o_u[1], dh2_y), ff_add(o_u[2], dh2_z))
   else:
     o_u, h1_u, h2_u = o_new, h1_new, h2_new
+
+  if check_water_position_solver(water_position_solver) == "reference_shake":
+    s1 = tuple(ff_sub(h1_old[a], o_old[a]) for a in range(3))
+    s2 = tuple(ff_sub(h2_old[a], o_old[a]) for a in range(3))
+    if has_box and box_xyz is not None:
+      s1 = _min_image_ff(s1[0], s1[1], s1[2], box_xyz)
+      s2 = _min_image_ff(s2[0], s2[1], s2[2], box_xyz)
+    o_c, h1_c, h2_c = _shake_water_fltflt_core(
+      o_u, h1_u, h2_u,
+      cast("Any", tuple(ff_to_f32(v) for v in s1)), cast("Any", tuple(ff_to_f32(v) for v in s2)),
+      r_OH, r_HH, mass_oxygen, mass_hydrogen,
+    )
+    if has_box and box_xyz is not None:
+      sh = _lattice_shift_to_ref_ff(o_c, o_new, box_xyz)
+      o_c = tuple(ff_add(o_c[a], sh[a]) for a in range(3))
+      h1_c = tuple(ff_add(h1_c[a], sh[a]) for a in range(3))
+      h2_c = tuple(ff_add(h2_c[a], sh[a]) for a in range(3))
+    return cast("Any", (o_c, h1_c, h2_c))
 
   m_tot_f = float(mass_oxygen + 2.0 * mass_hydrogen)
   mO_f32 = jnp.asarray(mass_oxygen, dtype=jnp.float32)
@@ -3896,6 +4191,7 @@ def _pure_jax_baoab_pre_force_fltflt(  # noqa: PLR0913
   inv_perm_in: Array | None,
   *,
   is_triclinic: bool = False,
+  water_position_solver: str = "horn",
 ) -> tuple[Array, ...]:
   """Vectorized pure-JAX ``FltFlt`` BAOAB pre-force step for CPU ``interpret`` & StableHLO export."""
   with fltflt_triton_asm_context(False):
@@ -4123,6 +4419,7 @@ def _pure_jax_baoab_pre_force_fltflt(  # noqa: PLR0913
       r_con1_O, r_con1_H1, r_con1_H2 = _settle_water_fltflt_vec3(
         r0_O, r0_H1, r0_H2, r_unc1_O, r_unc1_H1, r_unc1_H2,
         r_OH_f, r_HH_f, mO_f, mH_f, box_w, has_box,
+        water_position_solver=water_position_solver,
       )
       p_mid_O, p_mid_H1, p_mid_H2 = _r_step_and_am_fltflt_vec3(
         r_unc1_O, r_unc1_H1, r_unc1_H2, r_con1_O, r_con1_H1, r_con1_H2,
@@ -4251,6 +4548,7 @@ def _pure_jax_baoab_pre_force_fltflt(  # noqa: PLR0913
       r_con2_O, r_con2_H1, r_con2_H2 = _settle_water_fltflt_vec3(
         r_con1_O, r_con1_H1, r_con1_H2, r_unc2_O, r_unc2_H1, r_unc2_H2,
         r_OH_f, r_HH_f, mO_f, mH_f, box_w, has_box,
+        water_position_solver=water_position_solver,
       )
       p_fin_O, p_fin_H1, p_fin_H2 = _r_step_and_am_fltflt_vec3(
         r_unc2_O, r_unc2_H1, r_unc2_H2, r_con2_O, r_con2_H1, r_con2_H2,
@@ -4773,6 +5071,7 @@ def _pallas_baoab_pre_force_fltflt_impl(  # noqa: PLR0913
   return_lo_accumulators: bool = False,
   *,
   is_triclinic: bool = False,
+  water_position_solver: str = "horn",
 ) -> tuple[Array, ...]:
   """100% ``float32`` ``(hi, lo)`` ``FltFlt`` Pallas BAOAB pre-force kernel (zero GPU FP64 ops)."""
   box_is_b = in_batched[7] if len(in_batched) > 7 else True
@@ -5123,6 +5422,7 @@ def _pallas_baoab_pre_force_fltflt_impl(  # noqa: PLR0913
         has_morton,
         inv_perm_in,
         is_triclinic=eff_tri,
+        water_position_solver=water_position_solver,
       ),
       False,
     )
@@ -5526,6 +5826,7 @@ def _pallas_baoab_pre_force_fltflt_impl(  # noqa: PLR0913
       q_con1_O, q_con1_H1, q_con1_H2 = _settle_water_fltflt_vec3(
         q0_O, q0_H1, q0_H2, q_unc1_O, q_unc1_H1, q_unc1_H2,
         r_OH_f, r_HH_f, mO_f, mH_f, None, False,
+        water_position_solver=water_position_solver,
       )
       p_mid_O, p_mid_H1, p_mid_H2 = _r_step_and_am_fltflt_vec3(
         q_unc1_O, q_unc1_H1, q_unc1_H2, q_con1_O, q_con1_H1, q_con1_H2,
@@ -5637,6 +5938,7 @@ def _pallas_baoab_pre_force_fltflt_impl(  # noqa: PLR0913
       q_con2_O, q_con2_H1, q_con2_H2 = _settle_water_fltflt_vec3(
         q_con1_O, q_con1_H1, q_con1_H2, q_unc2_O, q_unc2_H1, q_unc2_H2,
         r_OH_f, r_HH_f, mO_f, mH_f, None, False,
+        water_position_solver=water_position_solver,
       )
       p_fin_O, p_fin_H1, p_fin_H2 = _r_step_and_am_fltflt_vec3(
         q_unc2_O, q_unc2_H1, q_unc2_H2, q_con2_O, q_con2_H1, q_con2_H2,
@@ -6730,6 +7032,7 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
   return_lo_accumulators: bool = False,
   *,
   is_triclinic: bool = False,
+  water_position_solver: str = "horn",
 ) -> tuple[Array, ...]:
   """2D-grid ``(B, n_blocks_atom + n_blocks_water + n_blocks_rattle)`` Pallas BAOAB pre-force kernel."""
   use_f64_acc, use_fltflt_acc = _resolve_baoab_accumulator_mode(
@@ -6775,6 +7078,7 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
       momentum_lo=momentum_lo,
       return_lo_accumulators=return_lo_accumulators,
       is_triclinic=is_triclinic,
+      water_position_solver=water_position_solver,
     )
   box_is_b = in_batched[7] if len(in_batched) > 7 else True
   eff_tri = bool(has_box) and _infer_box_is_triclinic(
@@ -7383,6 +7687,7 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
         q0_O, q0_H1, q0_H2, q_unc1_O, q_unc1_H1, q_unc1_H2,
         r_OH_f, r_HH_f, mO_f, mH_f, None, False,
         use_f32_math=use_hybrid_f32_math,
+        water_position_solver=water_position_solver,
       )
       p_mid_O, p_mid_H1, p_mid_H2 = _r_step_and_am_vec3(
         q_unc1_O, q_unc1_H1, q_unc1_H2, q_con1_O, q_con1_H1, q_con1_H2,
@@ -7492,6 +7797,7 @@ def _pallas_baoab_pre_force_batch(  # noqa: PLR0913
         q_con1_O, q_con1_H1, q_con1_H2, q_unc2_O, q_unc2_H1, q_unc2_H2,
         r_OH_f, r_HH_f, mO_f, mH_f, None, False,
         use_f32_math=use_hybrid_f32_math,
+        water_position_solver=water_position_solver,
       )
       p_fin_O, p_fin_H1, p_fin_H2 = _r_step_and_am_vec3(
         q_unc2_O, q_unc2_H1, q_unc2_H2, q_con2_O, q_con2_H1, q_con2_H2,
@@ -8610,8 +8916,10 @@ def pallas_baoab_pre_force(  # noqa: PLR0913
   return_lo_accumulators: bool = False,
   *,
   is_triclinic: bool = False,
+  water_position_solver: str = "horn",
 ) -> tuple[Array, ...]:
   """Fused Pallas pre-force BAOAB + analytical SETTLE + RATTLE integrator step (MK-46 / MK-58 / MK-66)."""
+  check_water_position_solver(water_position_solver)
   interp = (
     ((jax.default_backend() != "gpu") or in_export_context())
     if interpret is None
@@ -8771,6 +9079,7 @@ def pallas_baoab_pre_force(  # noqa: PLR0913
       momentum_lo=mom_lo_in,
       return_lo_accumulators=return_lo_accumulators,
       is_triclinic=bool(is_triclinic or eff_tri_single),
+      water_position_solver=water_position_solver,
     )
 
   @jax.custom_batching.custom_vmap
@@ -9345,6 +9654,7 @@ def settle_langevin(  # noqa: PLR0913
   use_pallas: bool | None = None,
   f64_accumulators: bool | str = False,
   accumulator_mode: str | None = None,
+  water_position_solver: str = "horn",
 ):
   r"""Langevin dynamics integrator with SETTLE constraints for water.
 
@@ -9432,6 +9742,7 @@ def settle_langevin(  # noqa: PLR0913
   Returns:
       (init_fn, apply_fn) pair.
   """
+  check_water_position_solver(water_position_solver)
   force_fn = _make_settle_compatible_force_fn(
     energy_or_force_fn, mass, box, is_force_shaped=is_force_shaped
   )
@@ -9759,6 +10070,7 @@ def settle_langevin(  # noqa: PLR0913
           f64_accumulators=f64_accumulators,
           accumulator_mode=accumulator_mode,
           is_triclinic=_box_is_tri_sl,
+          water_position_solver=water_position_solver,
         )
         force = jnp.asarray(force_fn(pos_f32, **kwargs), dtype=jnp.float32)
       else:
@@ -9787,6 +10099,7 @@ def settle_langevin(  # noqa: PLR0913
           f64_accumulators=f64_accumulators,
           accumulator_mode=accumulator_mode,
           is_triclinic=_box_is_tri_sl,
+          water_position_solver=water_position_solver,
         )
         force = force_fn(position, **kwargs)
       momentum = pallas_baoab_post_force(
@@ -9864,6 +10177,7 @@ def settle_langevin(  # noqa: PLR0913
       mass_hydrogen,
       box,
       water_mask,
+      water_position_solver=water_position_solver,
     )
 
     # OpenMM R-step: momentum correction from constraint impulse.
@@ -9934,6 +10248,7 @@ def settle_langevin(  # noqa: PLR0913
       mass_hydrogen,
       box,
       water_mask,
+      water_position_solver=water_position_solver,
     )
 
     # OpenMM R-step: momentum correction from constraint impulse (minimum-image;
@@ -10055,6 +10370,7 @@ def settle_langevin(  # noqa: PLR0913
           constraint_mask=_c_mask_sl,
           return_pos_f32=True,
           is_triclinic=_box_is_tri_sl,
+          water_position_solver=water_position_solver,
         )
         f_res_1 = force_fn(pos_f32_1, return_pme_force=True, **kwargs)
       else:
@@ -10081,6 +10397,7 @@ def settle_langevin(  # noqa: PLR0913
           constraint_lengths=_c_lengths_sl,
           constraint_mask=_c_mask_sl,
           is_triclinic=_box_is_tri_sl,
+          water_position_solver=water_position_solver,
         )
         f_res_1 = force_fn(pos_1, return_pme_force=True, **kwargs)
       if isinstance(f_res_1, tuple):
@@ -10145,6 +10462,7 @@ def settle_lfmiddle_langevin(  # noqa: PLR0913
   displacement_fn: Callable[..., Array] | None = None,
   use_pallas: bool | None = None,
   f64_accumulators: bool = False,
+  water_position_solver: str = "horn",
 ):
   r"""Langevin + SETTLE with Leimkuhler-Matthews O-step splitting (LFMiddle).
 
@@ -10164,6 +10482,7 @@ def settle_lfmiddle_langevin(  # noqa: PLR0913
   constraint impulse, no angular-momentum restoration, no ``water_mask``). It is not a
   genuine Leimkuhler-Matthews LF-Middle splitting; do not use it to test that idea.
   """
+  check_water_position_solver(water_position_solver)
   if projection_site not in ("post_o", "post_settle_vel", "both"):
     msg = f"invalid projection_site={projection_site!r}; expected post_o|post_settle_vel|both"
     raise ValueError(msg)
@@ -10236,6 +10555,7 @@ def settle_lfmiddle_langevin(  # noqa: PLR0913
     position = settle_positions(
         position, positions_old, water_indices, r_OH, r_HH,
         mass_oxygen, mass_hydrogen, box, water_mask,
+        water_position_solver=water_position_solver,
     )
 
     force = force_fn(position, **kwargs)
@@ -10314,6 +10634,7 @@ def settle_with_nhc(  # noqa: PLR0913
   chain_steps: int = 2,
   sy_steps: int = 3,
   tau: float | None = None,
+  water_position_solver: str = "horn",
 ) -> tuple[Callable, Callable]:
   r"""SETTLE constraints with JAX MD's Nosé-Hoover Chain thermostat.
 
@@ -10349,6 +10670,7 @@ def settle_with_nhc(  # noqa: PLR0913
   Returns:
       (init_fn, apply_fn) tuple for NVT dynamics with NHC + SETTLE.
   """
+  check_water_position_solver(water_position_solver)
   # Get JAX MD's proven Nosé-Hoover Chain integrator
   nhc_init, nhc_apply = simulate.nvt_nose_hoover(
 
@@ -10393,6 +10715,7 @@ def settle_with_nhc(  # noqa: PLR0913
       mass_oxygen,
       mass_hydrogen,
       box,
+      water_position_solver=water_position_solver,
     )
 
     # Recompute forces after constraining positions
@@ -10686,6 +11009,7 @@ def settle_csvr(  # noqa: PLR0913
   max_shake_iter: int = 25,
   displacement_fn: Callable[..., Array] | None = None,
   is_force_shaped: bool = False,
+  water_position_solver: str = "horn",
   **kwargs,
 ) -> tuple[Callable, Callable]:
   r"""CSVR (Bussi velocity-rescaling) thermostat integrator with SETTLE constraints.
@@ -10738,6 +11062,7 @@ def settle_csvr(  # noqa: PLR0913
   Returns:
       (init_fn, apply_fn) following JAX-MD convention.
   """
+  check_water_position_solver(water_position_solver)
   # AKMA time unit = 48.888 fs; 1 fs ≈ 0.02046 AKMA
   _ONE_FS_AKMA = 1.0 / 48.88821291839
   if dt >= _ONE_FS_AKMA:
@@ -10833,6 +11158,7 @@ def settle_csvr(  # noqa: PLR0913
         mass_hydrogen,
         box,
         water_mask,
+        water_position_solver=water_position_solver,
       )
 
     # === Force eval (at constrained positions) ===
@@ -11254,6 +11580,7 @@ def settle_csvr_npt(  # noqa: PLR0913
   max_shake_iter: int = 25,
   displacement_fn: Callable[..., Array] | None = None,
   is_force_shaped: bool = False,
+  water_position_solver: str = "horn",
   **kwargs,
 ) -> tuple[Callable, Callable]:
   r"""NPT barostat integrator combining CSVR thermostat with stochastic cell rescaling.
@@ -11324,6 +11651,7 @@ def settle_csvr_npt(  # noqa: PLR0913
       Miyamoto, S., & Kollman, P. A. (1992). SETTLE: An analytical version of the SHAKE
       and RATTLE algorithm for rigid water models. J. Comput. Chem., 13(8), 952-962.
   """
+  check_water_position_solver(water_position_solver)
 
   force_fn = _make_settle_compatible_force_fn(energy_or_force_fn, mass, box_init, is_force_shaped=is_force_shaped)
   try:
@@ -11475,6 +11803,7 @@ def settle_csvr_npt(  # noqa: PLR0913
         mass_hydrogen,
         _box,
         water_mask,
+        water_position_solver=water_position_solver,
       )
 
     # Box volume

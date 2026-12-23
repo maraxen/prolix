@@ -1213,6 +1213,11 @@ class EnsemblePlan(Generic[_TrajT_co]):
             bundles = [bundles]
         self.bundles = list(bundles)
         self.knob_surface = knob_surface
+        self.water_position_solver: str = (
+            str(knob_surface.constraints.water_position_solver)
+            if knob_surface is not None
+            else "horn"
+        )
         ks_pallas = knob_surface.pallas if knob_surface is not None else None
         ks_thermo = knob_surface.thermostat if knob_surface is not None else None
         ks_baro = knob_surface.barostat if knob_surface is not None else None
@@ -2609,6 +2614,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
                             morton_inv_perm=inv_n, morton_pad=n_act_pad,
                             prebuilt_soa=(px_f, py_f, pz_f, mxh_f, myh_f, mzh_f, fx_f, fy_f, fz_f, soa_plan),
                             **_pre_tri_kw,
+                            water_position_solver=self.water_position_solver,
                         )
 
                     def _unfused_with_cmm(op: Any) -> tuple[Any, ...]:
@@ -2628,6 +2634,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
                             morton_inv_perm=inv_n, morton_pad=n_act_pad,
                             prebuilt_soa=(px_u, py_u, pz_u, mx_c, my_c, mz_c, fx_u, fy_u, fz_u, soa_plan),
                             **_pre_tri_kw,
+                            water_position_solver=self.water_position_solver,
                         )
 
                     state_tuple = (px_s, py_s, pz_s, mxh_s, myh_s, mzh_s, fx_s, fy_s, fz_s, seeds_s)
@@ -2658,6 +2665,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
                     morton_inv_perm=inv_n, morton_pad=n_act_pad,
                     prebuilt_soa=(px, py, pz, mx, my, mz, fx_m, fy_m, fz_m, soa_plan),
                     **_pre_tri_kw,
+                    water_position_solver=self.water_position_solver,
                 )
                 if press_atm is None:
                     _, fx_m, fy_m, fz_m = _eval_morton_forces(px_m, py_m, pz_m, tp_c, box_c, G_c, G6_c, False)
@@ -2915,6 +2923,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
                 ks_hash = id(self.knob_surface)
             cache_key = (
                 "morton_soa_v36",
+                self.water_position_solver,
                 tuple(id(b) for b in bundles),
                 integration_prefix,
                 float(gamma),
@@ -3479,6 +3488,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
                     n_active_waters=n_waters_real, f64_accumulators=f64_acc, accumulator_mode=eff_acc_mode_rk, fuse_prev_post=False,
                     morton_inv_perm=ident_inv, morton_pad=N,
                     prebuilt_soa=(px, py, pz, mx, my, mz, fx, fy, fz, soa_plan),
+                    water_position_solver=self.water_position_solver,
                 )
                 f_cur = _eval_ragged_forces(
                     jnp.stack([px_f32.reshape(B, N), py_f32.reshape(B, N), pz_f32.reshape(B, N)], axis=-1),
@@ -3497,6 +3507,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
                         n_active_waters=n_waters_real, f64_accumulators=f64_acc, accumulator_mode=eff_acc_mode_rk, fuse_prev_post=True,
                         morton_inv_perm=ident_inv, morton_pad=N,
                         prebuilt_soa=(px_s, py_s, pz_s, mxh_s, myh_s, mzh_s, fx_s, fy_s, fz_s, soa_plan),
+                        water_position_solver=self.water_position_solver,
                     )
                     fs = _eval_ragged_forces(
                         jnp.stack([pxf_s.reshape(B, N), pyf_s.reshape(B, N), pzf_s.reshape(B, N)], axis=-1),
@@ -3578,6 +3589,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
         if can_cache:
             cache_key = (
                 "ragged_mk68_v35",
+                self.water_position_solver,
                 tuple(id(b) for b in bundles),
                 integration_prefix,
                 float(gamma),
@@ -4928,6 +4940,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
                         int(nl_update_every),
                         bool(use_flash_forces),
                         nb_cfg,
+                        self.water_position_solver,
                         use_pallas,
                         use_pallas_pme,
                         bool(jax.config.read("jax_enable_x64")),
@@ -5950,6 +5963,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
             max_shake_iter=max_shake_si,
             f64_accumulators=f64_acc,
             accumulator_mode=eff_acc_si,
+            water_position_solver=self.water_position_solver,
         )
 
         key = jax.random.PRNGKey(jnp.asarray(seed, dtype=jnp.uint32))
@@ -6043,6 +6057,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
             is_force_shaped=True,
             f64_accumulators=f64_acc,
             accumulator_mode=eff_acc_fr,
+            water_position_solver=self.water_position_solver,
         )
 
         @jax.jit
