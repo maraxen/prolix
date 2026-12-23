@@ -132,6 +132,7 @@ from prolix.physics.settle import (
     _pallas_baoab_post_soa,
     _pallas_baoab_pre_force_batch,
     build_baoab_soa_static_plan,
+    check_water_positions_finite,
     validate_precision_accumulator_mode,
 )
 from prolix.types.bundles import MolecularBundle
@@ -6591,9 +6592,25 @@ class ProlixContext:
 
     # --- Step Rollout ---
     def step(self, steps: int) -> None:
-        """Advance simulation rollout by `steps` steps."""
+        """Advance simulation rollout by `steps` steps.
+
+        With ``water_position_solver="reference_shake"`` this raises ``FloatingPointError`` if a
+        water solve failed (checked once on the returned positions), and ``ValueError`` for the
+        Brownian scheme.
+        """
         if steps <= 0:
             return
+        shake = self._config.water_position_solver != "horn"
+        if shake and self._effective_integrator_scheme() == "brownian":
+            raise ValueError(
+                "water_position_solver='reference_shake' is not supported with the brownian "
+                "scheme: its unprojected noise displaces waters too far for the constraint solve."
+            )
+        self._step_impl(steps)
+        if shake:
+            check_water_positions_finite(self._positions)
+
+    def _step_impl(self, steps: int) -> None:
 
         # Extract integrator properties in AKMA
         ig_any = cast("Any", self._integrator)
@@ -7013,7 +7030,13 @@ class ProlixContext:
                     self._rebuild_gbsa_tile_list(pos_f32)
 
             # Reconstruct virtual sites & apply constraints
-            self.applyConstraints()
+            if self._config.water_position_solver == "horn":
+                self.applyConstraints()
+            else:
+                # applyConstraints is a Horn snap: do not mix it into a reference_shake run.
+                self._sync_bundle_box()
+                self.computeVirtualSites()
+                self._gbsa_forces_dirty = True
 
             # Attempt barostat volume move at frequency boundary
             if (
@@ -8050,7 +8073,11 @@ class ProlixContext:
             self._positions = self._converted_system.compute_virtual_sites(self._positions)
 
     def applyConstraints(self, tolerance: float = 1e-5) -> None:
-        """Apply distance constraints on current positions (SETTLE and SHAKE)."""
+        """Apply distance constraints on current positions (SETTLE and SHAKE).
+
+        This is a self-referenced snap and always uses the Horn water fit, whatever
+        ``water_position_solver`` says.
+        """
         self._sync_bundle_box()
         masses = self._bundle.masses[: self._n_particles]
         self._positions = self._snap_constraints.apply_positions(

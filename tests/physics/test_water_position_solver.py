@@ -7,6 +7,8 @@ by (a) agreement with an independent numpy SHAKE (arm D of ``bench_water_constra
 
 from __future__ import annotations
 
+import ast
+from pathlib import Path
 from typing import Any
 
 import jax
@@ -292,7 +294,7 @@ def test_kernel_matches_helper_composition_at_gamma_zero():
 
 
 def test_fltflt_kernel_path_receives_option():
-    """The fltflt accumulator path honours the option."""
+    """The fltflt accumulator mode honours the option (interpret mode runs the pure-JAX mirror)."""
     x0, _ = _waters(n=16)
     p0 = _rigid_body_momenta(x0)
     shake_x, _ = _kernel_pre_force(_flat(x0), _flat(p0), 0.04, SHAKE, accumulator_mode="fltflt")
@@ -358,3 +360,261 @@ def test_stated_convergence_bound(dtype, use_f32_math, bond_tol):
         use_f32_math=use_f32_math, water_position_solver=SHAKE,
     )
     assert _bond_error(_unlanes(atoms).astype(np.float64)) < bond_tol
+
+
+# --- Failure detection -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("path", ["settle_positions", "vec3", "fltflt"])
+def test_unconverged_water_is_non_finite_not_silently_wrong(path):
+    """Grossly distorted waters come back non-finite; every finite water satisfies its bonds."""
+    old, new = _waters(n=2048, angle=0.0, noise=0.3, seed=7)
+    if path == "settle_positions":
+        got = _settle(old, new, water_position_solver=SHAKE)
+    elif path == "vec3":
+        got = _unlanes(
+            settle._settle_water_vec3(
+                *_lanes(old), *_lanes(new), ROH, RHH, MO, MH, None, False,
+                water_position_solver=SHAKE,
+            )
+        )
+    else:
+        def lift(x) -> tuple[Any, Any, Any]:
+            """Component lanes as FltFlt pairs."""
+            a, b, c = (tuple(ff_from_float64(v) for v in atom) for atom in _lanes(x))
+            return a, b, c
+
+        atoms = settle._settle_water_fltflt_vec3(
+            *lift(old), *lift(new), ROH, RHH, MO, MH, None, False, water_position_solver=SHAKE
+        )
+        got = _unlanes([[ff_to_float64(v) for v in atom] for atom in atoms])
+    finite = np.isfinite(got).all(axis=(1, 2))
+    assert (~finite).any() and finite.any()
+    assert _bond_error(got[finite]) < 1e-5
+    with pytest.raises(FloatingPointError, match="reference_shake"):
+        settle.check_water_positions_finite(jnp.asarray(got))
+
+
+def test_degenerate_reference_is_reported():
+    """A collinear, zero-length reference cannot be solved and must not pass."""
+    old, new = _waters(n=2)
+    old[1] = old[1, :1]
+    got = _settle(old, new, water_position_solver=SHAKE)
+    assert np.isfinite(got[0]).all()
+    assert not np.isfinite(got[1]).any()
+
+
+# --- Routing through the public objects --------------------------------------------------------
+
+
+def test_every_kernel_call_site_passes_the_option():
+    """Static guard for call sites that CPU tests cannot execute (Pallas fltflt and vec3)."""
+    tree = ast.parse(Path(settle.__file__).read_text())
+    names = {"_settle_water_vec3", "_settle_water_fltflt_vec3", "_settle_water_batch"}
+    calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in names
+    ]
+    assert {c.func.id for c in calls if isinstance(c.func, ast.Name)} == names
+    from prolix.api import ensemble_plan
+    from prolix.openmm import context as context_module
+
+    for module in (ensemble_plan, context_module):
+        calls += [
+            node
+            for node in ast.walk(ast.parse(Path(module.__file__).read_text()))
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_pallas_baoab_pre_force_batch"
+        ]
+    for call in calls:
+        values = [k.value for k in call.keywords if k.arg == "water_position_solver"]
+        assert values, f"line {call.lineno}: water_position_solver not passed"
+        # A forwarded variable, not a hard-coded name.
+        assert not isinstance(values[0], ast.Constant), f"line {call.lineno}: hard-coded solver"
+
+
+@pytest.mark.skipif(jax.default_backend() != "gpu", reason="compiled Pallas kernels need a GPU")
+@pytest.mark.parametrize("accumulator_mode", [None, "fltflt"], ids=["default", "fltflt"])
+def test_compiled_kernel_call_sites_honour_option(accumulator_mode):
+    """The compiled kernels (not the interpret mirror) give the SHAKE answer, not Horn."""
+    x0, _ = _waters(n=16)
+    p0 = _rigid_body_momenta(x0)
+
+    def run(solver, interpret, mode):
+        """One compiled or interpreted pre-force call."""
+        mass = jnp.asarray(np.tile(MASSES, 16)[:, None])
+        out = settle.pallas_baoab_pre_force(
+            _flat(x0), _flat(p0), jnp.zeros((48, 3)), mass, jax.random.PRNGKey(0), _indices(16),
+            None, None, 0.04, 0.0, 0.0, interpret=interpret, accumulator_mode=mode,
+            water_position_solver=solver,
+        )
+        return np.asarray(out[0]).reshape(16, 3, 3)
+
+    shake = run(SHAKE, False, accumulator_mode)
+    np.testing.assert_allclose(shake, run(SHAKE, True, None), rtol=0, atol=1e-5)
+    assert np.max(np.abs(shake - run("horn", False, accumulator_mode))) > 1e-7
+
+
+def _openmm_waters(n_side: int = 2) -> tuple[Any, Any, np.ndarray]:
+    """A small periodic rigid-water box as ``(topology, system, positions_nm)``."""
+    openmm = pytest.importorskip("openmm")
+    app, unit = openmm.app, openmm.unit
+    box_nm = 2.2
+    system = openmm.System()
+    system.setDefaultPeriodicBoxVectors(
+        openmm.Vec3(box_nm, 0, 0), openmm.Vec3(0, box_nm, 0), openmm.Vec3(0, 0, box_nm)
+    )
+    topology = app.Topology()
+    topology.setUnitCellDimensions(openmm.Vec3(box_nm, box_nm, box_nm) * unit.nanometer)
+    chain = topology.addChain()
+    nb = openmm.NonbondedForce()
+    nb.setNonbondedMethod(openmm.NonbondedForce.PME)
+    nb.setCutoffDistance(0.85 * unit.nanometer)
+    template = _template() / 10.0
+    positions = []
+    for w in range(n_side**3):
+        res = topology.addResidue("HOH", chain)
+        atoms = [
+            topology.addAtom(name, app.Element.getBySymbol(name[0]), res)
+            for name in ("O", "H1", "H2")
+        ]
+        topology.addBond(atoms[0], atoms[1])
+        topology.addBond(atoms[0], atoms[2])
+        base = 3 * w
+        for mass, charge, sigma, eps in ((MO, -0.834, 0.315, 0.636), (MH, 0.417, 0.04, 0.0),
+                                         (MH, 0.417, 0.04, 0.0)):
+            system.addParticle(mass)
+            nb.addParticle(charge, sigma, eps)
+        for i, j, length in ((0, 1, ROH), (0, 2, ROH), (1, 2, RHH)):
+            system.addConstraint(base + i, base + j, length / 10.0)
+            nb.addException(base + i, base + j, 0.0, 0.1, 0.0)
+        cell = np.array([w % n_side, (w // n_side) % n_side, w // n_side**2])
+        positions.append(template + (cell + 0.5) * box_nm / n_side)
+    system.addForce(nb)
+    return topology, system, np.concatenate(positions)
+
+
+def _assert_option_reached(run) -> None:
+    """Horn, SHAKE, Horn in one process (stale caches would repeat the first).
+
+    The second Horn run is the control: it measures run-to-run scatter, so a difference from
+    SHAKE cannot be noise from an unseeded generator.
+    """
+    horn, shake, again = run("horn"), run(SHAKE), run("horn")
+    assert np.isfinite(shake).all()
+    scatter = np.max(np.abs(horn - again))
+    assert scatter < 1e-7
+    assert np.max(np.abs(horn - shake)) > max(1e-6, 10.0 * scatter)
+
+
+def _plan_positions(plan, **run_kw) -> np.ndarray:
+    out = plan.run(10, dt=2.0, kT=0.6, seed=3, gamma=1.0, **run_kw)
+    trajs = out if isinstance(out, list) else [out]
+    return np.concatenate([np.asarray(t.positions)[-1] for t in trajs])
+
+
+# Run modes chosen to cross the module-level plan caches. Which cache the Morton and ragged
+# runners hit depends on the backend; this list does not force them.
+_PLAN_CASES = {
+    "trajectory": ((2,), {}),
+    "inference": ((2,), {"run_mode": "inference"}),
+    "inference_two_same": ((2, 2), {"run_mode": "inference"}),
+    "inference_two_sizes": ((2, 3), {"run_mode": "inference"}),
+}
+
+
+@pytest.mark.parametrize("case", list(_PLAN_CASES))
+@pytest.mark.parametrize("use_pallas", [False, True], ids=["pure_jax", "pallas_interpret"])
+def test_from_openmm_systems_honours_config_solver(use_pallas, case):
+    """``config.water_position_solver`` reaches the run without an explicit knob surface."""
+    from prolix.api.ensemble_plan import EnsemblePlan
+
+    sides, run_kw = _PLAN_CASES[case]
+    boxes = [_openmm_waters(n) for n in sides]
+
+    def run(solver):
+        """Final positions for one solver."""
+        plan = EnsemblePlan.from_openmm_systems(
+            [b[1] for b in boxes],
+            [b[2] for b in boxes],
+            config=ProlixOpenMMConfig(water_position_solver=solver, pallas_interpret=True),
+            use_pallas=use_pallas,
+            use_pallas_pme=False,
+        )
+        assert plan.water_position_solver == solver
+        return _plan_positions(plan, **run_kw)
+
+    _assert_option_reached(run)
+
+
+def test_from_openmm_systems_rejects_conflicting_knob_surface():
+    """A SHAKE config with a Horn knob surface is an error, not a silent Horn run."""
+    from prolix.api.ensemble_plan import EnsemblePlan
+    from prolix.knob_surface import KnobSurface
+
+    _, system, pos = _openmm_waters()
+    with pytest.raises(ValueError, match="disagrees"):
+        EnsemblePlan.from_openmm_systems(
+            [system],
+            [pos],
+            config=ProlixOpenMMConfig(water_position_solver=SHAKE),
+            knob_surface=KnobSurface(),
+        )
+
+
+def test_context_honours_option_and_rejects_brownian():
+    """``ProlixContext.step`` uses the solver; Brownian dynamics refuses it."""
+    openmm = pytest.importorskip("openmm")
+    from prolix.openmm.context import ProlixContext
+
+    unit = openmm.unit
+    _, system, pos = _openmm_waters()
+
+    def context(integrator, solver):
+        """A context at the starting positions."""
+        ctx = ProlixContext(
+            system,
+            integrator,
+            config=ProlixOpenMMConfig(
+                water_position_solver=solver, pallas_interpret=True, precision="mixed"
+            ),
+        )
+        ctx.setPositions(pos * unit.nanometer)
+        return ctx
+
+    def run(solver):
+        """Ten Langevin steps from fixed velocities."""
+        integrator = openmm.LangevinMiddleIntegrator(300.0, 1.0, 0.002)
+        integrator.setRandomNumberSeed(5)
+        ctx = context(integrator, solver)
+        ctx.setVelocitiesToTemperature(300.0 * unit.kelvin, 11)
+        ctx.step(10)
+        positions_nm = ctx.getState(getPositions=True).getPositions(asNumpy=True)._value
+        return 10.0 * np.asarray(positions_nm)  # Angstrom, as the other helpers
+
+    _assert_option_reached(run)
+    with pytest.raises(ValueError, match="brownian"):
+        context(openmm.BrownianIntegrator(300.0, 1.0, 0.002), SHAKE).step(1)
+
+
+def test_batch_simulation_honours_option():
+    """``ProlixBatchSimulation.step`` uses the solver."""
+    openmm = pytest.importorskip("openmm")
+    from prolix.openmm.simulation import ProlixBatchSimulation
+
+    _, system, pos = _openmm_waters()
+
+    def run(solver):
+        """Ten steps of two replicas."""
+        sim = ProlixBatchSimulation(
+            [system, system],
+            openmm.LangevinMiddleIntegrator(300.0, 1.0, 0.002),
+            positions_list=[pos, pos],
+            config=ProlixOpenMMConfig(water_position_solver=solver, pallas_interpret=True),
+        )
+        sim.step(10)
+        return np.asarray(sim._positions_akma[0])
+
+    _assert_option_reached(run)

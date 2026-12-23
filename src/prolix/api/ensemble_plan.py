@@ -76,6 +76,7 @@ from prolix.constants import COULOMB_CONSTANT
 from prolix.export import in_export_context
 from prolix.ffi.spme import can_use_ffi_spme, ffi_spme_fused_f32, require_ffi_spme
 from prolix.knob_surface import (
+    ConstraintControls,
     KnobSurface,
     NonbondedControls,
     PallasControls,
@@ -138,6 +139,7 @@ from prolix.physics.settle import (
     _pallas_baoab_post_soa,
     _pallas_baoab_pre_force_batch,
     build_baoab_soa_static_plan,
+    check_water_positions_finite,
     settle_langevin,
     validate_precision_accumulator_mode,
 )
@@ -777,6 +779,20 @@ def _encode_bundle_nl(nbr: Any, bundle: Any) -> Any:
         idx=encoded_idx,
         max_k_tiles=nl_mod._max_k_tiles_from_idx(encoded_idx),
     )
+
+
+def _raise_on_unconverged_water(run: Any) -> Any:
+    """Under ``reference_shake``, check the positions ``EnsemblePlan.run`` returns (once per call)."""
+
+    @functools.wraps(run)
+    def _wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
+        out = run(self, *args, **kwargs)
+        if self.water_position_solver != "horn":
+            for traj in out if isinstance(out, list) else [out]:
+                check_water_positions_finite(traj.positions)
+        return out
+
+    return _wrapped
 
 
 def _extract_water_settle_params(
@@ -3830,6 +3846,16 @@ class EnsemblePlan(Generic[_TrajT_co]):
                 union_spec = _union_shape_spec(specs)
                 bundles = [_re_pad_bundle_to_spec(b, union_spec) for b in bundles]
 
+        cfg_solver = str(getattr(config, "water_position_solver", "horn"))
+        if (
+            knob_surface is not None
+            and cfg_solver not in {"horn", knob_surface.constraints.water_position_solver}
+        ):
+            raise ValueError(
+                f"config.water_position_solver={cfg_solver!r} disagrees with knob_surface "
+                f"({knob_surface.constraints.water_position_solver!r})."
+            )
+
         eff_ks = knob_surface
         if eff_ks is None and first_conv is not None:
             conv_nb_method = str(getattr(first_conv, "nonbonded_method", "pme")).strip().lower()
@@ -3862,6 +3888,11 @@ class EnsemblePlan(Generic[_TrajT_co]):
             else:
                 eff_cmm_omm = 0
             eff_ks = KnobSurface(
+                constraints=ConstraintControls(
+                    water_position_solver=str(
+                        getattr(config, "water_position_solver", "horn")
+                    ),
+                ),
                 thermostat=ThermostatControls(
                     cmm_frequency=(
                         int(cmm_frequency) if cmm_frequency is not None else eff_cmm_omm
@@ -4095,6 +4126,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
                 "pressure setting (run(), EnsemblePlan() or KnobSurface.barostat)."
             )
 
+    @_raise_on_unconverged_water
     def run(  # noqa: PLR0913
         self,
         n_steps: int,

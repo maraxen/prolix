@@ -76,6 +76,12 @@ class ProlixOpenMMConfig:
       - Lengths: Ångströms (Å)
       - Energies: kcal/mol
       - Time: AKMA time / step count
+
+    ``water_position_solver="reference_shake"`` does not reach: ``applyConstraints`` and other
+    self-referenced snaps (also after minimisation and barostat moves), the CSVR-NPT
+    re-projection, ``step_system``, the Langevin potential propagator, ``prolix.simulate``,
+    the ``api.export_run`` smoke diagnostics, and benchmarks that call the kernels or
+    ``settle_positions`` without passing the keyword. These stay on the Horn fit.
     """
 
     # --- Precision ---

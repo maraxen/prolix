@@ -410,6 +410,42 @@ WATER_POSITION_SOLVERS: tuple[str, ...] = ("horn", "reference_shake")
 _SHAKE_WATER_ITERS: int = 5
 
 
+# Largest accepted | |bond|^2 - L^2 | (A^2) after the fixed iterations, by residual precision.
+_SHAKE_SIGMA_TOL_F64: float = 1e-8
+_SHAKE_SIGMA_TOL_F32: float = 1e-5
+_SHAKE_SIGMA_TOL_FLTFLT: float = 1e-6
+
+
+def check_water_positions_finite(positions: Any) -> None:
+  """Host check for ``"reference_shake"``: raise if any returned position is not finite.
+
+  The solver sets unconverged waters non-finite (`_shake_water_poison`), so this is how that
+  failure reaches the caller. Call once per public run/step call, never inside a traced loop;
+  traced values are skipped.
+  """
+  if isinstance(positions, jax.core.Tracer):
+    return
+  if not bool(jnp.all(jnp.isfinite(positions))):
+    msg = (
+      "water_position_solver='reference_shake': non-finite positions. A water constraint solve "
+      "did not converge (distorted or degenerate reference, or a very large step), or the "
+      "simulation blew up otherwise. No fallback to the Horn fit is applied."
+    )
+    raise FloatingPointError(msg)
+
+
+def _shake_water_poison(sigma: tuple[Array, Array, Array], tol: float) -> Array:
+  """Zero where all three residuals are within ``tol``, else ``inf`` (also for NaN residuals).
+
+  Added to the constrained positions so an unconverged water cannot pass as a result.
+  """
+  dtype = sigma[0].dtype
+  zero = jnp.asarray(0.0, dtype=dtype)
+  limit = jnp.asarray(tol, dtype=dtype)
+  ok = (jnp.abs(sigma[0]) <= limit) & (jnp.abs(sigma[1]) <= limit) & (jnp.abs(sigma[2]) <= limit)
+  return jnp.where(ok, zero, jnp.asarray(float("inf"), dtype=dtype))
+
+
 def check_water_position_solver(name: str) -> str:
   """Return ``name`` if it is a known water position solver, else raise ``ValueError``."""
   if name not in WATER_POSITION_SOLVERS:
@@ -487,12 +523,12 @@ def _shake_water_core(
   Newton from ``g = 0`` with a fixed ``n_iters``. The residual is evaluated in the input dtype;
   ``jac_dtype`` (e.g. float32 under float64 state) is used only for the Jacobian solve.
 
-  Convergence (numpy check in ``tests/physics/test_water_position_solver.py``): from a rigid
+  Convergence (checked in ``tests/physics/test_water_position_solver.py``): from a rigid
   reference, 5 iterations reach the rounding floor for rigid-body rotations up to 0.5 rad per
-  constraint application plus per-atom displacements of standard deviation 0.05 A. The reference
-  need not be exactly rigid (lengths still converge), but a degenerate or grossly distorted
-  reference, or a large rotation (0.8 rad with 0.1 A displacements diverges), does not converge
-  and is not detected here.
+  constraint application plus per-atom displacements of standard deviation 0.05 A. The limit is
+  set mainly by the NON-RIGID per-atom displacement (some waters fail at 0.1 A), less by rotation.
+  The reference need not be exactly rigid, but a degenerate or grossly distorted one fails.
+  A water whose final residual exceeds the tolerance is returned non-finite.
   """
   dtype = o_new[0].dtype
   j_dtype = dtype if jac_dtype is None else jac_dtype
@@ -543,9 +579,17 @@ def _shake_water_core(
     g = tuple(g[k] - delta[k].astype(dtype) for k in range(3))
 
   d_o, d_h1, d_h2 = _displacements(g)
-  o_c = (o_new[0] - d_o[0], o_new[1] - d_o[1], o_new[2] - d_o[2])
-  h1_c = (h1_new[0] + d_h1[0], h1_new[1] + d_h1[1], h1_new[2] + d_h1[2])
-  h2_c = (h2_new[0] + d_h2[0], h2_new[1] + d_h2[1], h2_new[2] + d_h2[2])
+  b1 = tuple(u1[a] + d_h1[a] + d_o[a] for a in range(3))
+  b2 = tuple(u2[a] + d_h2[a] + d_o[a] for a in range(3))
+  b3 = tuple(b2[a] - b1[a] for a in range(3))
+  sigma = tuple(
+    b[0] * b[0] + b[1] * b[1] + b[2] * b[2] - len_sq[k] for k, b in enumerate((b1, b2, b3))
+  )
+  tol = _SHAKE_SIGMA_TOL_F32 if dtype == jnp.float32 else _SHAKE_SIGMA_TOL_F64
+  bad = _shake_water_poison(cast("Any", sigma), tol)
+  o_c = (o_new[0] - d_o[0] + bad, o_new[1] - d_o[1] + bad, o_new[2] - d_o[2] + bad)
+  h1_c = (h1_new[0] + d_h1[0] + bad, h1_new[1] + d_h1[1] + bad, h1_new[2] + d_h1[2] + bad)
+  h2_c = (h2_new[0] + d_h2[0] + bad, h2_new[1] + d_h2[1] + bad, h2_new[2] + d_h2[2] + bad)
   return o_c, h1_c, h2_c
 
 
@@ -3570,9 +3614,19 @@ def _shake_water_fltflt_core(
     g = tuple(ff_add_f32(g[k], zero_f - delta[k]) for k in range(3))
 
   d_o, d_h1, d_h2 = _displacements(g)
-  o_c = tuple(ff_sub(o_new[a], d_o[a]) for a in range(3))
-  h1_c = tuple(ff_add(h1_new[a], d_h1[a]) for a in range(3))
-  h2_c = tuple(ff_add(h2_new[a], d_h2[a]) for a in range(3))
+  b1 = tuple(ff_add(u1[a], ff_add(d_h1[a], d_o[a])) for a in range(3))
+  b2 = tuple(ff_add(u2[a], ff_add(d_h2[a], d_o[a])) for a in range(3))
+  b3 = tuple(ff_sub(b2[a], b1[a]) for a in range(3))
+  sigma = tuple(
+    ff_to_f32(
+      ff_sub(ff_add(ff_add(_ff_sq(b[0]), _ff_sq(b[1])), _ff_sq(b[2])), len_sq[k])
+    )
+    for k, b in enumerate((b1, b2, b3))
+  )
+  bad = _shake_water_poison(cast("Any", sigma), _SHAKE_SIGMA_TOL_FLTFLT)
+  o_c = tuple(ff_add_f32(ff_sub(o_new[a], d_o[a]), bad) for a in range(3))
+  h1_c = tuple(ff_add_f32(ff_add(h1_new[a], d_h1[a]), bad) for a in range(3))
+  h2_c = tuple(ff_add_f32(ff_add(h2_new[a], d_h2[a]), bad) for a in range(3))
   return cast("Any", (o_c, h1_c, h2_c))
 
 
@@ -11655,6 +11709,9 @@ def settle_csvr_npt(  # noqa: PLR0913
 
       Miyamoto, S., & Kollman, P. A. (1992). SETTLE: An analytical version of the SHAKE
       and RATTLE algorithm for rigid water models. J. Comput. Chem., 13(8), 952-962.
+
+  The position re-projection after the box rescale is self-referenced and always uses the Horn
+  fit; ``water_position_solver`` applies to the dynamic constraint step only.
   """
   check_water_position_solver(water_position_solver)
 
@@ -11868,7 +11925,7 @@ def settle_csvr_npt(  # noqa: PLR0913
     if water_indices is not None and water_indices.shape[0] > 0:
       position = settle_positions(
         positions_unconstrained=scaled_positions,
-        positions_old=scaled_positions,  # Use scaled positions as reference: fix geometry around correctly-placed O
+        positions_old=scaled_positions,  # Self-referenced snap after box scaling; stays on the Horn fit
         water_indices=water_indices,
         r_OH=r_OH,
         r_HH=r_HH,
