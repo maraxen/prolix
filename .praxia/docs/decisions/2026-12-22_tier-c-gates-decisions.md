@@ -135,3 +135,14 @@ No full text read; no published eps equivalence tolerance; no same-protocol tabl
 - implemented_by: [".praxia/docs/specs/261222_tier-c-statistics-tooling.md"]
 - status: active
 - tags: ["tier-c","equilibration"]
+
+### D-07: Release-script correlations report no value instead of 1.0 for NaN or constant profiles
+- id: D-07
+- date: 2026-12-22
+- decision: In the release validation script, the C-alpha RMSF and H-bond persistence correlations between Prolix and OpenMM stop defaulting to 1.0 when a profile contains NaN or is constant. They report no value plus a visible flag, never counted as a pass.
+- owner_quote: Fix now (Recommended)
+- source: AskUserQuestion, 2026-12-22
+- premises: ["A NaN or constant profile yields r=1.0 (verified by reading _release_observables_helpers.py on feat/7244-tier-c-stats, lines 2040-2052; not run)"]
+- implemented_by: ["scripts/validation/_release_observables_helpers.py"]
+- status: active
+- tags: ["tier-c","validation"]
