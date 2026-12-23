@@ -36,4 +36,6 @@ bth run \
     ${CAMPAIGN_ID:+--campaign-id "${CAMPAIGN_ID}"} \
     --tags parity-ladder \
     --output-paths "${OUT}" \
-    -- bash scripts/slurm/openmm_cuda_python.sh "${DRIVER}" --ff19sb "${FF19SB}" --work "${WORK}" --out "${OUT}"
+    -- uv run --no-sync python "${DRIVER}" \
+    --openmm-python "${PWD}/scripts/slurm/openmm_cuda_python.sh" \
+    --ff19sb "${FF19SB}" --work "${WORK}" --out "${OUT}"

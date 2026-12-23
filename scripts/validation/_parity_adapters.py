@@ -387,12 +387,23 @@ def run_prolix(inputs: dict, *, finite_difference: bool = False) -> dict:
 
     live = [e for e in exc_rows if e[2] != 0.0 or e[4] != 0.0]
     pairs32, scales_vdw, scales_elec = s.exception_pairs, s.excl_scales_vdw, s.excl_scales_elec
-    if pairs32 is None or scales_vdw is None or scales_elec is None:
-        raise RuntimeError("bundle carries no exclusion or exception tables")
-    if len(live) != pairs32.shape[0]:
+    if scales_vdw is None or scales_elec is None:
+        raise RuntimeError("bundle carries no exclusion tables")
+    # An empty exception table is None in the PhysicsSystem (the solute-zeroed inputs).
+    if len(live) != (0 if pairs32 is None else pairs32.shape[0]):
         raise RuntimeError("exception table is reordered; float64 substitution would misalign")
     box64 = np.asarray(inputs["box"], dtype=np.float64)
+    exception_fields = {}
+    if live:
+        exception_fields = {
+            "exception_sigmas": a64([e[3] for e in live]),
+            "exception_epsilons": a64([e[4] for e in live]),
+            "exception_chargeprods": a64([e[2] for e in live]),
+            "exception_mask": jnp.ones(len(live), dtype=bool),
+            "exception_pairs": jnp.asarray([[e[0], e[1]] for e in live], dtype=jnp.int32),
+        }
     s64 = s.replace(
+        **exception_fields,
         positions=a64(inputs["positions"]),
         charges=a64(inputs["charges"]),
         sigmas=a64(inputs["sigmas"]),
@@ -401,11 +412,6 @@ def run_prolix(inputs: dict, *, finite_difference: bool = False) -> dict:
         pme_alpha=float(inputs["alpha"]),
         excl_scales_vdw=scales_vdw.astype(jnp.float64),
         excl_scales_elec=scales_elec.astype(jnp.float64),
-        exception_sigmas=a64([e[3] for e in live]),
-        exception_epsilons=a64([e[4] for e in live]),
-        exception_chargeprods=a64([e[2] for e in live]),
-        exception_mask=jnp.ones(len(live), dtype=bool),
-        exception_pairs=jnp.asarray([[e[0], e[1]] for e in live], dtype=jnp.int32),
     )
     disp64, _ = create_periodic_space(jnp.asarray(box64))
     f64 = term_functions(s64, disp64)

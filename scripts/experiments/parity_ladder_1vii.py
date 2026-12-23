@@ -277,7 +277,12 @@ def assemble(
 
     n_frames = sum(1 for name in units if name.startswith("f") and name.endswith(".exact"))
     frame_samples = [sample_from(results, f"f{k:02d}", f"f{k:02d}.exact") for k in range(n_frames)]
-    frame_rows, frame_report, worst = ladder.frame_metrics(frame_samples or None, classes)
+    # The frame system is built separately (FR-3) and need not match the gold atom for atom.
+    frame_classes = classes
+    if n_frames:
+        first = units["f00.prolix"][1]
+        frame_classes = adapters.atom_classes(first["charges"], first["exceptions"])
+    frame_rows, frame_report, worst = ladder.frame_metrics(frame_samples or None, frame_classes)
     for k, sample in enumerate(frame_samples):
         checks[f"f{k:02d}"] = checks_for(results, sample, f"f{k:02d}", None, static=False)
     measurement_ok = all(all(c.values()) for c in checks.values())
@@ -290,9 +295,11 @@ def assemble(
     for name, record in rows.items():
         if record["status"] != "fail":
             continue
-        sample = frame_samples[worst[name]] if name in worst else samples[64]
+        sample, masks = samples[64], classes
+        if name in worst:
+            sample, masks = frame_samples[worst[name]], frame_classes
         evidence = ladder.gather_evidence(
-            by_name[name], sample, classes, measurement_ok=measurement_ok, **flags
+            by_name[name], sample, masks, measurement_ok=measurement_ok, **flags
         )
         verdicts[name] = ladder.verdict(evidence)
 
@@ -519,6 +526,31 @@ def self_test() -> int:
         bad.append("assembled checks")
     if detail["rows_g64_and_frames"]["E_total_P_X"]["status"] == "not_measured":
         bad.append("static rows not assembled")
+    # Two frames of a system with a different atom count from the static one.
+    other = ref.toy_system(n_mol=12)
+    frame_inputs = {**inputs, "positions": other.positions, "charges": other.charges,
+                    "sigmas": other.sigmas, "epsilons": other.epsilons,
+                    "exceptions": other.exceptions, "box": other.box}  # fmt: skip
+    o4, o5 = (adapters.run_reference(frame_inputs, f"reference{n}") for n in (4, 5))
+    frame_p = {"E32_total": sum(float(o4[f"E_{t}"]) for t in ladder.TERMS),
+               "F32_total": sum(o4[f"F_{t}"] for t in ladder.TERMS),
+               "nl_missing_pairs": 0}  # fmt: skip
+    for tag in ("32", "64"):
+        frame_p.update({f"{k[0]}{tag}{k[1:]}": v for k, v in o4.items()})
+    frame_o = {**o5, "E_total": sum(float(o5[f"E_{t}"]) for t in ladder.TERMS),
+               "F_total": sum(o5[f"F_{t}"] for t in ladder.TERMS)}  # fmt: skip
+    for k in range(2):
+        units.update({f"f{k:02d}.prolix": ("prolix", frame_inputs),
+                      f"f{k:02d}.exact": ("exact", frame_inputs)})  # fmt: skip
+        results.update({f"f{k:02d}.prolix": frame_p, f"f{k:02d}.openmm": frame_o,
+                        f"f{k:02d}.reference4": o4, f"f{k:02d}.reference5": o5,
+                        f"f{k:02d}.exact": adapters.run_reference(frame_inputs, "exact")})  # fmt: skip
+    framed, framed_detail = assemble(
+        results, units, {32: gold, 64: gold}, protocol_diffs={}, reference_ok=True
+    )
+    json.dumps([framed, framed_detail], allow_nan=False, default=lambda o: o.item())
+    if not (framed["n_frames"] == 2 and framed["n_gated_not_measured"] == 0):
+        bad.append("frames with another atom count not assembled")
     bad += [f"sidecar limit: {n}" for n in sidecar_matches_rows()]
     for item in bad:
         log.error("FAIL %s", item)

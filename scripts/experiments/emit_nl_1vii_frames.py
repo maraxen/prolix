@@ -9,8 +9,9 @@ the gold's alpha, cutoff and switch on 64^3, no dispersion correction. 100 ps di
 20 frames 10 ps apart (J). Every frame's nonbonded energy is rebuilt from the stored arrays on
 OpenMM Reference and must match the source system within 0.01 kcal/mol (backlog 5055).
 
-Each frame is written as it is produced; a rerun reuses frames whose stamp matches the protocol
-and artifact sha256, and restarts from the last one's positions and velocities (the thermostat
+The built system and initial positions are stored in ``--work`` and reused on resume. Each frame
+is written as it is produced; a rerun reuses frames whose stamp matches the stored build and
+artifact sha256, and restarts from the last one's positions and velocities (the thermostat
 random stream is then new; this is recorded). Needs only NumPy, OpenMM and the ff19SB XML path::
 
     bash scripts/slurm/openmm_cuda_python.sh scripts/experiments/emit_nl_1vii_frames.py \
@@ -24,6 +25,7 @@ import hashlib
 import json
 import logging
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -136,6 +138,44 @@ def read_parameters(system) -> dict:
     return {"charges": q, "sigmas": sig, "epsilons": eps, "exceptions": np.array(exceptions)}
 
 
+def build_or_load(work: Path, ff19sb: Path, gold: dict):
+    """(system, positions nm, box A, key). The first build is stored and reused on resume.
+
+    ``addHydrogens`` and ``addSolvent`` are not guaranteed to repeat, so a rebuild on a requeued
+    job could splice frames of two different systems.
+    """
+    import openmm as mm
+    from openmm import unit
+
+    inputs = [PROTOCOL, sha256_file(Path(__file__)), sha256_file(ff19sb), sha256_file(PDB),
+              sha256_file(GOLD), mm.version.version]  # fmt: skip
+    build_key = hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
+    xml, initial = work / "system.xml", work / "initial.npz"
+    stamp = work / "build.done.json"
+
+    def shas() -> dict:
+        return {"input_sha256": build_key, "system_sha256": sha256_file(xml),
+                "initial_sha256": sha256_file(initial)}  # fmt: skip
+
+    if not (stamp.is_file() and xml.is_file() and initial.is_file()
+            and json.loads(stamp.read_text()) == shas()):  # fmt: skip
+        system, modeller = build_system(ff19sb, gold)
+        vectors = modeller.topology.getPeriodicBoxVectors()
+        write_text_atomic(xml, mm.XmlSerializer.serialize(system))
+        adapters.save_npz(
+            initial,
+            {
+                "positions_nm": np.array(modeller.positions.value_in_unit(unit.nanometer)),
+                "box_A": np.array([vectors[d][d].value_in_unit(unit.angstrom) for d in range(3)]),
+            },
+        )
+        write_text_atomic(stamp, json.dumps(shas()))
+    stored = adapters.load_npz(initial)
+    system = mm.XmlSerializer.deserialize(xml.read_text())
+    key = hashlib.sha256(json.dumps(shas(), sort_keys=True).encode()).hexdigest()
+    return system, stored["positions_nm"], stored["box_A"], key
+
+
 def load_reusable(work: Path, key: str) -> list[dict]:
     """Contiguous frames whose stamp matches the protocol key and artifact sha256."""
     frames = []
@@ -156,17 +196,8 @@ def emit(ff19sb: Path, work: Path) -> dict:
     from openmm_cuda_guard import require_openmm_cuda_context
 
     gold = json.loads(GOLD.read_text())
-    system, modeller = build_system(ff19sb, gold)
-    box = np.array(
-        [modeller.topology.getPeriodicBoxVectors()[d][d].value_in_unit(unit.angstrom) for d in range(3)]
-    )
+    system, initial_nm, box, key = build_or_load(work, ff19sb, gold)
     params = read_parameters(system)
-    key = hashlib.sha256(
-        json.dumps(
-            [PROTOCOL, sha256_file(Path(__file__)), sha256_file(ff19sb), sha256_file(PDB),
-             sha256_file(GOLD), mm.version.version]
-        ).encode()
-    ).hexdigest()  # fmt: skip
 
     integrator = mm.LangevinMiddleIntegrator(
         PROTOCOL["temperature_K"] * unit.kelvin,
@@ -183,7 +214,7 @@ def emit(ff19sb: Path, work: Path) -> dict:
         context.setPositions(last["positions"] / 10.0 * unit.nanometer)
         context.setVelocities(last["velocities_nm_ps"] * unit.nanometer / unit.picosecond)
     else:
-        context.setPositions(modeller.positions)
+        context.setPositions(initial_nm * unit.nanometer)
         mm.LocalEnergyMinimizer.minimize(context)
         context.setVelocitiesToTemperature(
             PROTOCOL["temperature_K"] * unit.kelvin, PROTOCOL["seed"]
@@ -255,12 +286,26 @@ def emit(ff19sb: Path, work: Path) -> dict:
     }
 
 
+def run_under_openmm(interpreter: str, script: str, argv: list[str]) -> int:
+    """Re-run this script under the OpenMM interpreter.
+
+    ``bth`` binds a sidecar only to ``python <script>``, so the job starts in the project
+    interpreter, which has no CUDA OpenMM, and hands over here.
+    """
+    index = argv.index("--openmm-python")
+    rest = argv[:index] + argv[index + 2 :]
+    return subprocess.call([interpreter, script, *rest])  # noqa: S603
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--ff19sb", type=Path, required=True)
     ap.add_argument("--work", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--openmm-python", help="interpreter or wrapper with OpenMM 8.3.1")
     args = ap.parse_args()
+    if args.openmm_python:
+        return run_under_openmm(args.openmm_python, str(Path(__file__).resolve()), sys.argv[1:])
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     failed = {"run_complete": 0, "n_frames": 0, "rebuild_max_abs_kcal": -9999.0}
     write_text_atomic(args.out, json.dumps({**failed, "error": "not finished"}) + "\n")

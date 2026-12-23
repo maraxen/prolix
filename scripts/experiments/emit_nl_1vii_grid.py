@@ -19,6 +19,7 @@ import hashlib
 import json
 import logging
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -97,10 +98,24 @@ def emit() -> dict:
     }
 
 
+def run_under_openmm(interpreter: str, script: str, argv: list[str]) -> int:
+    """Re-run this script under the OpenMM interpreter.
+
+    ``bth`` binds a sidecar only to ``python <script>``, so the job starts in the project
+    interpreter, which has no CUDA OpenMM, and hands over here.
+    """
+    index = argv.index("--openmm-python")
+    rest = argv[:index] + argv[index + 2 :]
+    return subprocess.call([interpreter, script, *rest])  # noqa: S603
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--openmm-python", help="interpreter or wrapper with OpenMM 8.3.1")
     args = ap.parse_args()
+    if args.openmm_python:
+        return run_under_openmm(args.openmm_python, str(Path(__file__).resolve()), sys.argv[1:])
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     failed = {"run_complete": 0, "rebuild_delta_e_kcal": -9999.0, "error": "not finished"}
     write_text_atomic(args.out, json.dumps(failed) + "\n")

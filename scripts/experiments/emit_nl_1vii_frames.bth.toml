@@ -8,8 +8,9 @@ claim_discriminates = ["H_readback_ok", "H_readback_garbage"]
 claim_isolates = ["C_frame_artifact"]
 
 # Written before any run. 100 ps discard and 10 ps spacing are judgement values.
-# Resume: each frame is written with a stamp (protocol + script + force field + gold sha256, and
-# artifact sha256); a rerun reuses matching frames and records how many. Resume never changes the
+# Resume: the built system and initial positions are stored once and reused (the Modeller steps
+# need not repeat). Each frame is written with a stamp (sha256 of that stored build, and of the
+# artifact); a rerun reuses matching frames and records how many. Resume never changes the
 # outcomes below. Wall time unmeasured (200 ps + 100 ps of 7.5k atoms on one GPU); job limit 2 h.
 
 [outcomes.pass]
