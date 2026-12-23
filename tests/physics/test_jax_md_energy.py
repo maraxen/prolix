@@ -108,14 +108,19 @@ def test_epsilons_non_negative(parameterized_protein):
   strict=True,
   raises=AssertionError,
   reason=(
-    "proxide 0.1.0a9: with add_hydrogens=True on 1CRN (no H in file), 9 of the added H come "
-    "back with an empty atom_type and q=0, sigma=0, eps=0 while num_skipped reports 0 (net "
-    "charge -14.18). Needs a proxide fix."
+    "proxide 0.1.0a9: add_hydrogens=True on 1CRN (no H in file) returns 223 H instead of 315 "
+    "(about 92 missing), and 9 of those added have an empty atom_type and q=0, sigma=0, eps=0; "
+    "num_skipped reports 0 and the net charge is -14.18 instead of 0. Needs a proxide fix."
   ),
 )
 def test_sigmas_positive(parameterized_protein):
   """Test that LJ sigma values are strictly positive (sigma=0 causes LJ singularity)."""
   protein = parameterized_protein
+  # Typing the untyped H alone must not turn this green: the structure also has to be complete.
+  # 315 = all H of 46-residue crambin (3 disulfides, charged termini, Arg+/Asp-/Glu-), net 0.
+  n_hydrogens = sum(name.startswith("H") for name in protein.atom_names)
+  assert n_hydrogens == 315, f"1CRN has {n_hydrogens} H, expected 315"
+  assert abs(float(protein.charges.sum())) < 0.01, "1CRN net charge must be 0"
   assert jnp.all(protein.sigmas > 0), (
     f"Zero sigma found: min={float(protein.sigmas.min()):.6f}. "
     f"This causes inf LJ energy. Check force field parameterization."

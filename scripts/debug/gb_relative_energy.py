@@ -91,7 +91,9 @@ def main():
     from proxide import assign_mbondi2_radii, assign_obc2_scaling_factors
 
     radii = assign_mbondi2_radii(list(protein.atom_names), protein.bonds)
-    scaled_radii = assign_obc2_scaling_factors(list(protein.atom_names))
+    screen = assign_obc2_scaling_factors(list(protein.atom_names))
+    # factor * offset radius (Angstrom), not the unitless factor.
+    scaled_radii = np.array(screen) * (np.array(radii) - 0.09)
     object.__setattr__(protein, 'radii', np.array(radii, dtype=np.float32))
     object.__setattr__(protein, 'scaled_radii', np.array(scaled_radii, dtype=np.float32))
 
