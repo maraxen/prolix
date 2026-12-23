@@ -38,3 +38,12 @@ Scores 4/3/3/4, risk and confound 2. Report: `.praxia/subagent_outputs/dsp_9db9d
 - The 32-water run 2703b563 implicates the Horn fit; DHFR is untested.
 - Record discrepancy: commit 798b018 (2026-12-22 08:15 local) indicates no arm D result existed, but run 81d52f10 (arm dt) completed at 11:12 UTC that day (03:12 local). The thresholds (commit 34ca558, 2026-12-21) predate the run.
 - Proposed next run: DHFR, Horn against reference SHAKE, dt 1.0 and 0.5 fs, paired seeds, saved energies, OpenMM reference.
+
+## Blind step-back, density campaign (rev_1e05e89eedea): composite 4.05, PIVOT
+
+Report: `.praxia/subagent_outputs/dsp_eccb32d163cf54bb.1.md` (main checkout). Escalation esc_aae36a8c4036 (level 1) is open.
+
+- Density equivalence holds in scope: rigid TIP3P, 895 waters, 300 K, 1 bar. It could have failed beyond about +/-0.0046 g/cm3 (shown on synthetic data only; no A/B control). The 8 builds are independent.
+- This is not evidence that the thermostat is right. In all 8 builds Prolix kinetic temperature is 2.63 K lower and potential energy per water 0.0705 +/- 0.0031 kJ/mol lower, so the sampled ensembles differ. The velocity-convention explanation of the temperature offset is unverified.
+- Stale campaign 8437c24b holds an unreconciled 0.017-0.018 g/cm3 gap from a different code path.
+- Builds 0-4 predate the bathos run (after the sidecar commit) and were reused by hash; git hash unknown.
