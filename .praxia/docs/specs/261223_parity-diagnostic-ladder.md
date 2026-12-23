@@ -11,196 +11,198 @@ sources: '.praxia/docs/research/261222_1vii-term-decomposition.md; .praxia/docs/
 
 ## Goal
 
-A person comparing Prolix with OpenMM gets, from the start, a wide set of static and distributional measures, and a fixed procedure that turns a failed measure into a named cause, a verdict on which engine is wrong, and a fix. The first use is the solvated 1vii PME energy gap, compared again on a 64^3 grid against thermal noise (decision D-12).
+A person comparing Prolix with OpenMM gets, from the start, static and distributional measures of the difference, and a fixed procedure that turns a failed measure into a named cause, a verdict on each engine, and a fix. The first use is the solvated 1vii PME energy gap, compared again on a 64^3 grid against thermal noise (decision D-12).
 
 ## Non-goals
 
-- Restating the Tier A to D gates of the 261211 spec or the estimators of the 261222 statistics spec.
-- Running a Tier B or Tier C campaign, or setting margins for observables that have none.
-- Implementing order-5 splines in Prolix (listed as a possible fix only).
+- Restating the Tier A to D limits of the 261211 spec or the estimators of the 261222 statistics spec.
+- Trajectory observables for 1vii, which wait (see "Metrics that wait").
+- Pressure or virial measurement, which waits for phase 2.
+- Implementing order-5 Coulomb splines in Prolix (a possible fix only).
 - Judging Pallas, GPU, CUDA FFI or triclinic paths. The first case runs the CPU neighbor-list path.
 - Changing `REGRESSION_EXPLICIT_PME` or overwriting the 32^3 gold.
 
 ## Functional requirements
 
-- FR-1: The ladder measures energy and force error for each physics term and for each class of atom.
-  It reports every row of "Static metrics" below. The solute mask and atom classes come from connected components of the gold exception graph (a three-atom component with water charges is water, a single atom is an ion, anything else is solute). A row that was not measured is reported as `not_measured` and never counts as a pass.
-- FR-2: The ladder compares the volume derivative of the energy, as a pressure, between engines.
-  Neither engine is asked for a virial. Both use a central difference in volume with molecules moved rigidly by their centre of mass (dV = 2e-3 V), in float64, with the neighbor list rebuilt. `energy_fn_from_bundle` cannot do this, because it takes only a point count and the bundle stores float32 arrays. The Prolix side therefore sums the term kernels in float64, with the reciprocal term from `make_spme_energy_fn(grid_dims=...)`, as `nl_1vii_term_decomp.py` does with `pin=True`. The float64 precision and finite-difference steps use the same path. This pressure tests the kernels, not the float32 production path.
-- FR-3: The ladder measures how much the energy difference changes from one configuration to another.
-  It evaluates both engines on the same K frames and reports the mean and standard deviation of dE(x) = E_prolix(x) - E_openmm(x), in kcal/mol and in kT. The frame set is its own artifact: one full 1vii system with bonds, its exported nonbonded arrays, and K = 20 fixed-box frames from an equilibrated OpenMM run spaced at least 10 ps (K and spacing are judgement values). It need not equal the gold system. Both engines evaluate the nonbonded energy of the exported arrays on those positions. The limit applies to the point estimate of the SD. The one-sided 95% upper bound is reported beside it, since the relative uncertainty of an SD from 20 independent frames is about 16%.
-- FR-4: The ladder records the ensemble and distributional results that the existing tiers produce, next to the static rows.
-  It computes none of them itself. Each row of "Ensemble and distributional metrics" is either filled from a run of the named tool or shown as `not_measured`.
-- FR-5: The ladder judges both engines against an independent reference that imports neither engine.
-  The reference is NumPy only: exact Ewald reciprocal energy and forces (factorised k-sum), real-space erfc, switched LJ, exclusion and 1-4 terms by brute-force minimum image, and smooth PME energy and forces at orders 4 and 5 on any grid. It carries convergence controls (k cutoff ladder, alpha invariance, finite-difference force check, rocksalt Madelung constant).
-- FR-6: The ladder judges implementation correctness and discretisation accuracy as two separate gates.
-  The implementation gate compares each engine with the reference at the same order, grid and alpha. The accuracy gate compares each engine with exact Ewald. Engine-to-engine agreement is reported as a third number and cannot by itself name a wrong engine, because both can be wrong, or both acceptable and still apart.
-- FR-7: The ladder follows fixed localisation steps after any failed row and names a diagnosis and a fix.
-  The steps and the two tables are under "Localisation". The output is one of: protocol mismatch, discretisation, Prolix defect, reference defect, precision, kernel path, or unresolved.
+- FR-1: The ladder measures energy and force error on the gold configuration, for each physics term and each class of atom.
+  It reports every row of "Static metrics". Atom classes come from connected components of the gold exception graph (three atoms with water charges are water, one atom is an ion, anything else is solute). The terms are reciprocal (mesh, self, background), Coulomb direct, LJ direct and 1-4 exceptions.
+- FR-2: The ladder measures how the engine difference is distributed over many configurations.
+  It reports every row of "Distributions over frames", evaluating Prolix, OpenMM and the reference on the same frames, nonbonded energy and forces only.
+- FR-3: The ladder produces the frame set as its own artifact, under a written protocol.
+  It builds the full 1vii system with bonds from `data/pdb/1VII.pdb` by the recipe in `_emit_1vii_gold`, minimises the energy, then runs OpenMM CUDA (context checked by `openmm_cuda_guard.py`) with a Langevin middle integrator at 300 K, friction 1 per ps, seed 261223, 2 fs, constrained bonds to hydrogen and rigid water, PME with the gold's alpha, cutoff and switch on a 64^3 grid, no dispersion correction, in the fixed Modeller box. It discards 100 ps and saves 20 frames 10 ps apart (all judgement values). It stores positions, particle parameters and exceptions with a sha256. It need not equal the gold system. Exceptions read back from OpenMM have returned garbage before (backlog 5055), so a system rebuilt from the stored arrays must reproduce the source system's nonbonded energy within 0.01 kcal/mol on every frame, both on OpenMM Reference (double).
+- FR-4: The ladder lists every metric it did not measure, with the reason, and never counts it as a pass.
+  This covers the rows of "Metrics that wait" and any failed measurement. If the frame set cannot be produced, the run outcome is `incomplete`.
+- FR-5: The ladder judges both engines against a reference that imports neither engine.
+  The reference is NumPy only: exact Ewald (converged direct and reciprocal sums, energy and forces), switched LJ, exclusion and 1-4 terms by minimum image, and smooth PME at orders 4 and 5 on any grid. Controls are the k cutoff ladder, alpha invariance, finite differences, the rocksalt Madelung constant, and two-body hand-computed values for the switch, an excluded pair and a scaled 1-4 pair.
+- FR-6: The ladder judges implementation correctness and discretisation accuracy as separate gates.
+  Implementation compares each engine with the reference at the same order, grid and alpha. Accuracy compares each engine with exact Ewald. Engine-to-engine agreement cannot by itself name a wrong engine.
+- FR-7: The ladder follows fixed localisation steps after any failed row and returns one verdict from a closed list.
+  The steps, the list and the fixes are under "Localisation".
 - FR-8: A new 64^3 OpenMM gold is built from the arrays of the existing gold.
-  Positions, box, charges, LJ parameters and exceptions are copied unchanged, the OpenMM system is rebuilt from them (as `openmm_terms` in `scripts/experiments/nl_1vii_term_decomp.py` does), and only the grid changes. The Modeller path is not re-run, because it could change the coordinates, and exceptions are not read back from OpenMM. The file is `data/oracles/openmm_8.3.1/nl_1vii_g64.json`; the 32^3 file stays.
-- FR-9: The 1vii regression test compares Prolix with the 64^3 gold at thermal noise and at the Tier A0 force limits.
-  Total energy `|dE| <= 0.596` kcal/mol, relative force L2 `<= 5e-4`, solute relative force RMS `<= 5e-4`, solute maximum component error `<= 0.15` kcal/(mol A). The test asserts that the realised Prolix grid is (64, 64, 64), recomputed with `compute_pme_grid_dims` from the same spacing expression and box dtype that `batched_energy.py` uses. If the derived grid differs, the test pins it with `PROLIX_PME_GRID_POINTS=64` through `monkeypatch` and records that the default derivation overshoots. The strict xfail is removed in the same change that makes the energy test pass. A force limit that fails gets its own strict xfail with the measured value; no limit is widened.
+  Positions, box, charges, LJ parameters and exceptions are copied unchanged, the system is rebuilt from them (as `openmm_terms` in `scripts/experiments/nl_1vii_term_decomp.py` does), and only the grid changes. The Modeller path is not re-run and exceptions are not read back. The file is `data/oracles/openmm_8.3.1/nl_1vii_g64.json`; the 32^3 file stays.
+- FR-9: The 1vii regression test fails when Prolix departs from the reference, not only from OpenMM.
+  At both 32^3 and 64^3 it compares Prolix (production float32) with the NumPy order-4 reference: `|dE| <= 0.2` kcal/mol and force relative L2 `<= 1e-4`. At 64^3 it also compares with the OpenMM gold: `|dE| <= 0.596`, force relative L2 `<= 5e-4`, solute relative force RMS `<= 5e-4`, solute maximum component error `<= 0.15` kcal/(mol A). The strict energy xfail is removed in the change that makes the energy assertion pass. The existing `force_rmse < 3.0` assertion stays as a live ceiling, lowered to 1.1 times the first measured value (judgement). A target that fails gets its own strict xfail beside that ceiling; no limit is widened. The test asserts that `PROLIX_PME_GRID_POINTS` is unset.
 
 ### Static metrics
 
-`X` is the exact reference: Coulomb direct and reciprocal sums both converged (direct summed to half the box, not stopped at 9 A), with the LJ cutoff and switch kept because they are part of the Hamiltonian. `M` is the NumPy reference at matched settings, including the 9 A direct cutoff. `O` OpenMM Reference (double), `P` Prolix. Energies are kcal/mol, forces kcal/(mol A). kT at 300 K is 0.596 kcal/mol.
+`X` is the exact reference: Coulomb direct and reciprocal sums both converged, with the LJ cutoff and switch kept because they are part of the Hamiltonian. `M` is the reference at matched settings, including the 9 A direct cutoff. `O` is OpenMM Reference (double), `P` is Prolix. Energies are kcal/mol, forces kcal/(mol A). "float32" is the production bundle path (`make_bundle_from_system` casts box and positions, `src/prolix/physics/system.py:1826` and `:1910`); "float64" is the term kernels evaluated from the gold arrays. Gates against `O` and `X` use float32 `P`; float64 `P` is reported beside them.
 
 | Metric | Unit | Compared | Limit | Why this limit |
 |---|---|---|---|---|
-| Total energy | kcal/mol | P - O, 64^3 | <= 0.596 | D-12. A scale choice, not a sampling criterion (D2) |
-| Total energy accuracy | kcal/mol | P - X and O - X | <= 0.596 each | Same scale, per engine |
-| Reciprocal energy, implementation | kcal/mol | P - M(order 4); O - M(order 5) | float32 <= 0.2; double <= 0.02 | Registered in `nl_1vii_recip_discriminate.bth.toml`; 32^3 gave 0.0016 and 2e-7 |
-| LJ direct, Coulomb direct | kcal/mol | P - O and P - M, each term alone | float32 <= 0.1; float64 <= 1e-4 | 0.1 is the existing 1vii band; float64 value is judgement (observed 2e-11) |
-| 1-4 exceptions | kcal/mol | P - O and P - M | <= 0.01 | Existing decomposition control |
-| Force relative L2, RMS(diff)/RMS(ref) | none | P - O, P - X, O - X | <= 5e-4 | Tier A0 |
-| Force relative L2, implementation | none | P - M(4), O - M(5) | float32 <= 1e-4; double <= 1e-6 | Judgement; unmeasured |
+| Total energy | kcal/mol | P - O, 64^3 | <= 0.596 | D-12, kT at 300 K. Weak evidence here, since about -0.34 is already expected |
+| Total energy accuracy | kcal/mol | P - X, O - X | <= 0.596 each | Same scale, per engine |
+| Total and reciprocal energy, implementation | kcal/mol | P - M(4), O - M(5) | float32 <= 0.2; float64 <= 0.02 | Registered in `nl_1vii_recip_discriminate.bth.toml`; 32^3 reciprocal gave 0.0016 and 2e-7 |
+| LJ direct, Coulomb direct | kcal/mol | P - M | float32 <= 0.1; float64 <= 1e-4 | 0.1 is the existing 1vii band; float64 value is judgement |
+| 1-4 exceptions | kcal/mol | P - M, O - M | <= 0.01 | Existing decomposition control |
+| Force relative L2, RMS(diff)/RMS(ref) | none | P - O, P - X, O - X | <= 5e-4 | Tier A0, which was set against CUDA double at matched order; the transfer is judgement |
+| Force relative L2, implementation | none | P - M(4), O - M(5) | float32 <= 1e-4; float64 <= 1e-6 | Judgement; never measured |
 | Solute force relative RMS | none | P - O, P - X | <= 5e-4 | Tier A0; bulk water dilutes solute errors |
 | Solute maximum component error | kcal/(mol A) | P - O, P - X | <= 0.15 | Tier A0 |
 | All-atom maximum component error | kcal/(mol A) | P - O, P - X | <= 0.30 | Judgement, borrowed from the Tier A1 solute bound |
-| Per-atom error norm at p50, p90, p99, p99.9, max, by class | kcal/(mol A) | P - X, O - X, P - O | report only | No defensible per-quantile limit yet; see OQ3 |
-| Per-term force relative L2 | none | P - O and P - M per term | report only | Locates a failure; the total is gated |
-| Net force, norm of the sum | kcal/(mol A) | each against zero | report only | Mesh methods do not conserve momentum exactly |
-| Net force and torque per rigid water | kcal/(mol A), kcal/mol | P - X, O - X | report only | These are what survive constraints |
-| dV pressure | bar | P - O | <= 88 | D-09 value for NPT DHFR, transferred to 1vii (judgement) |
-| dV pressure, implementation | bar | P - M | <= 1 | Judgement; float64 noise is far below it |
-| SD of dE(x) over K frames | kcal/mol | P - O | <= 0.298 (0.5 kT) | Reweighting efficiency is about exp(-0.25) = 0.78 for Gaussian dE (judgement) |
-| Mean of dE(x) | kcal/mol | P - O | report only | A constant does not change NVT sampling |
+| Per-atom error norm p50, p90, p99, max, by class; force scale bias `<dF.F>/<F.F>`; angle between force vectors | kcal/(mol A), none, degrees | P - X, O - X, P - O | report only | No defensible limit yet (OQ3) |
+| Pressure from the volume derivative (isotropic) | bar | P - O, P - M(4), O - M(5) | report only | No limit derived for this system; the 88 bar Tier D value came from water density under NPT and is not reused |
 
-A constant energy offset is harmless for NVT dynamics, minimisation and reweighting of one topology at one box, because it gives no force and cancels in normalised weights. It is not harmless when it depends on volume (NPT: background and dispersion tail scale with 1/V), on lambda or charge state (alchemy), when totals from different systems or boxes are subtracted, or when it is the sum of two per-term errors that cancel. Forces matter in every dynamical use, so a passing energy never excuses a force row.
+The pressure row is a central difference in volume (dV = 2e-3 V) in float64 with the grid dimensions fixed and the neighbor list rebuilt. Molecules come from the exception graph and move rigidly with their centroid, so no masses are needed.
 
-### Ensemble and distributional metrics
+A constant energy offset is harmless for NVT dynamics, minimisation and reweighting of one topology at one box, because it gives no force and cancels in normalised weights. It is not harmless when it depends on volume, on lambda or charge state, when totals from different systems are subtracted, or when it is the sum of two term errors that cancel. Forces matter in every dynamical use, so a passing energy never excuses a force row.
 
-| Metric | Unit | Compared | Limit | Why this limit, and source |
+### Distributions over frames
+
+`dE(x) = E_P(x) - E_O(x)`. All rows use the 20 frames of FR-3 at 64^3.
+
+| Metric | Unit | Compared | Limit | Why this limit |
 |---|---|---|---|---|
-| NVE total-energy drift | kcal/(mol ns dof) | absolute value | <= 0.001 | Tier B: about 0.5 K/ns |
-| sd(E_total)/sd(U) | none | absolute value | <= 0.02 | Tier B: fluctuation of the conserved energy stays small |
-| Solute minus water temperature | K | within one engine | <= 1.5 | control C-5: catches the known solute-cooling defect |
-| Density, NPT | g/cm3 | O | 0.005, by the 90% interval of `compare_means` | Tier C margin; D-04 replaced the older test form |
-| g_OO curve RMSE | none | O | <= 1.5 x O-A against O-B | Tier C: scaled to seed-to-seed noise; judgement |
-| D, kappa_T | cm2/s, 1/bar | O | margin registered per campaign; none set | statistics spec OQ4 |
-| eps_0 | none | O, ratio | [1/1.1, 1.1] | D-02: judgement, sized to the affordable sampling |
-| Ala2 (phi, psi) | JS; kcal/mol | O | <= 0.02; <= 0.3 | Tier C; 0.3 is about 0.5 kT |
-| Protein RMSD KS D (decorrelated frames); RMSF r; Rama L1 | none | O | <= 0.12; >= 0.95; <= 0.03 | Tier C values, inherited; KS on the thinned statistic (statistics spec D5) |
-| Potential energy mean and spread per build | kcal/mol | O | margin registered per campaign; none set | `compare_means` (OQ5) |
+| SD of dE, one-sided 95% upper bound | kcal/mol | P - O | <= 0.298 (0.5 kT) | Judgement: for Gaussian dE the reweighting efficiency is about exp(-0.25) = 0.78. With 20 independent frames the bound is about 1.37 times the SD |
+| SD of dE against the reference | kcal/mol | P - M(4), O - M(5), M(4) - X, M(5) - X | report only | Names which engine or setting produces the spread |
+| SD of per-term dE | kcal/mol | P - M, O - M | report only | Locates the spread |
+| Reweighting effective sample size, Kish, divided by K | none | weights exp(-dE/kT) | report only | Follows from the SD; 20 frames are too few to gate |
+| SD of solute-water and solute-solute interaction energy difference | kcal/mol | P - O | report only | A total can hide solute errors; obtained by zeroing the charges and epsilons of each group |
+| Force relative L2, worst frame | none | P - O, P - X, O - X | <= 5e-4 | As the static row |
+| Force relative L2 implementation, worst frame | none | P - M(4), O - M(5) | float64 <= 1e-6 | As the static row |
+| Per-atom force error norm, pooled over frames, p50, p90, p99, max, by class | kcal/(mol A) | P - X, O - X, P - O | report only | OQ3 |
 
-Static rows run first. An ensemble run starts only after the static implementation gate passes, or with a written waiver.
+### Metrics that wait
+
+These limits live in the cited specs, as amended by decision D-04, and are not restated here.
+
+| Metric | Unit | Reference | Limit lives in | Why it waits |
+|---|---|---|---|---|
+| NVE drift, energy fluctuation ratio | kcal/(mol ns dof), none | absolute | 261211 Tier B | Needs trajectories in both engines with a bonded Prolix system; the gold has none (A6) |
+| Temperature split, density, g_OO, D, kappa_T, eps_0 | K, g/cm3, none, cm2/s, 1/bar, none | OpenMM | 261211 Tier C, 261222 spec | Properties of water boxes or of long runs; 1vii is not a Tier C target (OQ5) |
+| Protein RMSD, RMSF, Ramachandran, Ala2 PMF | A, none, kcal/mol | OpenMM | 261211 Tier C | Needs ns-scale trajectories (OQ5) |
+| Pressure limit, per-axis volume derivative, pressure against X | bar | O, M, X | none yet | The isotropic value is measured first (static metrics); a limit needs a derivation for this system |
 
 ### Localisation
 
-Run the steps in order and stop at the first that explains the failed value to within its limit.
+Each failed row gets its own verdict, and every term is scored for each engine separately, so no dominant term is needed. The run reports the list of (row, verdict). Its outcome is `pass` if no gated row fails, `diagnosed` if every failed row has a verdict other than `measurement_invalid`, `reference_suspect` or `unresolved`, and `fail` otherwise. Run the steps in order.
 
-1. Compare protocols with `diff_baseline_parity`: cutoff, switch, alpha, realised grid dimensions, spline order, dispersion correction, exclusions, constraints, constants, precision, platform. Read the OpenMM alpha and grid from the context (`getPMEParametersInContext`). That call does not return the spline order, which comes from the source and the NumPy order-5 match (A9).
-2. Check the measurement: rebuild the OpenMM system from the gold arrays (reproduces the gold within 0.01), terms sum to the production total, neighbor list equals brute force, and each engine's force equals its own finite difference on sampled atoms.
-3. Split by term, energy and force, with `nl_1vii_term_decomp.py` extended to forces. A term is dominant when it holds at least 0.8 of the summed absolute differences.
-4. Compare the dominant term in each engine with the reference at matched settings, then with exact.
-5. Sweep the settings of that term. Grid {32, 48, 64, 96, 128} and order {4, 5}: a discretisation error shrinks toward exact as the grid grows, a defect does not. Alpha {0.30, 0.34, 0.40}: compare each engine with M at the same alpha, cutoff and grid. Total Coulomb moves with alpha at a fixed 9 A cutoff and fixed grid even in correct code, through truncation; only the converged reference must be invariant. Rigid translations by fractions of a grid cell: the spread is the mesh noise. Precision float32 and float64.
-6. Break the error down by atom class, distance to the box face, excluded-pair membership and pair distance near the switch and cutoff.
+A term misses its comparison when its energy exceeds the static limit for that term (the direct-term limits apply to O - M as well as P - M) or when RMS(dF_term) divided by the RMS of the total reference force exceeds the implementation force limit, float64 1e-6 (judgement). The "SD of dE against the reference" row misses when an implementation SD exceeds 0.02 kcal/mol (judgement).
 
-Scoring at step 4 (P and O scored separately, so "both" and "neither" are possible):
+1. Compare protocols with `diff_baseline_parity`, read OpenMM alpha and grid from the context, and ignore only the declared differences: reference engine, spline order (4 against 5, A9), precision, platform, and alpha within 1e-9 relative. The function compares exactly, so the ladder filters its output. Any other difference gives `protocol_mismatch`.
+2. Check the measurement: the rebuilt OpenMM system reproduces its gold within 0.01 kcal/mol; terms sum to the total within 0.05 (float32) and 0.01 (OpenMM); the neighbor list pair set equals brute force; float64 force equals a central finite difference within 1e-5 relative on 30 sampled atoms (judgement); reference controls pass. A failure gives `measurement_invalid`, or `reference_suspect` if a reference control failed.
+3. Evaluate `P` in float64. A row that fails in float32 and passes in float64 gives `precision`, and stops for that row.
+4. In float64, score each failed row by term: engine against `M` at matched settings, then against `X`.
+5. For a term that misses `M`, sweep grid {32, 48, 64, 96} and alpha {0.30, 0.34, 0.40}, comparing with `M` at the same settings, and break the error down by atom class. Total Coulomb moves with alpha at a fixed cutoff and grid even in correct code, so only `X` must be alpha-invariant. Only the reference can sweep spline order, because Prolix lacks order 5 and OpenMM Reference fixes it.
 
-| Engine against M (matched) | Engine against X (exact) | Verdict for that engine |
-|---|---|---|
-| pass | pass | correct and accurate |
-| pass | fail | correct code, settings too coarse |
-| fail | pass | unexplained: the reference or the declared settings differ from what ran |
-| fail | fail | defect in that engine or wrong inputs to it |
-
-If both engines miss M in the same way, suspect the reference or the shared inputs before either engine.
-
-| Diagnosis (signature) | Fix |
+| Failed row | What is compared |
 |---|---|
-| Protocol mismatch (step 1) | Align the protocol, re-emit, rerun from step 1 |
-| Discretisation (matches M, misses X, shrinks with grid) | Finer grid; or implement order 5 in Prolix (cost unmeasured); or register a tolerance before the next run |
-| Spread or deconvolution defect (misses M, grid sweep does not converge) | Fix `pme.py`; add the failing array as a regression test |
-| Constants, self or background (constant in x, zero force error, or departs from M as alpha or V changes) | Use the shared constant; fix the term; test volume dependence |
-| Exclusions or 1-4 (error on excluded atoms, departs from M as alpha changes) | Fix the index or scale table or the erf correction |
-| Cutoff, switch or tail (error in direct terms near the switch) | Match switch and tail declaration; fix the kernel |
-| Precision (vanishes in float64) | Widen the accumulator or state the float32 floor as the limit |
-| Kernel path (one Prolix path misses M, another matches) | Fix that kernel; add a path-to-path test |
-| Neighbor list (brute force disagrees) | Fix list construction or capacity |
-| Reference defect (O misses M(5)) | Fix the gold emitter; OpenMM is not patched |
-| Unresolved (no step explains it) | Keep the xfail, file debt with the step outputs, do not widen a limit |
+| P - O energy or force | each term: P - M(4), O - M(5), then M(4) - X, M(5) - X |
+| P - X or O - X accuracy | that engine against its M, then M - X |
+| Solute or maximum force error | the same per term, restricted to the offending atoms |
+| SD of dE | SD over frames of P - M(4), O - M(5), M(4) - X, M(5) - X, per term |
+| Implementation row | that engine against M, per term, then step 5 |
 
-The reference reads the same parameter arrays as both engines, so it cannot see a wrong charge or sigma made upstream by the converter. Step 2's rebuild and a parameter diff against the OpenMM `System` cover that.
+| Verdict (first that applies) | Condition | Fix |
+|---|---|---|
+| `protocol_mismatch` | step 1 | Align, re-emit, restart |
+| `measurement_invalid` | step 2 | Repair the harness; no engine is judged |
+| `reference_suspect` | a reference control fails, or both engines miss M by the same signed amount within 10% | Fix the reference or the shared input arrays |
+| `precision` | step 3 | Widen the accumulator or state the float32 floor |
+| `prolix_defect` | P misses M in float64 | Fix the component named by the term |
+| `openmm_disagrees` | O misses M(5) | Check the gold emitter and M; OpenMM is not patched |
+| `discretisation` | engines match M, a row against X or the other engine fails, and the reciprocal part of M - X is the larger | Finer grid, order 5 in Prolix, or a tolerance registered before the next run |
+| `truncation` | as above, but the Coulomb direct part of M - X is the larger | Longer cutoff, or larger alpha with a finer grid; spline order does not help |
+| `unresolved` | none of the above | Keep the xfail, file debt with the outputs |
+
+The term names the component: reciprocal means spread, influence function, self or background in `pme.py`; a constant in x with no force error means constants, self or background; direct terms mean the cutoff, switch or neighbor list; exceptions mean exclusion and 1-4 tables.
+
+The reference has limits. Order 5 copies OpenMM's Nyquist modulus rule, and whoever writes it may have read `pme.py`. Its Coulomb constant is copied from Prolix, so `P - M` cannot see a wrong constant; only `O - M(5)` can. It reads the same parameter arrays as both engines, so it cannot see a wrong charge made by the converter.
 
 ### Worked case: 1vii
 
-The system has 7507 atoms in a 43.31 A cube, alpha 0.34 per A, cutoff 9 A with a switch from 8 A, no dispersion tail, nonbonded only. The following numbers are from the research note (runs `29d1497c` and `27bdb3eb`).
+The system has 7507 atoms in a 43.31 A cube, alpha 0.34 per A, cutoff 9 A with a switch from 8 A, no dispersion tail, nonbonded only. Numbers are from the research note (runs `29d1497c` and `27bdb3eb`).
 
 | Step | Observation | Reading |
 |---|---|---|
 | Start, 32^3 | total P - O = -8.649 kcal/mol | fails |
-| 3 | reciprocal -8.599 (99.4%), LJ -0.052, Coulomb +0.002, 1-4 +0.00004 | reciprocal dominates |
-| 4 | P - NumPy order 4 differs by 0.0016; O - NumPy order 5 by 2e-7 | both implement their order correctly |
-| 4 | against exact -155783.175: order 4 is -5.67, order 5 is +2.93 | both settings are inaccurate, with opposite signs |
-| 5, grid | at 64^3 the errors are -0.27 (order 4) and +0.02 (order 5); P - O reciprocal -0.286 | discretisation |
-| 5, precision | LJ -0.052 in float32, -2e-11 in float64 | precision |
-| Diagnosis | 32^3 is too coarse for either engine at kT | fix: compare at 64^3 |
+| 1 | order, precision and platform differ, all declared | continue |
+| 3 | LJ -0.052 in float32 passes its 0.1 limit (-2e-11 in float64); the total still fails in float64 | continue |
+| 4 | reciprocal -8.599 of the total; Coulomb direct +0.002, 1-4 +0.00004 | reciprocal term fails |
+| 4 | P - NumPy order 4 differs by 0.0016; O - NumPy order 5 by 2e-7 | both implement their order |
+| 4 | against exact -155783.175: order 4 is -5.67, order 5 is +2.93 | `discretisation`, errors of opposite sign |
+| Sweep, reference only | at 64^3 the errors are -0.27 and +0.02; P - O reciprocal -0.286 | fix: compare at 64^3 |
 
-Neither engine was shown defective in the reciprocal energy. At 32^3 both miss kT against exact, so the gap was two discretisation errors adding.
+The 64^3 total is not measured; adding the direct terms to -0.286 suggests about -0.34 (inferred). No force, frame or direct-truncation number exists for 1vii. There is adverse prior evidence on forces: the host CPU path gave unthresholded force relative L2 on five other regimes of 5.4e-4, 5.1e-4, 5.1e-4, 4.0e-4 (CMAP) and 2.8e-4 (NPT), so three of five exceed 5e-4 (`261222_tier-d-cpu-check.md:11`, decision register line 167). The energy limit was chosen after the 64^3 reciprocal numbers were seen, so a 64^3 energy pass is a regression check, not a confirmation. The research note's caveats stand: dirty tree at run time, campaign created after the run, JSON not hash-checked against the catalog.
 
-Still open at 64^3: the total has not been measured. Adding the direct terms to the reciprocal -0.286 suggests about -0.34 (inferred). The direct-space truncation error at 9 A against X is also unmeasured, so the total accuracy row has no predicted outcome. Force error, virial and dE spread have never been measured at any grid, so no force outcome is predicted. The energy limit was chosen after these numbers were seen, so a 64^3 energy pass is a regression check, not a confirmation; the force, pressure and frame rows are the parts still blind. The research note's caveats stand: the tree was dirty at run time, the campaign was created after the run, and the JSON was not hash-checked against the catalog.
-
-The 0.1 kcal/mol band in `nl_omm_parity.bth.toml` also covers the water probe and is not edited. The 1vii limits are registered in the new sidecar `scripts/experiments/parity_ladder_1vii.bth.toml` before its run, with D-12 cited as the change from 0.1.
+The 0.1 kcal/mol band in `nl_omm_parity.bth.toml` also covers the water probe and is not edited. The 1vii limits go in `scripts/experiments/parity_ladder_1vii.bth.toml` before its run, citing D-12 as the change from 0.1.
 
 ### What exists and what is missing
 
 | Exists | Gap this spec fills |
 |---|---|
-| `nl_1vii_term_decomp.py`: energy by term | forces by term, atom classes |
-| `nl_1vii_recip_discriminate.py`: exact and SPME energies, cubic box | forces, direct space, reusable module |
-| `test_v36_pme_and_switched_tail.py`: exact reciprocal forces, `n_max=10`, dense (N, M) | converged factorised force sum for 7507 atoms |
-| `profiling/parity.py`: RMS, relative, maximum per component, solute, per term, protocol diff | quantiles, per-atom norms, dE spread, gates with `not_measured` |
-| `validate_tier_d_ood.py`: dV virial limit 88 bar | a static 1vii virial |
-| `_md_statistics.py`: builds, verdicts, eps_0 | nothing; reused as is |
-| Tiers A to D (261211) | a localisation procedure, and exact Ewald as a per-engine judge |
+| `nl_1vii_term_decomp.py`: energy by term | forces by term, in a new module (the registered script is not edited) |
+| `nl_1vii_recip_discriminate.py`: exact and SPME energies | forces, direct space, reusable module |
+| `test_v36_pme_and_switched_tail.py`: exact reciprocal forces, `n_max=10`, dense | converged factorised force sum |
+| `profiling/parity.py`: RMS, relative, maximum, solute, per term, protocol diff | quantiles, per-atom norms, frame distributions, verdicts |
+| `_md_statistics.py` and Tiers A to D | a localisation procedure and a per-engine judge |
 
-From the ACEMD audit, only these lessons apply: per-term limits so one term cannot spend another's margin, solute and maximum errors beside bulk RMS, a virial or pressure check, and a record of margin used (`observed / limit`, reported for every gated row). The 261211 spec already adopts them. The localisation procedure is not from the audit.
+From the ACEMD audit, only these lessons apply: per-term limits, solute and maximum errors beside bulk RMS, and a record of margin used (`observed / limit` on every gated row). The localisation procedure is not from the audit.
 
 ## Acceptance
 
 Commands run on titanix, Engaging or CI, not on the local machine.
 
 - [FR-1] `uv run pytest tests/validation/test_parity_ladder.py -k static_metrics -q`
-- [FR-2] `uv run pytest tests/validation/test_parity_ladder.py -k virial -q`
-- [FR-3] `uv run pytest tests/validation/test_parity_ladder.py -k frame_spread -q`
+- [FR-2] `uv run pytest tests/validation/test_parity_ladder.py -k frame_distributions -q`
+- [FR-3] `uv run pytest tests/validation/test_parity_ladder.py -k frame_artifact -q`
 - [FR-4] `uv run pytest tests/validation/test_parity_ladder.py -k not_measured -q`
 - [FR-5] `uv run pytest tests/validation/test_ewald_reference.py -q`
 - [FR-6] `uv run pytest tests/validation/test_parity_ladder.py -k two_gates -q`
-- [FR-7] `uv run pytest tests/validation/test_parity_ladder.py -k diagnosis -q`
+- [FR-7] `uv run pytest tests/validation/test_parity_ladder.py -k verdict -q`
+- [FR-7] `bth run --tags parity-ladder --campaign-id <id> --output-paths outputs/parity_ladder/1vii.json -- uv run python scripts/experiments/parity_ladder_1vii.py --out outputs/parity_ladder/1vii.json`
 - [FR-8] `uv run pytest tests/validation/test_parity_ladder.py -k gold_g64 -q`
 - [FR-9] `uv run pytest tests/physics/test_1vii_nl_nonbonded_parity.py -q`
 
-The diagnosis tests inject a known fault into toy inputs (order change, dropped self term, one scaled exclusion, a float32 cast, a constant offset) and require the matching diagnosis. The gold test requires that every array except `energy_kcal`, `forces_kcal_mol_A` and `pme_grid_points` equals the 32^3 file.
+The sidecar registers three outcomes, `pass`, `diagnosed` and a residual `fail`, as defined under "Localisation"; an incomplete run is `fail`. It has one result field per gated row. Its controls run on the real 1vii arrays, each judged on one named row: at 32^3 the total energy P - O row must return `discretisation`, and with one solute charge scaled by 1.01 in a copy of the Prolix input the float64 total energy P - M(4) row must return `prolix_defect`. Verdicts on other rows of a control do not affect it. A run whose control row returns anything else is `fail`.
 
 ## Assumptions
 
 | id | text | load_bearing | status | evidence |
 |----|------|--------------|--------|----------|
-| A1 | Prolix SPME supports spline orders 3 and 4 only, so order 5 cannot be matched today | yes | verified | read: src/prolix/physics/pme.py:429; read: src/prolix/physics/pme.py:605; read: src/prolix/openmm/config.py:288 |
-| A2 | The 1vii test takes its grid from the gold file, so a new gold path changes the grid | yes | verified | read: tests/physics/test_1vii_nl_nonbonded_parity.py:112; read: tests/physics/test_1vii_nl_nonbonded_parity.py:156 |
-| A3 | The production path turns grid points into a spacing and derives dimensions again, so the realised grid must be checked | yes | verified | read: src/prolix/api/bundle_md.py:1044; read: src/prolix/physics/pme.py:396-420 |
-| A4 | Requesting 64 points gives exactly (64, 64, 64) for this box in float32 | yes | unverified | deferred: needs a run; FR-9 asserts it |
+| A1 | Prolix Coulomb SPME supports spline orders 3 and 4 only | yes | verified | read: src/prolix/physics/pme.py:429; read: src/prolix/physics/pme.py:605; read: src/prolix/openmm/config.py:288 |
+| A2 | The 1vii test takes its grid from the gold file | yes | verified | read: tests/physics/test_1vii_nl_nonbonded_parity.py:112; read: tests/physics/test_1vii_nl_nonbonded_parity.py:156 |
+| A3 | The energy path turns grid points into a spacing and derives dimensions again | yes | verified | read: src/prolix/batched_energy.py:597-610 |
+| A4 | Requesting 64 points gives (64, 64, 64) for this cubic box, since the bundle box is float32, its float64 mean is exact, and box divided by box/64 is exact | yes | verified | read: src/prolix/physics/system.py:1826; read: src/prolix/batched_energy.py:598-601; read: src/prolix/physics/pme.py:412 |
 | A5 | `PROLIX_PME_GRID_POINTS` overrides the grid when no explicit dimensions are passed | yes | verified | read: src/prolix/physics/pme.py:1342-1344 |
-| A6 | The 1vii gold bundle has no bonded topology, so it cannot drive an ensemble run | yes | verified | read: scripts/experiments/nl_omm_parity.py:108-116 |
+| A6 | The 1vii gold bundle has no bonded topology | yes | verified | read: scripts/experiments/nl_omm_parity.py:108-116 |
 | A7 | The existing force error helper has no quantiles and no per-atom norms | yes | verified | read: src/prolix/profiling/parity.py:258 |
-| A8 | The 88 bar virial limit is in force in the Tier D harness | yes | verified | read: scripts/validation/validate_tier_d_ood.py:45 |
-| A9 | OpenMM Reference used spline order 5 | yes | unverified | deferred: order read from source, not the binary; the NumPy order-5 match to 2e-7 is indirect support, recorded in the research note |
+| A9 | OpenMM Reference used spline order 5 | yes | unverified | deferred: order read from source, not the binary; the NumPy order-5 match is indirect support |
 | A10 | OpenMM keeps a requested 64-point grid unchanged | yes | unverified | deferred: needs a run; step 1 reads the context values |
-| A11 | Prolix force error at 64^3 with order 4 is within 5e-4 | yes | unverified | deferred: never measured; FR-9 states what happens if it fails |
-| A12 | Exception-graph components separate water, ions and solute in this gold | yes | unverified | deferred: needs a run; the class counts are asserted against 7507 atoms in Task 1 |
-| A13 | A factorised force k-sum at converged cutoff fits in memory and time for 7507 atoms | yes | unverified | deferred: energy sum took under 1 s per the discriminate sidecar; the force sum is not written |
-| A14 | Brute-force minimum image is valid for direct space because the cutoff is below half the box | no | unverified | |
-| A15 | The exported nonbonded arrays of a rebuilt 1vii system can be evaluated by the Prolix bundle builder the gold uses | yes | unverified | deferred: needs a run; if it fails the frame row is `not_measured` |
-| A16 | Direct-space truncation at 9 A and alpha 0.34 is small beside kT for this box | yes | unverified | deferred: needs the converged direct sum of Task 2; the total accuracy row measures it |
+| A11 | Prolix force error at 64^3 with order 4 is within 5e-4 | yes | unverified | deferred: never measured, with adverse evidence on other systems; FR-9 states what happens |
+| A12 | Exception-graph components separate water, ions and solute | yes | unverified | deferred: needs a run; class counts are asserted against the atom count |
+| A13 | A factorised force k-sum at converged cutoff is affordable for 20 frames of about 7500 atoms | yes | unverified | deferred: only the energy sum has been run |
+| A14 | Minimum image is valid for direct space because the cutoff is below half the box | no | unverified | |
+| A16 | Direct-space truncation at 9 A and alpha 0.34 is small beside kT | yes | unverified | deferred: needs the converged direct sum; the accuracy row measures it |
+| A17 | Exceptions can be read back correctly where the frame emitter runs | yes | unverified | deferred: needs a run; FR-3 checks every frame |
+| A18 | The live NumPy reference fits the regression test's run time | yes | unverified | deferred: needs the code; otherwise vendor its output with a sha256 |
+| A19 | The float64 term kernels can give forces per term, as they give energies | yes | unverified | deferred: the existing script computes energies only |
 
 ## Prior art
 
-- `scripts/experiments/nl_1vii_term_decomp.py`: per-term energies for 1vii with rebuild and closure controls.
+- `scripts/experiments/nl_1vii_term_decomp.py`: per-term energies with rebuild and closure controls.
 - `scripts/experiments/nl_1vii_recip_discriminate.py`: NumPy exact Ewald and SPME orders 4 and 5.
+- `src/prolix/physics/lj_pme.py:256`: order-5 B-spline weights and moduli already exist for dispersion PME (used at `src/prolix/api/ensemble_plan.py:903`), a starting point for Coulomb order 5.
 - `src/prolix/profiling/parity.py`: subgroup force parity, protocol diff, margin burn.
-- `scripts/validation/_md_statistics.py`: build-level equivalence and eps_0.
 - `.praxia/docs/specs/261211_anti-gaming-parity-and-engine-comparison-spec.md`: Tiers A to D.
 - `.praxia/docs/specs/261222_tier-c-statistics-tooling.md`: the statistics behind Tier C verdicts.
 
@@ -212,61 +214,66 @@ Queries:
 
 | Risk | Mitigation |
 |------|-----------|
-| The energy limit moved from 0.1 to kT after the values were known | Recorded as D-12; new sidecar; 32^3 gold kept; blind rows named above |
-| A real defect of a few tenths of a kcal/mol hides under kT | The implementation gate is 0.2 (float32) and 0.02 (double) against matched settings |
-| Order 4 forces miss 5e-4 at 64^3 and the test cannot go green | Strict xfail with the measured value, then localisation; limits unchanged |
-| kT does not scale with system size | Limits are stated for 1vii only; OQ2 |
-| The NumPy reference shares a convention error with one engine | Analytic controls (Madelung, alpha invariance, finite difference) |
-| One configuration is taken as representative | FR-3 frames; single-frame rows are labelled as such |
+| The energy limit moved from 0.1 to kT after the values were known | D-12; new sidecar; 32^3 gold kept; force and frame rows are still blind |
+| A real Prolix defect hides under kT | FR-9 gates Prolix against the matched reference at 0.2 kcal/mol |
+| Forces miss 5e-4, as on other systems (5.1e-4 to 5.4e-4) | Strict xfail beside a live ceiling, then localisation |
+| Implementation limits set by judgement fail on correct code | Step 3 separates precision; OQ6 is answered before the sidecar |
+| Twenty frames from one run are correlated | 10 ps spacing; the bound assumes independence and the report says so |
+| kT does not scale with system size | Limits are stated for 1vii only (OQ2) |
 
 ## Design decisions
 
-- **D1. Each engine is judged against an independent reference, not against the other.** The 32^3 gap of 8.6 was -5.67 and +2.93 against exact, which a two-engine comparison cannot show.
-- **D2. kT is a scale for the total energy, and the spread of dE over frames is the sampling criterion.** A single-configuration difference says nothing about sampling if it is constant, and a small one can hide large variation.
-- **D3. Quantiles are reported before they are gated.** No source gives a per-quantile limit, and inventing one after seeing the distribution would be a post-hoc criterion.
-- **D4. The 64^3 gold is a new file built from the old arrays.** This keeps the 32^3 results reproducible and keeps one configuration across both grids.
+- **D1. Each engine is judged against an independent reference.** The 32^3 gap of 8.6 was -5.67 and +2.93 against exact, which a two-engine comparison cannot show.
+- **D2. kT is a scale for one total energy, and the spread of dE over frames is the sampling criterion.** A constant difference does not affect sampling.
+- **D3. Quantiles are reported before they are gated.** No source gives a limit, and one chosen after seeing the values would be post hoc.
+- **D4. The 64^3 gold is a new file built from the old arrays.** This keeps one configuration across both grids.
+- **D5. Distributions over frames are phase 1 and trajectory observables wait.** Single-point evaluations on stored frames give distributions without a bonded Prolix run.
+- **D6. The SD gate uses the upper bound.** Gating the point estimate would pass about half the time when the true value equals the limit.
 
 ## Open Design Questions
 
 | ID | Question | Alternatives | Status | Decision |
 |----|----------|--------------|--------|----------|
-| OQ1 | Is 0.596 kcal/mol at 300 K the thermal noise meant? D-12 records it as the agent's reading | kT total (drafted); kT per some unit; dE spread only | Open | |
-| OQ2 | How should the energy limit scale for systems larger than 1vii? | fixed kT; limit on dE spread only; per atom | Open | |
-| OQ3 | Should quantile rows be gated, and against what? | report only (drafted); ratio to O - X at matched order; absolute values from a calibration system | Open | |
-| OQ4 | If order-4 forces fail 5e-4 at 64^3, which fix is preferred? | finer grid; implement order 5; register a looser limit before a new run | Open | |
-| OQ5 | Should 1vii get an ensemble comparison? It is not in the Tier C target list, and needs the full system with bonded terms | static and frame rows only (drafted); add 1vii to Tier C | Open | |
-| OQ6 | Accept the judgement limits (dE spread 0.5 kT, all-atom max 0.30, implementation force 1e-4/1e-6, pressure 88 and 1 bar; gating the SD point estimate rather than its upper bound)? | accept; revise before the sidecar is committed | Open | |
+| OQ1 | Is 0.596 kcal/mol at 300 K the thermal noise meant? D-12 records it as the agent's reading | kT total (drafted); another unit; dE spread only | Open | |
+| OQ2 | How should the energy limit scale beyond 1vii? | fixed kT; dE spread only; per atom | Open | |
+| OQ3 | Should quantile rows be gated? | report only (drafted); ratio to O - X; values from a calibration system | Open | |
+| OQ4 | If order-4 forces fail 5e-4, which fix? Other systems gave 5.1e-4 to 5.4e-4 | finer grid; order 5 from `lj_pme.py` splines (cost unmeasured); a looser limit registered before a new run | Open | |
+| OQ5 | Should 1vii get trajectory observables? | frames only (drafted); add 1vii to Tier C | Open | |
+| OQ6 | Accept the judgement limits (SD bound 0.5 kT, all-atom max 0.30, implementation force 1e-4 and 1e-6, direct float64 1e-4, ceiling 1.1 times)? | accept; revise before the sidecar | Open | |
 
 ## Deferred (with triggers)
 
 | Deferred item | Reopen when |
 |---|---|
-| Order-5 splines in Prolix | a force or energy accuracy row fails at 64^3, or a finer grid is too costly |
-| Quantile limits | OQ3 is answered, using a system other than 1vii |
-| Ladder on Pallas, FFI, GPU and triclinic paths | the CPU ladder passes on 1vii |
-| Ladder for other systems | a second system is compared |
+| Pressure limit and per-axis volume derivative | the isotropic value has been measured and a 1vii limit is derived |
+| Trajectory observables | OQ5 is answered yes |
+| Order-5 Coulomb splines in Prolix | an accuracy row fails at 64^3, or a finer grid is too costly |
+| Quantile limits | OQ3 is answered on a system other than 1vii |
+| Pallas, FFI, GPU and triclinic paths | the CPU ladder passes on 1vii |
 
 ## Fixer Tasks
 
-### Task 1: Static metrics, gates and diagnosis (FR-1, FR-3, FR-4, FR-6, FR-7)
+Order: Tasks 1 and 3 are independent; 2 and 4 follow 1; 5 is independent; 6 follows 1 to 5; 7 follows 6. Tasks 6 and 7 are blocked until the owner answers OQ1 and OQ6, and Task 7 also until this spec is reviewed (D-12).
 
-**Files**: `scripts/validation/_parity_ladder.py`, `tests/validation/test_parity_ladder.py`
-**Gate**: `uv run pytest tests/validation/test_parity_ladder.py -k "static_metrics or frame_spread or not_measured or two_gates or diagnosis" -q`
-**Scope estimate**: ~350
-
-1. Write NumPy-only functions for atom classes, every static force row, and the dE spread.
-2. Write gate evaluation that records value, limit, margin used and `pass`, `fail`, `report` or `not_measured`.
-3. Write the step 4 scoring table and the diagnosis table as pure functions, with the injected-fault tests.
-
-### Task 2: Independent reference (FR-5)
+### Task 1: Independent reference (FR-5)
 
 **Files**: `scripts/validation/_ewald_reference.py`, `tests/validation/test_ewald_reference.py`
 **Gate**: `uv run pytest tests/validation/test_ewald_reference.py -q`
-**Scope estimate**: ~350
+**Scope estimate**: ~500
 
-1. Copy the energy code from `nl_1vii_recip_discriminate.py` without editing that registered script.
-2. Add factorised exact forces, SPME forces at orders 4 and 5, and the direct, switch, exclusion and 1-4 terms, all batched in NumPy.
-3. Test convergence, alpha invariance and finite differences on synthetic systems.
+1. Copy the energy code from `nl_1vii_recip_discriminate.py` without editing that script.
+2. Add factorised exact forces, SPME forces at orders 4 and 5, and the direct, switch, exclusion and 1-4 terms, batched in NumPy.
+3. Add the controls of FR-5.
+
+### Task 2: Per-term energy and force adapters for both engines (FR-1)
+
+**Files**: `scripts/validation/_parity_adapters.py`, `tests/validation/test_parity_ladder.py`
+**Gate**: `uv run pytest tests/validation/test_parity_ladder.py -k static_metrics -q`
+**Scope estimate**: ~300
+
+1. Prolix: float32 production total, and float64 per-term energy and force from the term kernels, without editing `nl_1vii_term_decomp.py`.
+2. OpenMM: per-term energy and force from systems built from arrays, and the group-zeroed interaction energies.
+3. Both: the volume derivative with centroid scaling and fixed grid dimensions.
 
 ### Task 3: 64^3 gold from the existing arrays (FR-8)
 
@@ -274,49 +281,92 @@ Queries:
 **Gate**: `uv run pytest tests/validation/test_parity_ladder.py -k gold_g64 -q`
 **Scope estimate**: ~120
 
-1. Build the OpenMM Reference system from the 32^3 arrays; at grid 32 require the old energy within 0.01 and the old forces.
-2. Emit grid 64 on the cluster, record the grid read from the context, add the sha256 to MANIFEST.
-3. Correct the README line that still calls the 1vii comparison a stub.
+1. Rebuild from the 32^3 arrays; at grid 32 require the old energy within 0.01 and the old forces.
+2. Emit grid 64, record the context grid, add the sha256 to MANIFEST.
+3. Correct the README line that still calls the 1vii comparison a stub. The test requires all arrays but energy, forces and grid to equal the 32^3 file.
 
-### Task 4: Ladder run for 1vii (FR-2, FR-3, FR-6, FR-7)
+### Task 4: Metrics, gates and verdicts (FR-1, FR-2, FR-4, FR-6, FR-7)
 
-**Files**: `scripts/experiments/parity_ladder_1vii.py`, `scripts/experiments/parity_ladder_1vii.bth.toml`, `scripts/slurm/parity_ladder_1vii.slurm`, `tests/validation/test_parity_ladder.py`
-**Gate**: `uv run pytest tests/validation/test_parity_ladder.py -k virial -q`, then a `bth run` record with an evaluated outcome
-**Scope estimate**: ~300
+**Files**: `scripts/validation/_parity_ladder.py`, `tests/validation/test_parity_ladder.py`
+**Gate**: `uv run pytest tests/validation/test_parity_ladder.py -k "frame_distributions or not_measured or two_gates or verdict" -q`
+**Scope estimate**: ~450
 
-Depends on Tasks 1 to 3.
+1. Write the static and frame metrics and the gate record (value, limit, margin used, status).
+2. Write the verdict list in its stated precedence as a pure function.
+3. Test each verdict with an injected fault in toy inputs.
 
-1. Commit the sidecar with the limits of "Static metrics" and the campaign created before the run.
-2. Evaluate static rows and the dV pressure at 32^3 and 64^3; emit the K frames once with sha256 stamps and reuse them on resume.
-3. Persist each engine, grid and frame unit as it finishes, and give each its own timeout.
-4. Present the results as a private review page.
+### Task 5: Frame set emitter (FR-3)
 
-### Task 5: Update the 1vii regression test (FR-9)
+**Files**: `scripts/experiments/emit_nl_1vii_frames.py`, `scripts/slurm/emit_nl_1vii_frames.slurm`, `data/oracles/openmm_8.3.1/nl_1vii_frames.npz`, `data/oracles/openmm_8.3.1/MANIFEST`, `tests/validation/test_parity_ladder.py`
+**Gate**: `uv run pytest tests/validation/test_parity_ladder.py -k frame_artifact -q`
+**Scope estimate**: ~200
+
+1. Implement the protocol of FR-3, with a tracked sidecar, writing each frame as it is produced.
+2. Store the arrays and the sha256, and fail loudly if the rebuild check misses.
+
+### Task 6: Ladder run for 1vii (FR-2, FR-6, FR-7)
+
+**Files**: `scripts/experiments/parity_ladder_1vii.py`, `scripts/experiments/parity_ladder_1vii.bth.toml`, `scripts/slurm/parity_ladder_1vii.slurm`
+**Gate**: the `bth run` line in "Acceptance" records an evaluated outcome with both controls held
+**Scope estimate**: ~350
+
+1. Create the campaign and commit the sidecar before the run.
+2. Evaluate static rows at 32^3 and 64^3 and frame rows at 64^3; persist each engine, grid and frame unit with its own timeout and reuse on matching sha256.
+3. Present the results as a private review page.
+
+### Task 7: Update the 1vii regression test (FR-9)
 
 **Files**: `tests/physics/test_1vii_nl_nonbonded_parity.py`
 **Gate**: `uv run pytest tests/physics/test_1vii_nl_nonbonded_parity.py -q`
-**Scope estimate**: ~60
+**Scope estimate**: ~120
 
-Depends on Tasks 3 and 4, and on review of this spec (D-12).
-
-1. Load `nl_1vii_g64.json`; assert the realised grid dimensions.
-2. Set the energy limit to 0.596 and remove the strict xfail.
-3. Replace `force_rmse < 3.0` with the three Tier A0 limits.
+1. Add the matched-reference assertions at 32^3 and 64^3.
+2. Point the OpenMM assertions at `nl_1vii_g64.json`, with the limits of FR-9.
+3. Remove the energy xfail only if it passes, and keep the force ceiling.
 
 ## Diagram
 
 ```mermaid
 flowchart TD
-  G[64 cubed gold from old arrays, FR-8] --> S[Static metrics, FR-1 and FR-2]
+  G[64 cubed gold, FR-8] --> S[Static metrics, FR-1]
+  K[Frame set, FR-3] --> F[Distributions over frames, FR-2]
   R[Independent NumPy reference, FR-5] --> T[Two gates, FR-6]
   S --> T
-  F[Energy difference over frames, FR-3] --> T
-  T -->|fail| L[Localisation steps and fix, FR-7]
-  T -->|pass| E[Ensemble results recorded, FR-4]
-  T --> U[1vii regression test, FR-9]
+  F --> T
+  T -->|fail| L[Localisation and verdict, FR-7]
+  T --> W[Unmeasured metrics listed, FR-4]
+  R --> U[1vii regression test, FR-9]
+  G --> U
 ```
 
 ## Revision log
 
 - r0: Initial draft. Nothing was run; no spikes were made.
-- r1: Alpha sweep compares each engine with the matched reference; X defined; D and kappa_T margins left to campaigns; float64 path for pressure; frame set made its own artifact; grid check for FR-9 specified.
+- r1: Alpha sweep, X definition, campaign margins, float64 path, frame artifact and grid check revised.
+- r2: Applied challenge `dsp_69d654682bc3ae6b`; adjudication below. Ids A8 and A15 are retired. Not re-linted: the revision instruction was to run nothing.
+
+### Challenge adjudication (r2)
+
+| Objection | Outcome | Where |
+|---|---|---|
+| B1 step 1 loops on known differences | fixed: declared differences are filtered | Localisation step 1; worked case |
+| B2 dead ends, precision after scoring | fixed: per-row verdicts, per-term miss limits, row-type table, precision first | Localisation |
+| B3 regression test passes a broken Prolix | fixed: matched-reference energy and force at 32^3 and 64^3 | FR-9, Task 7 |
+| B4 distributions listed, not measured | fixed: frame distributions are phase 1; trajectory observables wait with reasons | FR-2, FR-4, both tables, D5 |
+| M1 xfail removes the force guard | fixed: ceiling kept | FR-9 |
+| M2 adverse force evidence, borrowed limit | fixed: disclosed | Worked case, Static metrics, Risks, OQ4 |
+| M3 pressure needs masses; 88 bar unsupported | fixed: 88 and 1 bar limits dropped, centroid scaling adopted, value reported; the limit waits | Static metrics, Metrics that wait |
+| M4 frame set unowned, read-back, SD gate | fixed: protocol, task, rebuild check, upper bound | FR-3, Task 5, D6 |
+| M5 partial independence | fixed: two-body controls; limits stated | FR-5, Localisation |
+| M6 inconsistent verdicts | fixed: one closed list with precedence, per row, with a run outcome rule; truncation split from discretisation; kernel-path row cut | Localisation |
+| M7 toy-only acceptance | fixed: real-data run, outcomes and two controls | Acceptance |
+| M8 unowned work, low sizes | fixed: adapter and frame tasks; sizes raised | Fixer Tasks |
+| M9 tasks hardcode open questions | fixed: Tasks 6 and 7 blocked; weak evidence noted | Fixer Tasks, Static metrics |
+| m1 wrong citation for A3 | fixed | A3 |
+| m2 A4 settleable | fixed: verified, fallback removed | A4, FR-9 |
+| m3 existing order-5 splines | fixed | Prior art, OQ4 |
+| m4 restated tier limits | fixed: pointers only | Metrics that wait |
+| m5 missing check tolerances | fixed | Localisation step 2 |
+| m6 precision of P rows, step 6, box claim | fixed: precision stated, step 6 and pressure text removed | Static metrics, Localisation |
+| Missing metrics | added except per-axis derivative and pressure against X, which wait | both metric tables, Metrics that wait |
+| Cuts | taken, except p50 and p90 (the task asked for quantiles and they cost nothing) and isotropic pressure (the task asked for a virial) | Static metrics |
