@@ -48,6 +48,10 @@ MIN_BUILDS = 6
 MIN_FRAMES_PER_G = 20
 EQUIL_DISCARD_PS = 200.0
 PRODUCTION_PS = 1000.0
+# Volume gates, per build: a stuck or barely moving barostat must not read as agreement.
+SD_RATIO_BAND = (0.5, 2.0)  # density sd, Prolix over OpenMM
+MIN_MOVED_FRACTION = 0.5  # consecutive samples (10 MC attempts apart) with a changed volume
+MOVE_REL_TOL = 1e-6
 ENERGY_TOL_KJ_PER_WATER = 0.1
 # Gross-failure gate only: the two engines' kinetic-temperature estimators differ by design.
 TEMPERATURE_TOL_K = 10.0
@@ -78,8 +82,19 @@ def statistical_inefficiency(series: list[np.ndarray]) -> float:
     return max(g, 1.0)
 
 
+def moved_fraction(series: np.ndarray) -> float:
+    """Fraction of consecutive samples whose density (hence volume) changed."""
+    x = np.asarray(series, dtype=np.float64)
+    if len(x) < 2:
+        return 0.0
+    return float(np.mean(np.abs(np.diff(x)) > MOVE_REL_TOL * np.abs(x[:-1])))
+
+
 def compare_densities(
-    ref: dict[int, np.ndarray], test: dict[int, np.ndarray], margin: float = MARGIN_G_CM3
+    ref: dict[int, np.ndarray],
+    test: dict[int, np.ndarray],
+    expected_frames: int,
+    margin: float = MARGIN_G_CM3,
 ) -> dict[str, Any]:
     """Equivalence of mean density, test minus ref, paired by build (FR-3 verdict rules)."""
     if set(ref) != set(test):
@@ -99,12 +114,32 @@ def compare_densities(
         "verdict": "descriptive_only",
         "sampling_ok": False,
         "per_build_diff": [],
+        "length_ok": False,
+        "barostat_moves_ok": False,
+        "volume_gate_ok": False,
+        "per_build_sd_ratio": [],
+        "min_moved_fraction": 0.0,
     }
-    if k == 0:
+    if k == 0 or any(len(x) < 2 for i in ids for x in (ref[i], test[i])):
+        res["verdict"] = "invalid"
         return res
+    res["length_ok"] = all(len(x) == expected_frames for i in ids for x in (ref[i], test[i]))
+    res["min_moved_fraction"] = min(moved_fraction(x) for i in ids for x in (ref[i], test[i]))
+    res["barostat_moves_ok"] = res["min_moved_fraction"] >= MIN_MOVED_FRACTION
+    ratios = []
+    for i in ids:
+        sd_ref = float(np.std(ref[i]))
+        ratios.append(float(np.std(test[i])) / sd_ref if sd_ref > 0.0 else 0.0)
+    res["per_build_sd_ratio"] = ratios
+    res["volume_gate_ok"] = res["barostat_moves_ok"] and all(
+        SD_RATIO_BAND[0] <= r <= SD_RATIO_BAND[1] for r in ratios
+    )
     d = np.array([np.mean(test[i]) - np.mean(ref[i]) for i in ids])
     res["estimate"] = float(d.mean())
     res["per_build_diff"] = d.tolist()
+    valid = res["length_ok"] and res["volume_gate_ok"]
+    if not valid:
+        res["verdict"] = "invalid"
     if k < 2:
         return res
     loo = (d.sum() - d) / (k - 1)
@@ -122,7 +157,7 @@ def compare_densities(
         g_frames=g,
         sampling_ok=bool(shortest >= MIN_FRAMES_PER_G * g),
     )
-    if k < MIN_BUILDS or not res["sampling_ok"]:
+    if not valid or k < MIN_BUILDS or not res["sampling_ok"]:
         return res
     lo, hi = res["ci90_lo"], res["ci90_hi"]
     if lo > -margin and hi < margin:
@@ -153,13 +188,50 @@ def _synthetic(
     return out[0], out[1]
 
 
+def final_verdict(density_verdict: str, gates: dict[str, bool]) -> str:
+    """Any failed validity gate voids the density verdict."""
+    return density_verdict if gates and all(gates.values()) else "invalid"
+
+
 def synthetic_controls() -> dict[str, bool]:
     """Verdict logic on data with known answers. Every entry must be True."""
 
     def verdict(k: int, shift: float, noise: float, seed: int, n: int = 2000) -> str:
-        return compare_densities(*_synthetic(k, shift, noise, seed, n))["verdict"]
+        return compare_densities(*_synthetic(k, shift, noise, seed, n), n)["verdict"]
+
+    ref, good = _synthetic(8, 0.0, 0.0005, 40)
+    rng = np.random.default_rng(41)
+
+    def broken(make: Any, frames: int = 2000) -> str:
+        test = {b: make(b) for b in ref}
+        return compare_densities(ref, test, frames)["verdict"]
+
+    def constant(value: float) -> Any:
+        return lambda b: np.full(2000, value)
 
     return {
+        # Frozen or barely moving volume, at the start density and at the right answer.
+        "frozen_at_start_not_equivalent": broken(constant(0.95)) == "invalid",
+        "frozen_at_answer_not_equivalent": all(
+            broken(constant(v)) == "invalid" for v in (0.984375, 0.985, 0.986)
+        ),
+        "frozen_at_ref_mean_not_equivalent": broken(lambda b: np.full(2000, ref[b].mean()))
+        == "invalid",
+        "jitter_not_equivalent": broken(lambda b: ref[b].mean() + rng.normal(0, 1e-4, 2000))
+        == "invalid",
+        "rarely_moving_not_equivalent": broken(lambda b: np.repeat(good[b][::20], 20))
+        == "invalid",
+        "frozen_reference_not_equivalent": compare_densities(
+            {b: np.full(2000, 0.985) for b in ref}, good, 2000
+        )["verdict"]
+        == "invalid",
+        "blown_up_not_equivalent": broken(lambda b: good[b] - np.linspace(0.0, 0.5, 2000))
+        != "equivalent",
+        "short_trace_not_equivalent": broken(lambda b: good[b][:1500]) == "invalid",
+        "empty_trace_not_equivalent": broken(lambda b: good[b][:0]) == "invalid",
+        "failed_gate_voids_verdict": final_verdict("equivalent", {"a": True, "b": False})
+        == "invalid"
+        and final_verdict("equivalent", {"a": True}) == "equivalent",
         "zero_shift_is_equivalent": verdict(8, 0.0, 0.0005, 1) == "equivalent",
         "plus_0017_is_different": verdict(8, 0.017, 0.0005, 2) == "different",
         "minus_0017_is_different": verdict(8, -0.017, 0.0005, 3) == "different",
@@ -422,7 +494,11 @@ def analyse(
         energy_diffs.append(xe["abs_diff_kj_per_water"])
         platforms.append(xe["platform"])
 
-    stats = compare_densities(dens["openmm"], dens["prolix"])
+    chunk = protocol.sample_steps
+    expected_frames = (
+        protocol.steps(protocol.npt_ps) // chunk - protocol.steps(discard_ps) // chunk
+    )
+    stats = compare_densities(dens["openmm"], dens["prolix"], expected_frames)
     controls = synthetic_controls()
 
     def mean_or_missing(x: list[float]) -> float:
@@ -435,13 +511,35 @@ def analyse(
     t_openmm = mean_or_missing(temps["openmm"])
     t_prolix = mean_or_missing(temps["prolix"])
     max_diff = max(energy_diffs) if energy_diffs else -MISSING
+    # Per build, so that one bad build cannot hide in the average.
+    temperature_ok = bool(complete) and all(
+        abs(t - protocol.temperature_k) <= TEMPERATURE_TOL_K for v in temps.values() for t in v
+    )
+    settings_match = bool(complete) and not mismatches
+    energy_ok = bool(energy_diffs) and max_diff <= ENERGY_TOL_KJ_PER_WATER
+    gates = {
+        "registered_run": not smoke,
+        "all_builds_complete": not failed and len(complete) == len(builds),
+        "controls_ok": all(controls.values()),
+        "settings_match": settings_match,
+        "cuda_provenance_ok": cuda_ok,
+        "energy_parity_ok": energy_ok,
+        "temperature_ok": temperature_ok,
+    }
     return {
         "schema_version": "tip3p_npt_density/1",
         "git_sha": eq.git_sha(),
         "smoke": smoke,
         "n_waters": protocol.n_waters,
         "margin_g_cm3": MARGIN_G_CM3,
-        "verdict": stats["verdict"],
+        "verdict": final_verdict(stats["verdict"], gates),
+        "density_verdict": stats["verdict"],
+        "length_ok": stats["length_ok"],
+        "expected_frames": expected_frames,
+        "barostat_moves_ok": stats["barostat_moves_ok"],
+        "volume_gate_ok": stats["volume_gate_ok"],
+        "per_build_sd_ratio": stats["per_build_sd_ratio"],
+        "min_moved_fraction": stats["min_moved_fraction"],
         "n_builds": stats["n_builds"],
         "n_failed_units": len(failed),
         "failed_units": failed,
@@ -456,16 +554,14 @@ def analyse(
         "density_prolix": per_engine_density("prolix"),
         "temperature_openmm_k": t_openmm,
         "temperature_prolix_k": t_prolix,
-        "temperature_ok": all(
-            abs(t - protocol.temperature_k) <= TEMPERATURE_TOL_K for t in (t_openmm, t_prolix)
-        ),
+        "temperature_ok": temperature_ok,
         "controls_ok": all(controls.values()),
         "controls": controls,
-        "settings_match": bool(complete) and not mismatches,
+        "settings_match": settings_match,
         "settings_mismatches": mismatches,
         "cuda_provenance_ok": cuda_ok,
         "max_energy_diff_kj_per_water": max_diff,
-        "energy_parity_ok": bool(energy_diffs) and max_diff <= ENERGY_TOL_KJ_PER_WATER,
+        "energy_parity_ok": energy_ok,
         "prolix_steady_state_compiles": steady_compiles,
         "openmm_ms_per_step": mean_or_missing(ms_per_step["openmm"]),
         "prolix_ms_per_step": mean_or_missing(ms_per_step["prolix"]),
@@ -619,7 +715,11 @@ def main(argv: list[str] | None = None) -> int:
 
     rc = 0
     if args.smoke:
-        gates = ["controls_ok", "settings_match", "cuda_provenance_ok", "energy_parity_ok"]
+        # The sd ratio is not meaningful over 10 ps of relaxation; accepted moves are.
+        gates = [
+            "controls_ok", "settings_match", "cuda_provenance_ok", "energy_parity_ok",
+            "barostat_moves_ok", "length_ok",
+        ]  # fmt: skip
         bad = [g for g in gates if not result[g]]
         if failed or bad:
             logger.error("smoke failed: units=%s gates=%s", failed, bad)

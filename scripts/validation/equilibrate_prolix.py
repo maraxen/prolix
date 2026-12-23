@@ -70,7 +70,8 @@ class Protocol:
     nl_skin_nm: float = 0.2
     pme_alpha_nm: float = 3.4
     pme_grid: int = 64
-    start_density_g_cm3: float = 0.985
+    # Deliberately below the answer, so a barostat that does not move the volume is visible.
+    start_density_g_cm3: float = 0.95
     precision: str = "mixed"
     nvt_ps: float = 100.0
     npt_ps: float = 1200.0

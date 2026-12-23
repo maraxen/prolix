@@ -6,10 +6,12 @@
 # `uv run --no-sync` below relies on.
 #   myxcel submit engaging prolix scripts/slurm/bench_tip3p_npt_density.slurm --respect-directives   (--dry-run first)
 #
-# REQUIRED: PROLIX_OPENMM_PYTHON, an interpreter with numpy and OpenMM *CUDA*. The lock-keyed venv
-# has openmm without the CUDA plugin. Do not pip-install into that shared venv.
+# OpenMM units run through scripts/slurm/openmm_cuda_python.sh (conda-forge OpenMM CUDA; override the
+# interpreter with PROLIX_OPENMM_PYTHON). The Prolix units keep the job environment.
 #
-# No --campaign-id: create the campaign first and attach the run after `bth sync engaging --pull`.
+# REQUIRED: CAMPAIGN_ID. Create the campaign before the first run:
+#   bth campaign create "tip3p-npt-density" --mode exploration --question "Does Prolix NPT TIP3P density match OpenMM within 0.005 g/cm3?"
+# The smoke pass and self-test run outside bth on purpose: they are checks, not findings.
 # A requeued or resubmitted job resumes from outputs/tip3p_npt_density/units.
 #
 #SBATCH --job-name=tip3p-npt-density
@@ -35,13 +37,14 @@ source "scripts/slurm/_bth_env.sh"
 export PYTHONPATH="src:."
 export XLA_PYTHON_CLIENT_PREALLOCATE=false
 
-: "${PROLIX_OPENMM_PYTHON:?set PROLIX_OPENMM_PYTHON to an interpreter with OpenMM CUDA}"
+: "${CAMPAIGN_ID:?create the bathos campaign first and pass its id as CAMPAIGN_ID}"
+OPENMM_PY="${PWD}/scripts/slurm/openmm_cuda_python.sh"
 
 BASE="outputs/tip3p_npt_density"
 DRIVER="scripts/benchmarks/bench_tip3p_npt_density.py"
 
 # Fail in seconds, before any Prolix work, if the OpenMM interpreter has no working CUDA platform.
-"${PROLIX_OPENMM_PYTHON}" - <<'PY'
+"${OPENMM_PY}" - <<'PY'
 import sys
 sys.path.insert(0, "scripts/benchmarks")
 import openmm as mm
@@ -57,12 +60,13 @@ uv run --no-sync python "${DRIVER}" --self-test
 # Smoke first (not a finding, not under bth): one unit per engine at production size. Exits nonzero,
 # stopping the job here, on a failed unit, a settings or energy mismatch, or a projected wall time
 # that does not fit a unit timeout (2 h) or the job limit (12 h).
-uv run --no-sync python "${DRIVER}" --smoke --job-limit-h 12 \
+uv run --no-sync python "${DRIVER}" --smoke --job-limit-h 12 --openmm-python "${OPENMM_PY}" \
     --unit-dir "${BASE}/smoke_units" --out "${BASE}/smoke.json"
 
 bth run \
+    --campaign-id "${CAMPAIGN_ID}" \
     --tags tip3p-npt-density \
     --tags equilibration \
     --output-paths "${BASE}/result.json" \
     -- uv run --no-sync python "${DRIVER}" \
-        --unit-dir "${BASE}/units" --out "${BASE}/result.json"
+        --openmm-python "${OPENMM_PY}" --unit-dir "${BASE}/units" --out "${BASE}/result.json"
