@@ -234,3 +234,36 @@ No full text read; no published eps equivalence tolerance; no same-protocol tabl
 - implemented_by: [".praxia/docs/specs/261223_parity-diagnostic-ladder.md"]
 - status: active
 - tags: ["parity"]
+
+### D-16: resume force limit comes from a measured noise floor
+- id: D-16
+- date: 2026-12-23
+- decision: The Tier D resume force check gets a repeat-evaluation control with no restore; its limit is a small multiple of that spread, registered before the rerun. Exact zero is dropped.
+- owner_quote: Measured noise floor (Recommended)
+- source: AskUserQuestion, 2026-12-23
+- premises: ["Observed resume force RMSE 2.3e-4 kJ/mol/nm, about 2e-7 relative", "No repeat-evaluation control existed"]
+- implemented_by: ["scripts/validation/validate_tier_d_ood.py"]
+- status: active
+- tags: ["tier-d"]
+
+### D-17: restraint anchors in float64, limit stays 1e-6
+- id: D-17
+- date: 2026-12-23
+- decision: Fix restraint anchor storage to float64 and keep the 1e-6 force limit; remaining error is a separate defect.
+- owner_quote: Anchors in float64 (Recommended)
+- source: AskUserQuestion, 2026-12-23
+- premises: ["Reviewer reproduced 1.03e-6 and 1.56e-6 from float32 anchors alone"]
+- implemented_by: ["src/prolix/openmm/converter.py"]
+- status: active
+- tags: ["tier-d"]
+
+### D-18: triclinic boxes are expected on the fast path
+- id: D-18
+- date: 2026-12-23
+- decision: The Tier D expectation for triclinic boxes becomes the fast tile path; spec and AGENTS.md text are updated, and the force error is tested with a finer PME grid along the third box axis.
+- owner_quote: Expect fast path (Recommended)
+- source: AskUserQuestion, 2026-12-23
+- premises: ["Run took the fast path, energy within limit, force 9.87e-4 vs 5e-4", "Grid spacing along c was about 0.133 nm"]
+- implemented_by: ["scripts/validation/validate_tier_d_ood.py"]
+- status: active
+- tags: ["tier-d"]
