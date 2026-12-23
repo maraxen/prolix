@@ -179,3 +179,14 @@ No full text read; no published eps equivalence tolerance; no same-protocol tabl
 - implemented_by: ["scripts/slurm/openmm_cuda_python.sh"]
 - status: active
 - tags: ["storage","openmm"]
+
+### D-11: water constraint fix goes behind a non-default option
+- id: D-11
+- date: 2026-12-23
+- decision: Add the reference-direction SHAKE water constraint to the Horn implementations in settle.py as a non-default option, then pre-register old against new on the real GPU kernels and DHFR. The default changes only after the owner approves it on those numbers.
+- owner_quote: Fix behind an option (Recommended)
+- source: AskUserQuestion, 2026-12-23
+- premises: ["Run 2703b563 outcome supported: float64 open-boundary gamma=0 only","Blind review rev_821b1c34f5ec: GPU float32, PBC, DHFR untested"]
+- implemented_by: ["src/prolix/physics/settle.py"]
+- status: active
+- tags: ["4071"]
