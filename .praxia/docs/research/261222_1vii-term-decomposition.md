@@ -32,3 +32,17 @@ against 5 (OpenMM's order is inferred from upstream source, not recorded in the 
 spread/deconvolution defect; (c) a constant offset up to about 0.29. Caveats: dirty tree at run time, campaign
 created after the run, the JSON is not hash-verified against the catalog, and the JSON records float64
 positions where the sidecar says float32. Next: exact Ewald k-sum plus SPME at orders 4 and 5 on the gold arrays.
+
+## Discrimination run `27bdb3eb` (job 34171850): outcome `spline_order`
+
+All controls held. Exact Ewald k-sum (reciprocal + self + background) -155783.175 kcal/mol.
+
+| At 32^3 | Value | Minus exact |
+|---|---|---|
+| NumPy SPME order 4 | -155788.8414 (Prolix differs by 0.0016) | -5.67 |
+| NumPy SPME order 5 | -155780.2438 (OpenMM differs by 2e-7) | +2.93 |
+
+The 32^3 residual is spline order, not a Prolix spread or deconvolution defect. At 64^3 the errors are
+-0.27 (order 4) and +0.02 (order 5). Not established: force accuracy; Pallas, GPU or triclinic paths;
+whether either 32^3 setting is acceptable. The strict xfail stays until parity is redefined (matched order,
+or a registered tolerance).

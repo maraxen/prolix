@@ -157,3 +157,14 @@ No full text read; no published eps equivalence tolerance; no same-protocol tabl
 - implemented_by: ["scripts/validation/validate_tier_d_ood.bth.toml"]
 - status: active
 - tags: ["tier-d","1vii"]
+
+### D-09: OpenMM CUDA reference rebuilt as a pip venv; Tier D tolerances approved as proposed
+- id: D-09
+- date: 2026-12-22
+- decision: Replace the missing b1-openmm conda env with a venv holding openmm[cuda12]==8.3.1 under /orcd/compute/so3/002/maarxaru/envs. Register the Tier D tolerances of 261222_tier-d-tolerance-proposal.md unchanged; checks for which the proposal found no defensible value stay unthresholded.
+- owner_quote: pip venv on so3/002 (Recommended) | Approve as proposed (Recommended)
+- source: AskUserQuestion, 2026-12-22
+- premises: ["A find for libOpenMMCUDA.so returned nothing but hit its timeout","Proposal values were written before any Tier D number; CPU host-path values seen at approval (5.1e-4 to 5.4e-4) exceed the 5e-4 force limit"]
+- implemented_by: ["scripts/slurm/openmm_cuda_python.sh","scripts/validation/validate_tier_d_ood.bth.toml"]
+- status: active
+- tags: ["tier-d","openmm"]
