@@ -500,14 +500,16 @@ def regime_triclinic(work: Path, args: Any) -> tuple[Probe, list, dict]:
 
 
 def _vjp_gradient(
-    ctx: Any, system: mm.System, pos: np.ndarray, probe: Probe
+    system: mm.System, pos: np.ndarray
 ) -> tuple[float | None, str, dict[str, Any]]:
-    """Reverse-mode forces of ``ctx`` against an f64 central difference of energies.
+    """Reverse-mode forces of a mixed context against an f64 central difference of energies.
 
     A group query leaves the Morton runner (which returns explicit kernel forces) and differentiates
     the energy, so the direct-space tile-pair ``custom_vjp`` is on the path when a tile list exists.
-    PME reciprocal space is plain autodiff there, and TIP4P-Ew sites are linear averages, so neither
-    the SPME nor the local-coordinates-site ``custom_vjp`` is exercised.
+    The measured context sets ``use_pallas_pme=False``: the Pallas PME spread aliases its mesh buffer,
+    which JAX cannot differentiate, so reciprocal space is plain autodiff of the JAX spread. TIP4P-Ew
+    sites are linear averages. Neither the SPME nor the local-coordinates-site ``custom_vjp`` is
+    exercised.
 
     Returns:
         Check value (None if unmeasured), measurement path, metrics.
@@ -517,6 +519,8 @@ def _vjp_gradient(
     try:
         if {f.getForceGroup() for f in system.getForces()} != {0}:
             raise RuntimeError("expected every force in group 0")
+        probe = Probe()
+        ctx = probe.attach(make_context(system, pos, use_pallas_pme=False), patch_ffi=False)
         before = probe.calls["jit_energy_and_forces"]
         _, forces = state_arrays(ctx, {0})
         path = "fast" if probe.calls["jit_energy_and_forces"] > before else "host"
@@ -581,7 +585,7 @@ def regime_tip4pew(work: Path, args: Any) -> tuple[Probe, list, dict]:
     ctx = probe.attach(make_context(system, pos))
     ctx.setVelocitiesToTemperature(TEMPERATURE_K * unit.kelvin, 42)
     checks = parity_checks(ctx, ref, pos, probe)
-    vjp_value, vjp_path, vjp_metrics = _vjp_gradient(ctx, system, pos, probe)
+    vjp_value, vjp_path, vjp_metrics = _vjp_gradient(system, pos)
     n_steps = 20 if args.cpu_smoke else 1000
     ctx.step(n_steps)
     st = ctx.getState(getEnergy=True, getVelocities=True)
