@@ -1,0 +1,62 @@
+[experiment]
+hypothesis = """
+The 1vii neighbor-list energy residual of Prolix against OpenMM 8.3.1 Reference (vendored gold
+nl_1vii.json, nonbonded only, no dispersion tail, no hand-set offset) is either within 0.1 kcal/mol
+or at least 80 percent attributable to one of four terms: lj_direct, coulomb_direct (erfc pairs plus
+the -erf exclusion term), reciprocal (mesh + self + background), exceptions (1-4).
+"""
+claim_discriminates = ["H_nl_switch_ok", "H_null_misspec"]
+claim_isolates = ["C_flash_not_cutoff"]
+
+# Written before any run of this script. Gate from backlog 5020 D3.
+#   abs_delta_e_kcal = |energy_fn_from_bundle - gold|
+#   dominant_share   = max|d_i| / sum|d_i| over the four per-term differences d_i
+#                      (so large cancelling terms cannot count as localized)
+# controls_ok is the AND of: Prolix terms sum to energy_fn_from_bundle within 0.05 (float32
+# rounding; one ulp at 1.5e5 kcal/mol is 0.016); OpenMM terms sum to the OpenMM total within 0.01; the OpenMM System rebuilt from the gold reproduces the gold within
+# 0.01; NumPy 1-4 energy matches OpenMM within 0.01; platform is Reference; PME alpha and
+# cutoff match the gold. Pallas enabled, a PME grid override or neighbor overflow aborts the run.
+#
+# The gated Prolix numbers are the production path, whose bundle arrays are float32 even with x64
+# on. float64 re-evaluations (delta_f64_*) are diagnostics and gate nothing.
+#
+# A run that did not finish leaves run_complete = 0 and -9999.0 placeholders; COALESCE sends
+# missing fields to fail.
+#
+# The fine-grid (64) reciprocal values are diagnostics and gate nothing. Prolix uses spline order 4;
+# a reciprocal-dominated result does not by itself separate discretisation settings from a defect.
+#
+# Wall time UNMEASURED (one energy evaluation per engine at N = 7507 on CPU); job limit 2 h.
+# No resume: a single short unit, rerun from scratch.
+
+[outcomes.parity]
+condition = "COALESCE(run_complete = 1 AND controls_ok = 1 AND abs_delta_e_kcal <= 0.1, FALSE)"
+decision = "Gate met by parity. Report max_abs_term_delta_kcal alongside: if it exceeds 0.1, terms cancel and the strict xfail in test_1vii_nl_nonbonded_parity.py is not to be removed without review."
+reasoning = "Controls pass and the production total is within the 0.1 kcal/mol band."
+is_residual = false
+
+[outcomes.localized]
+condition = "COALESCE(run_complete = 1 AND controls_ok = 1 AND abs_delta_e_kcal > 0.1 AND dominant_share >= 0.8, FALSE)"
+decision = "Gate met by localization only. This is NOT parity: the xfail stays and the residual is open. Debug dominant_term next; defect versus protocol mismatch is undecided."
+reasoning = "Controls pass, the residual exceeds the band, and one term carries at least 80 percent of the absolute per-term differences."
+is_residual = false
+
+[outcomes.fail]
+condition = "NOT COALESCE(run_complete = 1 AND controls_ok = 1 AND (abs_delta_e_kcal <= 0.1 OR dominant_share >= 0.8), FALSE)"
+decision = "Gate not met. If run_complete = 0 or controls_ok = 0 no number from this run may be cited; otherwise the residual is spread over terms."
+reasoning = "Residual: partial run, failed control, or a residual not localized to one term."
+is_residual = true
+
+[result_schema]
+run_complete = "int"
+controls_ok = "int"
+verdict = "str"
+error = "str"
+delta_e_kcal = "float"
+abs_delta_e_kcal = "float"
+dominant_term = "str"
+dominant_share = "float"
+
+[metadata]
+campaign_slug = "nonbonded-omm-parity"
+tags = ["nonbonded-omm-parity", "confirmation", "nl", "debt-5703"]
