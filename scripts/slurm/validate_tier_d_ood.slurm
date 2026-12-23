@@ -5,8 +5,7 @@
 # Submit through myxcel, which provides the venv that `uv run --no-sync` relies on:
 #   myxcel submit engaging prolix scripts/slurm/validate_tier_d_ood.slurm --respect-directives   (--dry-run first)
 #
-# GPU mode (default) needs CAMPAIGN_ID, an existing bathos campaign known to the cluster catalog.
-# This script does not create one.
+# GPU mode (default) takes an optional CAMPAIGN_ID (a bathos campaign known to the cluster catalog).
 # CPU harness check (no GPU, not under bth, not a finding): set TIER_D_MODE=cpu. It can run on a
 # CPU partition, e.g. sbatch overrides --partition=mit_preemptable --gpus=0.
 #
@@ -44,10 +43,6 @@ if [[ "${TIER_D_MODE:-gpu}" == "cpu" ]]; then
     exit 0
 fi
 
-if [[ -z "${CAMPAIGN_ID:-}" ]]; then
-    echo "CAMPAIGN_ID is unset: create the bathos campaign first" >&2
-    exit 2
-fi
 OPENMM_PY="${PWD}/scripts/slurm/openmm_cuda_python.sh"
 
 # Fail early if either side has no GPU.
@@ -63,8 +58,10 @@ require_openmm_cuda_context(system, mm.VerletIntegrator(0.001), expected_precisi
 PY
 
 OUT="outputs/tier_d_ood"
+# CAMPAIGN_ID is optional: a campaign created off-cluster is unknown to the cluster catalog, so
+# attach the run after `bth sync engaging --pull`.
 bth run \
-    --campaign-id "${CAMPAIGN_ID}" \
+    ${CAMPAIGN_ID:+--campaign-id "${CAMPAIGN_ID}"} \
     --tags prolix-tier-d-ood \
     --output-paths "${OUT}/fast_path_activation_manifest.json" \
     -- uv run --no-sync python "${DRIVER}" --openmm-python "${OPENMM_PY}" --out-dir "${OUT}"

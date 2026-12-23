@@ -1,11 +1,11 @@
 #!/bin/bash
 # Run a Python with OpenMM CUDA. Sets the CUDA module and library paths for this process only, so
 # they never reach the JAX/Prolix processes of the same job.
-# Interpreter: PROLIX_OPENMM_PYTHON, else the conda-forge env also used by b1_init_exec.slurm
-# (the PyPI openmm wheel has no libOpenMMCUDA).
+# Interpreter: PROLIX_OPENMM_PYTHON, else a pip venv with openmm[cuda12]==8.3.1 (decision D-09;
+# the plain PyPI openmm wheel has no libOpenMMCUDA, the cuda12 extra adds it).
 set -euo pipefail
 
-PY="${PROLIX_OPENMM_PYTHON:-/orcd/pool/007/maarxaru/local/share/mamba/envs/b1-openmm/bin/python}"
+PY="${PROLIX_OPENMM_PYTHON:-/orcd/pool/007/maarxaru/envs/openmm-cuda-8.3.1/bin/python}"
 if [[ ! -x "${PY}" ]]; then
     echo "ERROR: OpenMM CUDA interpreter missing: ${PY}" >&2
     exit 1
