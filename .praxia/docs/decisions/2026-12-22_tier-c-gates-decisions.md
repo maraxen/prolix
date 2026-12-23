@@ -146,3 +146,14 @@ No full text read; no published eps equivalence tolerance; no same-protocol tabl
 - implemented_by: ["scripts/validation/_release_observables_helpers.py"]
 - status: active
 - tags: ["tier-c","validation"]
+
+### D-08: Tier D registration choices: 5e-4 limit, tolerances proposed before confirmatory, triclinic judged after the check run
+- id: D-08
+- date: 2026-12-22
+- decision: In the Tier D OOD harness (backlog 7245), the triclinic and large-box energy/force limit is 5e-4, not 1e-4. Tolerances the spec omits are proposed from base-tier limits and reference precision, not from Tier D results, and approved by the owner before any confirmatory run. The triclinic expectation (declared fallback or fast path) is decided after the check run shows which path runs. For the 1vii decomposition, "localized" stays max|d_i|/sum|d_i| >= 0.8.
+- owner_quote: Check run first (Recommended) | Use 5e-4 (Recommended) | Propose for approval (Recommended) | Keep it (Recommended)
+- source: AskUserQuestion, 2026-12-22
+- premises: ["No Tier D regime has been executed when the limit is set","The 4.41e-4 base-tier force error is quoted from the spec by the harness report (not re-measured)","The harness report says triclinic appears to run on Morton (static reading, unverified)"]
+- implemented_by: ["scripts/validation/validate_tier_d_ood.bth.toml"]
+- status: active
+- tags: ["tier-d","1vii"]
