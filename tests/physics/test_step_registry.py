@@ -207,7 +207,7 @@ class TestStepCompositions:
                               water_indices=jnp.zeros((0, 3), dtype=jnp.int32),
                               constraint_dofs=jnp.zeros((0,), dtype=jnp.int32),
                               box=jnp.zeros((3,)),
-                              position_old=jnp.zeros((0, 3)),
+                              positions_old=jnp.zeros((0, 3)),
                               n_dof=0.0)
     # V-A-V cycle
     state = v_step.apply(state, params)
@@ -234,7 +234,7 @@ class TestStepCompositions:
                               water_indices=jnp.zeros((0, 3), dtype=jnp.int32),
                               constraint_dofs=jnp.zeros((0,), dtype=jnp.int32),
                               box=jnp.zeros((3,)),
-                              position_old=jnp.zeros((0, 3)),
+                              positions_old=jnp.zeros((0, 3)),
                               n_dof=0.0)
     # V-O-A cycle
     state = v_step.apply(state, params)
@@ -261,7 +261,7 @@ class TestStepCompositions:
                               water_indices=jnp.zeros((0, 3), dtype=jnp.int32),
                               constraint_dofs=jnp.zeros((0,), dtype=jnp.int32),
                               box=jnp.zeros((3,)),
-                              position_old=jnp.zeros((0, 3)))
+                              positions_old=jnp.zeros((0, 3)))
     # V-A-CSVR sequence
     state = v_step.apply(state, params)
     state = a_step.apply(state, params)
@@ -403,7 +403,7 @@ class TestStepSequenceCompositions:
         water_indices=jnp.zeros((0, 3), dtype=jnp.int32),
         constraint_dofs=jnp.zeros((0,), dtype=jnp.int32),
         box=jnp.zeros((3,)),
-        position_old=jnp.zeros((0, 3)),
+        positions_old=jnp.zeros((0, 3)),
         n_dof=0.0
     )
     # Manually compose steps
@@ -444,7 +444,7 @@ class TestStepSequenceCompositions:
         water_indices=jnp.zeros((0, 3), dtype=jnp.int32),
         constraint_dofs=jnp.zeros((0,), dtype=jnp.int32),
         box=jnp.zeros((3,)),
-        position_old=jnp.zeros((0, 3))
+        positions_old=jnp.zeros((0, 3))
     )
 
     v_step = make_step("v_step", fraction=0.5)
@@ -480,7 +480,7 @@ class TestStepSequenceCompositions:
         water_indices=jnp.zeros((0, 3), dtype=jnp.int32),
         constraint_dofs=jnp.zeros((0,), dtype=jnp.int32),
         box=jnp.zeros((3,)),
-        position_old=jnp.zeros((0, 3)),
+        positions_old=jnp.zeros((0, 3)),
         n_dof=0.0
     )
     # Each step should receive these parameters
