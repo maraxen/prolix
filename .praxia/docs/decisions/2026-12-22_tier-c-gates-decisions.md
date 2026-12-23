@@ -168,3 +168,14 @@ No full text read; no published eps equivalence tolerance; no same-protocol tabl
 - implemented_by: ["scripts/slurm/openmm_cuda_python.sh","scripts/validation/validate_tier_d_ood.bth.toml"]
 - status: active
 - tags: ["tier-d","openmm"]
+
+### D-10: OpenMM venv on pool/007 while so3/002 is at quota; triage so3/002 read-only
+- id: D-10
+- date: 2026-12-22
+- decision: Build the OpenMM CUDA venv under /orcd/pool/007/maarxaru/envs (supersedes D-09's location only). A subagent triages /orcd/compute/so3/002 and proposes alternatives for venvs, cache and outputs; nothing is deleted without approval.
+- owner_quote: pool/007 and consider other options, have a subagent triage 002 as well and consider alternatives we might use
+- source: AskUserQuestion, 2026-12-22
+- premises: ["Empty-file creation under /orcd/compute/so3/002/maarxaru returned Disk quota exceeded on 2026-12-22 while df showed 7% used"]
+- implemented_by: ["scripts/slurm/openmm_cuda_python.sh"]
+- status: active
+- tags: ["storage","openmm"]
