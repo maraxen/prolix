@@ -48,7 +48,7 @@ import time
 import tomllib
 import xml.etree.ElementTree as ET
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -272,7 +272,13 @@ def evaluate_controls(
     return {
         "active_s": active(out["SS"], ref_s, other_s) and loop_ok,
         "active_h": active(out["HH"], ref_h, other_h),
-        "misroute_tripped": not active(out["MIS"], ref_s, other_s),
+        # Periodic: MIS repeats the HH computation, so its distance from ``other_s`` is 0 by
+        # construction; the check that can fail is the distance from the SHAKE reference.
+        "misroute_tripped": (
+            bool(max_dist(out["MIS"], ref_s, box) > tol)
+            if periodic
+            else not active(out["MIS"], ref_s, other_s)
+        ),
         "loop_ok": loop_ok,
         "dist_s_ref": max_dist(out["SS"], ref_s, box),
         "dist_h_ref": max_dist(out["HH"], ref_h, box),
@@ -823,7 +829,8 @@ def unit_input_sha(
         "code": code_digests(),
         "jax": importlib.metadata.version("jax"),
         "jaxlib": importlib.metadata.version("jaxlib"),
-        "env": hashed_env(env),
+        # PROLIX_ROOT is only the checkout path (_common_env.sh); hashing it would block resume.
+        "env": {k: v for k, v in hashed_env(env).items() if k != "PROLIX_ROOT"},
         "gpu": gpu,
     }
     return w4071._sha256(json.dumps(payload, sort_keys=True).encode())
@@ -916,7 +923,9 @@ class Store:
                 cmd = [sys.executable, str(SCRIPT), "--unit", json.dumps(spec),
                        "--unit-dir", str(self.dir), "--input-sha", sha]  # fmt: skip
                 logger.info("running unit %s", name)
+                t0 = time.perf_counter()
                 kind = self.runner(cmd, env, unit["timeout"])
+                wall = time.perf_counter() - t0
                 found = w4071._load_unit(self.dir, name, sha) if kind == "ok" else None
                 if found is None:
                     kind = "harness" if kind == "ok" else kind
@@ -926,6 +935,8 @@ class Store:
                     w4071._atomic_write(self.dir / f"{name}.fail.json", json.dumps(record).encode())
                     return None
                 (self.dir / f"{name}.fail.json").unlink(missing_ok=True)
+                record = json.dumps({"seconds": wall}).encode()
+                w4071._atomic_write(self.dir / f"{name}.wall.json", record)
         self.done[name] = found[1]
         return found[1]
 
@@ -1097,6 +1108,8 @@ class Droplet:
 
         b = c["x"].shape[0]
         mass, wi, wm = self._topology(b)
+        # With float64 state the kernel ignores the lo words passed in (settle.py
+        # _split_state_to_fltflt_soa), so no lo-word carry is exercised.
         fltflt = self.path == "fltflt"
         in_batched = (True, True, True, True, True, True, True, False, True, True)
         lo: dict[str, Any] = {}
@@ -1507,7 +1520,7 @@ class Sampler:
         self.etot: list[np.ndarray] = []
         self.temps: list[np.ndarray] = []
 
-    def sample(self, carry: Any, pe: Any, record: bool = True) -> bool:
+    def sample(self, carry: Any, pe: Any, record: bool = True, track_vres: bool = True) -> bool:
         """Check one sample. False once anything is non-finite."""
         s = self.sys
         if int(carry["n_pairs_max"]) >= s.max_pairs > 0:
@@ -1525,7 +1538,8 @@ class Sampler:
             )
             bond, vres = water_errors(x[b], p[b], s.waters, s.box)
             self.bond[b] = np.maximum(self.bond[b], bond)
-            self.vres[b] = np.maximum(self.vres[b], vres)
+            if track_vres:
+                self.vres[b] = np.maximum(self.vres[b], vres)
             self.cons[b] = np.maximum(self.cons[b], solute_error(x[b], s.cons_pairs, s.cons_lengths, s.box))
             temps.append(temperatures(p[b], s.masses, s.waters, len(s.cons_pairs), s.n_dof))
         if record:
@@ -1568,16 +1582,22 @@ def unit_ic(unit: dict[str, Any], unit_dir: Path) -> dict[str, Any]:
     carry = system.init(x, p, [5000 + s for s in seeds], akma(1.0), KT, 1.0)
     chunk = build_chunk(system, first_solver=HORN, inner_solver=HORN, gamma=_gamma_akma(1.0), fused=True)
     one_s = jnp.asarray(1.0)
-    for _ in range(max(1, round(unit["equil_ps"] * 1000.0 / SAMPLE_FS))):
-        carry, _pe = chunk(carry, jnp.asarray(100, dtype=jnp.int32), one_s, one_s)
+    per_step = math.nan
+    for k in range(max(1, round(unit["equil_ps"] * 1000.0 / SAMPLE_FS))):
+        t0 = time.perf_counter()
+        carry, pe = chunk(carry, jnp.asarray(100, dtype=jnp.int32), one_s, one_s)
+        jax.block_until_ready(pe)
+        if k == 1:
+            per_step = (time.perf_counter() - t0) / 100
         check_pairs(system, carry)
     x, p = system.host(carry)
     m = system.masses[None, :, None]
     p = p - m * p.sum(axis=1, keepdims=True) / system.masses.sum()
     if not (np.all(np.isfinite(x)) and np.all(np.isfinite(p))):
         raise RuntimeError("equilibration produced a non-finite state")
-    return {"x": x, "p": p, "meta": _meta(jax, unit, {"solver_first": HORN, "solver_inner": HORN,
-                                                      "flags": resolved_flags(unit["path"])})}  # fmt: skip
+    meta = _meta(jax, unit, {"solver_first": HORN, "solver_inner": HORN, "s_per_step_total": per_step,
+                             "flags": resolved_flags(unit["path"])})  # fmt: skip
+    return {"x": x, "p": p, "meta": meta}
 
 
 def stressed_states(
@@ -1771,8 +1791,9 @@ def unit_traj(unit: dict[str, Any], unit_dir: Path) -> dict[str, Any]:
     chunk = build_chunk(system, first_solver=solver, inner_solver=solver, gamma=gamma, fused=unit["fused"])
     args = (jnp.asarray(every, dtype=jnp.int32), jnp.asarray(1.0), jnp.asarray(damping))
     sampler = Sampler(system, len(seeds), unit["path"])
-    sampler.sample(carry, system.energy(carry), record=n_discard == 0)
-    compile_s = per_step = math.nan
+    # t=0 is the equilibrated state, not the arm's output: left out of the velocity maximum (FR-8).
+    sampler.sample(carry, system.energy(carry), record=n_discard == 0, track_vres=False)
+    compile_s = per_step = per_step_total = math.nan
     total = n_discard + n_samples
     ok = True
     for k in range(1, total + 1):
@@ -1785,6 +1806,8 @@ def unit_traj(unit: dict[str, Any], unit_dir: Path) -> dict[str, Any]:
         elif k == 2:
             per_step = elapsed / every
         ok = sampler.sample(carry, pe, record=k >= n_discard)
+        if k == 2:
+            per_step_total = (time.perf_counter() - t0) / every  # chunk plus host diagnostics
         if not ok:
             break
     n_rec = len(sampler.etot)
@@ -1792,6 +1815,7 @@ def unit_traj(unit: dict[str, Any], unit_dir: Path) -> dict[str, Any]:
         "solver_first": solver, "solver_inner": solver, "flags": resolved_flags(unit["path"]),
         "max_pairs": system.max_pairs, "n_pairs_max": int(carry["n_pairs_max"]),
         "compile_s": compile_s, "s_per_step": per_step, "truncated": not ok,
+        "s_per_step_total": per_step_total,
         "periodic_settings": getattr(system, "settings", None),
     })  # fmt: skip
     empty = np.zeros((0, len(seeds)))
@@ -1834,7 +1858,7 @@ def unit_s1p(unit: dict[str, Any], unit_dir: Path) -> dict[str, Any]:
     block = jax.jit(lambda st: jax.lax.fori_loop(0, every, lambda _i, c: step(c), st))
     n = len(unit["seeds"])
     bond, vres, finite = np.zeros(n), np.zeros(n), np.ones(n, dtype=bool)
-    per_step = math.nan
+    per_step = per_step_total = math.nan
     start = time.perf_counter()
     compile_s = math.nan
     for k in range(max(2, round(unit["ps"] * 1000.0 / SAMPLE_FS))):
@@ -1850,10 +1874,13 @@ def unit_s1p(unit: dict[str, Any], unit_dir: Path) -> dict[str, Any]:
             finite[b] &= bool(np.all(np.isfinite(xs[b])) and np.all(np.isfinite(ps[b])))
             e_bond, e_v = water_errors(xs[b], ps[b], waters, None)
             bond[b], vres[b] = np.maximum(bond[b], e_bond), np.maximum(vres[b], e_v)
+        if k == 1:
+            per_step_total = (time.perf_counter() - t0) / every
         if not finite.all():
             break
     meta = _meta(jax, unit, {"solver_first": solver, "solver_inner": solver,
-                             "compile_s": compile_s, "s_per_step": per_step})  # fmt: skip
+                             "compile_s": compile_s, "s_per_step": per_step,
+                             "s_per_step_total": per_step_total})  # fmt: skip
     return {"x_final": np.asarray(state.positions), "bond": bond, "vres": vres,
             "cons": np.zeros(n), "finite": finite, "meta": meta}  # fmt: skip
 
@@ -1912,9 +1939,7 @@ def unit_s4(unit: dict[str, Any], unit_dir: Path) -> dict[str, Any]:
         t0 = time.perf_counter()
         try:
             out = run(arm, n)
-        except HarnessError:
-            raise
-        except Exception:  # an arm-specific failure is that arm's result (FR-9)
+        except FloatingPointError:  # non-finite water solve: the arm's result (FR-9)
             logger.exception("S4 arm %s failed", arm)
             finite[arm] = False
             return math.nan
@@ -1935,6 +1960,7 @@ def unit_s4(unit: dict[str, Any], unit_dir: Path) -> dict[str, Any]:
         for arm, values in ms.items():
             values.append(block[arm])
     meta = _meta(jax, unit, {"plan_solvers": solvers, "backend_pinned": "pallas", "compile_s": compile_s,
+                             "s_per_step_total": float(np.mean(ms["S"])) / 1000.0,
                              "s_per_step": float(np.mean(ms["S"])) / 1000.0})  # fmt: skip
     return {"ms_h": np.asarray(ms["H"]), "ms_s": np.asarray(ms["S"]), "finite_h": finite["H"],
             "finite_s": finite["S"], "bond_h": bond["H"], "bond_s": bond["S"], "meta": meta}  # fmt: skip
@@ -2031,13 +2057,63 @@ def build_result(
     return finalize(r)
 
 
+def timed_steps(unit: dict[str, Any]) -> float:
+    """Integration steps a unit runs; 0 for units whose work is the same in smoke and full."""
+    if unit["kind"] in ("traj", "s1p"):
+        samples = max(2, round(unit["ps"] * 1000.0 / SAMPLE_FS))
+        samples += round(unit.get("discard_ps", 0.0) * 1000.0 / SAMPLE_FS)
+        return samples * round(SAMPLE_FS / unit["dt"])
+    if unit["kind"] == "ic":
+        return max(1, round(unit["equil_ps"] * 1000.0 / SAMPLE_FS)) * 100
+    if unit["kind"] == "s4_speed":
+        return 22 * unit["n_steps"]  # 2 discarded runs and 5 ABBA blocks
+    return 0
+
+
+def _rep_key(unit: dict[str, Any]) -> tuple[Any, ...]:
+    if unit["kind"] in ("traj", "s1p"):
+        return unit["kind"], unit["stage"], cell_key(unit), unit["arm"]
+    if unit["kind"] == "ic":
+        return "ic", unit["system"]
+    return unit["kind"], unit["name"]
+
+
+def project_jobs(
+    full: dict[str, dict[str, Any]], names: set[str], smoke_units: dict[str, dict[str, Any]],
+    measured: Mapping[str, tuple[float, float | None]],
+) -> tuple[list[float], list[str]]:  # fmt: skip
+    """Seconds per job group of the full units ``names``, from smoke ``(wall_s, s_per_step)``.
+
+    A unit costs its smoke wall time (start-up, compiles, same-size work) plus the extra steps.
+    """
+    reps = {_rep_key(smoke_units[n]): n for n in measured}
+    totals = [0.0] * len(JOB_GROUPS)
+    bad: list[str] = []
+    for name in sorted(names):
+        unit = full[name]
+        rep = reps.get(_rep_key(unit))
+        if rep is None:
+            bad.append(f"{name}: no smoke timing to project from")
+            continue
+        wall, per_step = measured[rep]
+        extra = timed_steps(unit) - timed_steps(smoke_units[rep])
+        seconds = wall
+        if extra > 0:
+            seconds += math.nan if per_step is None else per_step * extra
+        if not seconds <= WALL_MARGIN * unit["timeout"]:
+            bad.append(f"{name}: projected {seconds:.0f} s against unit timeout {unit['timeout']:.0f} s")
+        for i, group in enumerate(JOB_GROUPS):
+            if unit["stage"] in group or (unit["stage"] == "pilot" and "s3a" in group):
+                totals[i] += seconds
+    return totals, bad
+
+
 def smoke_report(unit_dir: Path, names: list[str], units: dict[str, dict[str, Any]],
-                 job_limit_s: float) -> list[str]:  # fmt: skip
+                 stages: list[str], job_limit_s: float) -> list[str]:  # fmt: skip
     """Reasons the registered run must not start: H misses FR-8, a failed check, or wall time."""
     bad: list[str] = []
     results = load_units(unit_dir, units)[0]
-    full = plan_units(24, False)  # worst-case seed count
-    group_s = dict.fromkeys(range(len(JOB_GROUPS)), 0.0)
+    measured: dict[str, tuple[float, float | None]] = {}
     for name in names:
         res = results.get(name)
         unit = units[name]
@@ -2064,28 +2140,19 @@ def smoke_report(unit_dir: Path, names: list[str], units: dict[str, dict[str, An
                 bad.append(f"{name}: routing check S-H {d_sh:.2e}, H-H {d_hh:.2e}")
         if unit["kind"] == "s0_test" and (int(res["failed"]) or (unit["test"] == GPU_TEST and int(res["skipped"]))):
             bad.append(f"{name}: failed or skipped")
-        meta = json.loads(str(res["meta"]))
-        if unit["kind"] not in ("traj", "s1p"):
-            continue
-        # Same cell in the full plan (the smoke plan has one seed per DHFR and box cell).
-        twins = [u for u in full.values() if u["kind"] == unit["kind"] and u["stage"] == unit["stage"]
-                 and cell_key(u) == cell_key(unit) and u["arm"] == unit["arm"]]  # fmt: skip
-        if not twins:
-            continue
-        steps = (twins[0]["ps"] + twins[0].get("discard_ps", 0.0)) * 1000.0 / unit["dt"]
-        unit_s = float(meta["s_per_step"]) * steps + float(meta["compile_s"])
-        logger.info("projected %s: %.3f ms/step, %.2f h x %d units", name,
-                    float(meta["s_per_step"]) * 1e3, unit_s / 3600.0, len(twins))  # fmt: skip
-        if not unit_s <= WALL_MARGIN * unit["timeout"]:
-            bad.append(f"{name}: projected {unit_s:.0f} s against unit timeout {unit['timeout']:.0f} s")
-        for i, group in enumerate(JOB_GROUPS):
-            if unit["stage"] in group or (unit["stage"] == "pilot" and "s3a" in group):
-                group_s[i] += unit_s * len(twins)
-    for i, total in group_s.items():
-        logger.info("projected job %s: %.2f h (controls, states, tests not included)",
-                    "+".join(JOB_GROUPS[i]), total / 3600.0)  # fmt: skip
+    for name in units:  # dependencies are timed too
+        wall = unit_dir / f"{name}.wall.json"
+        if name in results and wall.is_file():
+            meta = json.loads(str(results[name]["meta"]))
+            measured[name] = (json.loads(wall.read_text())["seconds"], meta.get("s_per_step_total"))
+    full = plan_units(24, False)  # worst-case seed count
+    totals, over = project_jobs(full, required_units(full, tuple(stages)), units, measured)
+    bad += over
+    for group, total in zip(JOB_GROUPS, totals, strict=True):
+        label = "+".join(group)
+        logger.info("projected job %s: %.2f h", label, total / 3600.0)
         if not total <= WALL_MARGIN * job_limit_s:
-            bad.append(f"job {'+'.join(JOB_GROUPS[i])}: {total:.0f} s against {job_limit_s:.0f} s")
+            bad.append(f"job {label}: {total:.0f} s against {job_limit_s:.0f} s")
     return bad
 
 
@@ -2123,7 +2190,7 @@ def run_stages(stages: list[str], unit_dir: Path, out: Path, smoke: bool, job_li
                 result["verdict"], result["shake_broken"], result["controls_ok"],
                 result["secondary_ok"], result["completed_cells"], result["planned_cells"])  # fmt: skip
     if smoke and selected:
-        reasons = smoke_report(unit_dir, names, units, job_limit_s)
+        reasons = smoke_report(unit_dir, names, units, selected, job_limit_s)
         if reasons:
             logger.error("smoke gate failed:\n%s", "\n".join(reasons))
             return 1
@@ -2272,6 +2339,8 @@ def self_test() -> None:
         check("loop failure is an active_S failure", not res["active_s"] and not res["loop_ok"])
     res = evaluate_controls({**good, "MIS": s_pos}, h_pos, s_pos, 1e-6, None, False)
     check("misroute not tripped is seen", not res["misroute_tripped"])
+    res = evaluate_controls({**good, "MIS": s_pos}, h_pos, s_pos, 1e-6, None, True)
+    check("periodic misroute not tripped is seen", not res["misroute_tripped"])
 
     # --- decision rule, against the sidecar -----------------------------------------------------
     sidecar = tomllib.loads(SIDECAR.read_text())
@@ -2359,6 +2428,18 @@ def self_test() -> None:
     n_calls = ast_guard(SCRIPT.read_text())
     check(f"AST guard saw {n_calls} calls", n_calls == 3)
 
+    # --- wall-time projection -------------------------------------------------------------------
+    small, full = plan_units(8, True), plan_units(24, False)
+    every_unit = required_units(full, STAGES)
+    measured = dict.fromkeys(required_units(small, STAGES), (10.0, 0.001))
+    totals, over = project_jobs(full, every_unit, small, measured)
+    check(f"projection covers every unit: {over}", not over)
+    check("s0 is projected", math.isclose(totals[0], 10.0 * sum(u["stage"] == "s0" for u in full.values())))
+    check("extra steps counted", totals[2] > 10.0 * sum(u["stage"] in ("s3a", "pilot") for u in full.values()))
+    check("missing timing is reported", project_jobs(full, every_unit, small, {})[1])
+    slow = dict.fromkeys(measured, (10.0, 10.0))
+    check("slow unit is reported", project_jobs(full, every_unit, small, slow)[1])
+
     # --- resume ---------------------------------------------------------------------------------
     check("exit kinds", [classify_exit(c) for c in (0, 1, -6, -11, 3, 4, -9, -15)]
           == ["ok", "crash", "crash", "crash", "harness", "saturated", "killed", "killed"])  # fmt: skip
@@ -2379,6 +2460,10 @@ def self_test() -> None:
             store = Store(Path(tmp), units, env, "gpu-a", runner=fake)
             check("unit ensured", store.ensure("ic_droplet") is not None)
             check(f"resume runs={len(calls)} want {want}", len(calls) == want)
+        for root in ("/checkout/a", "/checkout/b"):
+            env = {"JAX_X": "2", "PROLIX_ROOT": root}
+            Store(Path(tmp), units, env, "gpu-a", runner=fake).ensure("ic_droplet")
+        check("PROLIX_ROOT does not rerun", len(calls) == 2)
         check("loaded with recorded env", "ic_droplet" in load_units(Path(tmp), units)[0])
         (Path(tmp) / "ic_droplet.npz").write_bytes(b"truncated")
         Store(Path(tmp), units, {"JAX_X": "2"}, "gpu-a", runner=fake).ensure("ic_droplet")

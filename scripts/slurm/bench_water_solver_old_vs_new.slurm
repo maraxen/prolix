@@ -18,6 +18,11 @@
 #   CAMPAIGN=<bth campaign id>          required except for JOB=smoke
 #   UNIT_DIR=<dir on group storage>     required, no default
 #
+# REQUIRED before the first sbatch in a checkout (Slurm opens the logs before this script runs):
+#   mkdir -p outputs/logs
+# All jobs must use identical PROLIX_* (PROLIX_ROOT aside), JAX_* and XLA_FLAGS, on an unedited
+# tree while any job runs: the parent caches code hashes and unit processes import the live files.
+#
 #   sbatch --export=ALL,JOB=s0,CAMPAIGN=<id>,UNIT_DIR=<dir> scripts/slurm/bench_water_solver_old_vs_new.slurm
 #
 # Order: s0, smoke, then s12, s3a, s3bcd (any order), then aggregate.
@@ -40,7 +45,10 @@ if [[ "${JOB}" != "smoke" ]]; then
     : "${CAMPAIGN:?set CAMPAIGN=<bth campaign id>}"
 fi
 
-cd "${SLURM_SUBMIT_DIR:-$(pwd)}"
+# PWD wins (myxcel, see _common_env.sh); fall back to the submit directory only if PWD is not a checkout.
+if [[ ! -f scripts/slurm/_bth_env.sh ]]; then
+    cd "${SLURM_SUBMIT_DIR:?not in a checkout and SLURM_SUBMIT_DIR is unset}"
+fi
 # shellcheck disable=SC1091
 source "scripts/slurm/_bth_env.sh"
 

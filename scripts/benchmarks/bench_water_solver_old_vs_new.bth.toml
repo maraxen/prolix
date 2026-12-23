@@ -6,7 +6,7 @@ novel = true
 # Resume (FR-11): each unit runs in its own process with its own timeout and writes <unit>.npz then a
 # stamp, atomically, under --unit-dir. It is reused only when its input sha256 (config, src/prolix,
 # harness and imported repo scripts, uv.lock, fixtures, dependency states, jax/jaxlib, PROLIX_*,
-# JAX_*, XLA_FLAGS, GPU model) and artifact sha256 both match. Reused units are listed in
+# except the path-only PROLIX_ROOT, JAX_*, XLA_FLAGS, GPU model) and artifact sha256 both match. Reused units are listed in
 # reused_units. Resuming never changes the outcomes.
 #
 # Wall time UNMEASURED (spec D6 estimate): S3a with pilot and equilibration 1.5 to 5 h; S3b, S3c,
