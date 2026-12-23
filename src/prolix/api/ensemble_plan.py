@@ -4002,6 +4002,87 @@ class EnsemblePlan(Generic[_TrajT_co]):
             return True, False
         return False, True
 
+    def _require_barostat_path(
+        self,
+        n_steps: int | Any,
+        *,
+        run_mode: RunMode,
+        use_neighbor_list: bool,
+        use_flash_forces: bool,
+        xtc_path: str | Any | None,
+        use_pallas: bool | None,
+        use_pallas_pme: bool | None,
+    ) -> None:
+        """Refuse a requested pressure that the selected path would ignore.
+
+        Only the Morton SoA runner has a barostat. This mirrors the dispatch in
+        ``_run_inference`` / ``_run_grouped`` / ``_run_stacked_dispatch`` /
+        ``_run_single_inference`` so that a batch is refused before any bundle
+        is simulated. Keep it in step with those methods.
+
+        Raises:
+            ValueError: A pressure is set and some bundle would run without it.
+        """
+        pressure = self._current_v35_knobs().get("pressure_atm")
+        if pressure is None:
+            return
+
+        def _morton(group: list[Any]) -> bool:
+            return self._can_use_morton_soa_runner(
+                group,
+                use_neighbor_list=use_neighbor_list,
+                use_flash_forces=use_flash_forces,
+                xtc_path=xtc_path,
+                use_pallas=use_pallas,
+                use_pallas_pme=use_pallas_pme,
+            )
+
+        def _morton_single(bundle: Any) -> bool:
+            concrete = not isinstance(n_steps, jax.core.Tracer)
+            return concrete and int(n_steps) >= 1 and _morton([bundle])
+
+        def _ragged_takes_batch() -> bool:
+            # Mixed-shape batches try the ragged runner before any Morton runner.
+            return self._can_use_ragged_mk68_runner(
+                self.bundles,
+                use_neighbor_list=use_neighbor_list,
+                use_flash_forces=use_flash_forces,
+                use_pallas=use_pallas,
+                use_pallas_pme=use_pallas_pme,
+            ) and can_jit_vmap_n_mols(_align_bundles_for_stacking(self.bundles))
+
+        reason = None
+        if run_mode != "inference":
+            reason = f"run_mode={run_mode!r} selects the trajectory path"
+        elif len(self.bundles) == 1:
+            if not _morton_single(self.bundles[0]):
+                reason = "this configuration cannot use the Morton SoA runner"
+        else:
+            groups = [
+                [self.bundles[i] for i in indices]
+                for indices in partition_bundles_by_shape(self.bundles)
+            ]
+            if len(groups) > 1 and _ragged_takes_batch():
+                reason = "this mixed-shape batch selects the ragged tile-pair runner"
+            else:
+                for group in groups:
+                    if len(group) > 1 and can_jit_vmap_n_mols(group):
+                        applied = _morton(group)
+                    else:
+                        applied = all(_morton_single(b) for b in group)
+                    if not applied:
+                        reason = "at least one shape group cannot use the Morton SoA runner"
+                        break
+        if reason is not None:
+            raise ValueError(
+                f"pressure_atm={pressure} was requested, but {reason}, which has no "
+                "barostat: the run would be constant-volume. Use run_mode='inference' "
+                "with a Morton SoA eligible setup (periodic explicit solvent, "
+                "nonbonded_engine='morton_tile_pairs', or 'auto' with a neighbor list "
+                "on a non-CPU backend; single or mixed precision), or remove the "
+                "pressure setting (run(), EnsemblePlan() or KnobSurface.barostat)."
+            )
+
     def run(  # noqa: PLR0913
         self,
         n_steps: int,
@@ -4096,6 +4177,14 @@ class EnsemblePlan(Generic[_TrajT_co]):
                 direct-space nonbonded). Defaults to ``self.use_pallas``.
             use_pallas_pme: Optional override for Pallas PME charge spread/gather.
                 Defaults to ``self.use_pallas_pme`` (which falls back to ``use_pallas``).
+            pressure_atm: Target pressure in atm (alias ``target_pressure``). Only
+                the Morton SoA runner (``run_mode='inference'``) applies it.
+            barostat_interval: Steps between Monte Carlo barostat trials (alias
+                ``barostat_every``).
+
+        Raises:
+            ValueError: A pressure is set (here, on the constructor or through
+                ``KnobSurface.barostat``) and the selected path has no barostat.
 
         Returns:
             Trajectory for a single bundle, or list[Trajectory] when
@@ -4290,6 +4379,15 @@ class EnsemblePlan(Generic[_TrajT_co]):
         prev_knobs = getattr(self, "_active_v35_knobs", None)
         self._active_v35_knobs = active_knobs
         try:
+            self._require_barostat_path(
+                n_steps,
+                run_mode=run_mode,
+                use_neighbor_list=use_neighbor_list,
+                use_flash_forces=use_flash_forces,
+                xtc_path=xtc_path,
+                use_pallas=eff_use_pallas,
+                use_pallas_pme=eff_use_pallas_pme,
+            )
             if run_mode == "inference":
                 return cast(
                     "_TrajT_co",
