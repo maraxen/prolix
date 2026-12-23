@@ -20,6 +20,8 @@ MIN_BUILDS = 6
 MIN_FRAMES_PER_G = 20
 
 _MIN_SERIES_FRAMES = 4
+_MAX_NET_WATER_CHARGE = 1e-4  # e
+_MAX_OH_DISTANCE = 2.0  # A
 _CONTRASTS = ("difference", "log_ratio")
 
 
@@ -359,6 +361,78 @@ class DielectricEquivalenceResult(EquivalenceResult):
 
     n_eff: np.ndarray  # (2,) total frames / g
     mean_m_sq_ratio: np.ndarray  # (2,) |<M>|^2 / <|M|^2>
+
+
+def _check_water_topology(
+    n_atoms: int, charges: np.ndarray, water_indices: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(charges (N,), indices (W, 3))`` of a pure water box, oxygen first."""
+    charges = np.asarray(charges, dtype=np.float64)
+    indices = np.asarray(water_indices)
+    if indices.ndim != 2 or indices.shape[1] != 3 or not np.issubdtype(indices.dtype, np.integer):
+        msg = f"water_indices must be integers of shape (W, 3), got {indices.shape}"
+        raise ValueError(msg)
+    if 3 * indices.shape[0] != n_atoms or not np.array_equal(
+        np.sort(indices, axis=None), np.arange(n_atoms)
+    ):
+        msg = f"not a pure water box: {indices.shape[0]} waters do not cover {n_atoms} atoms once"
+        raise ValueError(msg)
+    if charges.shape != (n_atoms,) or not np.isfinite(charges).all():
+        msg = f"charges must be finite with shape ({n_atoms},), got {charges.shape}"
+        raise ValueError(msg)
+    if np.any(np.abs(charges[indices].sum(axis=1)) > _MAX_NET_WATER_CHARGE):
+        msg = "a water molecule has a net charge"
+        raise ValueError(msg)
+    if np.any(charges[indices[:, 0]] >= 0):
+        msg = "the first index of every water must be the (negative) oxygen"
+        raise ValueError(msg)
+    return charges, indices
+
+
+def water_box_dipoles(
+    positions: np.ndarray,
+    charges: np.ndarray,
+    water_indices: np.ndarray,
+    box: np.ndarray,
+    *,
+    chunk_frames: int = 256,
+) -> np.ndarray:
+    """Box dipole ``(T, 3)`` in e A of a pure water box, summed over whole molecules.
+
+    ``positions`` is ``(T, N, 3)`` in A and ``box`` an orthorhombic ``(3,)`` or ``(T, 3)``.
+    Each hydrogen is placed by its minimum-image displacement from its own oxygen, so
+    atom-wrapped and molecule-whole input give the same result.
+    """
+    positions = np.asarray(positions)
+    if positions.ndim != 3 or positions.shape[-1] != 3:
+        msg = f"positions must be (T, N, 3), got {positions.shape}"
+        raise ValueError(msg)
+    charges, indices = _check_water_topology(positions.shape[1], charges, water_indices)
+    n_frames = positions.shape[0]
+    box = np.asarray(box, dtype=np.float64)
+    if box.shape not in ((3,), (n_frames, 3)):
+        msg = f"box must be orthorhombic with shape (3,) or (T, 3), got {box.shape}"
+        raise ValueError(msg)
+    if not (np.isfinite(box).all() and np.all(box > 0)):
+        msg = "box lengths must be finite and positive (orthorhombic)"
+        raise ValueError(msg)
+    box = np.broadcast_to(box, (n_frames, 3))
+
+    out = np.empty((n_frames, 3))
+    for start in range(0, n_frames, chunk_frames):
+        chunk = slice(start, start + chunk_frames)
+        pos = np.asarray(positions[chunk], dtype=np.float64)
+        if not np.isfinite(pos).all():
+            msg = "positions contain non-finite values"
+            raise ValueError(msg)
+        edges = box[chunk][:, None, None, :]
+        delta = pos[:, indices[:, 1:]] - pos[:, indices[:, :1]]  # (t, W, 2, 3)
+        delta -= edges * np.round(delta / edges)
+        if np.any(np.sum(delta * delta, axis=-1) > _MAX_OH_DISTANCE**2):
+            msg = f"an O-H distance exceeds {_MAX_OH_DISTANCE} A"
+            raise ValueError(msg)
+        out[chunk] = np.einsum("wh,twhd->td", charges[indices[:, 1:]], delta)
+    return out
 
 
 def dipole_sums(M: np.ndarray, volume: np.ndarray | float) -> np.ndarray:

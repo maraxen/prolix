@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 from scipy import stats
 from scipy.signal import lfilter
+from scipy.spatial.transform import Rotation
 
 from scripts.validation._md_statistics import (
     _compare_sums,
@@ -23,7 +24,9 @@ from scripts.validation._md_statistics import (
     dipole_sums,
     pooled_statistical_inefficiency,
     statistical_inefficiency,
+    water_box_dipoles,
 )
+from scripts.validation._md_statistics_controls import run_c8_control
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -307,6 +310,122 @@ def test_dielectric_unequal_volume() -> None:
     assert res.test_value - 1.0 == pytest.approx((res.ref_value - 1.0) / 2.0, rel=1e-12)
     np.testing.assert_allclose(res.per_build_test - 1.0, (res.per_build_ref - 1.0) / 2.0)
     assert res.n_eff == pytest.approx([1200 / res.g] * 2)
+
+
+# --- whole-water dipoles (FR-4) and C-8 (FR-5) -----------------------------
+
+N_WATERS = 895
+BOX = np.full(3, 30.0)
+Q_O, Q_H = -0.834, 0.417
+R_OH, HOH_DEG = 0.9572, 104.52
+CHARGES = np.tile([Q_O, Q_H, Q_H], N_WATERS)
+WATERS = np.arange(3 * N_WATERS).reshape(N_WATERS, 3)
+
+
+def _tip3p_frames(rng: np.random.Generator, n_frames: int) -> np.ndarray:
+    """Molecule-whole rigid TIP3P frames with random oxygen positions and orientations."""
+    half = np.radians(HOH_DEG) / 2.0
+    local = R_OH * np.array(
+        [[0, 0, 0], [np.sin(half), np.cos(half), 0], [-np.sin(half), np.cos(half), 0]]
+    )
+    rot = Rotation.random(n_frames * N_WATERS, rng).as_matrix()
+    sites = np.einsum("mij,aj->mai", rot, local).reshape(n_frames, N_WATERS, 3, 3)
+    oxygen = rng.uniform(0.0, BOX, (n_frames, N_WATERS, 1, 3))
+    return (oxygen + sites).reshape(n_frames, 3 * N_WATERS, 3)
+
+
+def test_dielectric_exact_rejoin() -> None:
+    whole = _tip3p_frames(np.random.default_rng(51), 50)
+    wrapped = np.mod(whole, BOX)
+    unwrapped_m = np.einsum("a,tad->td", CHARGES, whole)
+    rejoined = water_box_dipoles(wrapped, CHARGES, WATERS, BOX)
+    assert np.abs(rejoined - unwrapped_m).max() <= 1e-8
+    assert np.abs(np.einsum("a,tad->td", CHARGES, wrapped) - unwrapped_m).max() > 1.0
+
+
+def test_dielectric_chunked_equals_single_chunk() -> None:
+    whole = _tip3p_frames(np.random.default_rng(52), 10)
+    boxes = np.tile(BOX, (10, 1))
+    np.testing.assert_allclose(
+        water_box_dipoles(whole, CHARGES, WATERS, boxes, chunk_frames=3),
+        water_box_dipoles(whole, CHARGES, WATERS, BOX),
+        rtol=1e-12,
+    )
+
+
+def test_dielectric_not_pure_water() -> None:
+    whole = _tip3p_frames(np.random.default_rng(53), 4)
+    extra = np.concatenate([whole, np.zeros((4, 1, 3))], axis=1)
+    with pytest.raises(ValueError, match="pure water"):
+        water_box_dipoles(extra, np.r_[CHARGES, 0.0], WATERS, BOX)
+
+
+@pytest.mark.parametrize(
+    ("change", "match"),
+    [
+        ({"charges": np.r_[Q_O + 0.01, CHARGES[1:]]}, "net charge"),
+        ({"water_indices": WATERS[:, [1, 0, 2]]}, "oxygen"),
+        ({"water_indices": np.r_[WATERS[:1], WATERS[:-1]]}, "pure water"),
+        ({"box": np.diag(BOX)}, "orthorhombic"),
+        ({"box": np.array([30.0, np.nan, 30.0])}, "finite"),
+        ({"positions": "stretched"}, "O-H"),
+        ({"positions": "nan"}, "non-finite"),
+    ],
+)
+def test_dielectric_refusals(change: dict, match: str) -> None:
+    whole = _tip3p_frames(np.random.default_rng(54), 4)
+    args = {"positions": whole, "charges": CHARGES, "water_indices": WATERS, "box": BOX} | change
+    if isinstance(args["positions"], str):
+        broken = whole.copy()
+        broken[0, 1, 0] += 3.0 if args["positions"] == "stretched" else np.nan
+        args["positions"] = broken
+    with pytest.raises(ValueError, match=match):
+        water_box_dipoles(**args)
+
+
+def test_dielectric_closed_form() -> None:
+    whole = _tip3p_frames(np.random.default_rng(55), 1000)
+    M = water_box_dipoles(whole, CHARGES, WATERS, BOX)
+    eps = dielectric_from_sums(
+        dipole_sums(M, np.prod(BOX)), kT=KT, coulomb_constant=COULOMB
+    )
+    mu = 2.0 * Q_H * R_OH * np.cos(np.radians(HOH_DEG) / 2.0)
+    expected = 1.0 + 4.0 * np.pi * COULOMB * N_WATERS * mu**2 / (3.0 * np.prod(BOX) * KT)
+    assert eps == pytest.approx(expected, rel=0.10)
+
+
+def _c8(n_builds: int, *, wrap_input: bool) -> dict:
+    rng = np.random.default_rng(56)
+    pos, M_ref = {}, {}
+    for b in range(n_builds):
+        whole = _tip3p_frames(rng, 100)
+        M_ref[b] = water_box_dipoles(whole, CHARGES, WATERS, BOX)
+        pos[b] = np.mod(whole, BOX) if wrap_input else whole
+    return run_c8_control(
+        pos,
+        M_ref,
+        box_by_build=dict.fromkeys(pos, BOX),
+        charges=CHARGES,
+        water_indices=WATERS,
+        volume_ref_by_build=dict.fromkeys(pos, np.prod(BOX)),
+        kT=KT,
+        coulomb_constant=COULOMB,
+        margin=MARGIN,
+    )
+
+
+@pytest.mark.parametrize("wrap_input", [True, False], ids=["wrapped", "whole"])
+def test_c8_negative(wrap_input: bool) -> None:
+    out = _c8(N_BUILDS, wrap_input=wrap_input)
+    assert out["corrupted_over_ref"] >= 5.0, out
+    assert out["verdict"] == "different", out
+    assert out["controls_held"] is True
+
+
+def test_c8_one_build() -> None:
+    out = _c8(1, wrap_input=True)
+    assert out["verdict"] == "descriptive_only"
+    assert out["controls_held"] is False
 
 
 # --- pure import (FR-8) ----------------------------------------------------
