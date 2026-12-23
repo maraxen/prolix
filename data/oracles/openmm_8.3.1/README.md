@@ -20,7 +20,13 @@ NL 1vii gold: solvated 1VII (ff19SB + amber14/tip3p water, addHydrogens +
 addSolvent padding=0.8 nm), OpenMM Reference PME + NL cutoff/switch matching
 `REGRESSION_EXPLICIT_PME` (cutoff/alpha/grid), switch = cutoff - 1.0 Å,
 dispersion correction off. Vendored energy/forces/positions/box/charges/LJ
-params for later `energy_fn_from_bundle`/EnsemblePlan comparison — the
-prolix-side comparison itself (backlog #4383) is not yet implemented;
-`nl_omm_parity.py`'s `_compare_probe` currently returns a deliberate
-gate_pass=0 stub for probe="1vii" pending that wiring.
+params. The comparison is in `tests/physics/test_1vii_nl_nonbonded_parity.py` and
+`nl_omm_parity.py`.
+
+NL 1vii 64^3 gold (`nl_1vii_g64.json`, spec 261223 FR-8): the arrays of `nl_1vii.json` unchanged,
+with energy and forces re-evaluated on a 64^3 PME grid. Emitted on the cluster by
+`scripts/slurm/emit_nl_1vii_grid.slurm` (not by the commands above); the file is absent until that
+job has run, and the job writes its MANIFEST line.
+
+NL 1vii frames (`nl_1vii_frames.npz`, FR-3): 20 frames from
+`scripts/slurm/emit_nl_1vii_frames.slurm`; absent until that job has run.
