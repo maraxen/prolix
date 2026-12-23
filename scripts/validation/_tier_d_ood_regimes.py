@@ -25,6 +25,7 @@ for _p in (str(ROOT / "src"), str(HERE), str(ROOT / "scripts" / "benchmarks")):
 
 import equilibrate_prolix as eq  # noqa: E402
 import jax  # noqa: E402
+from validate_tier_d_ood import STEP0_EF_REL_LIMIT  # noqa: E402
 
 jax.config.update("jax_enable_x64", True)
 
@@ -429,7 +430,7 @@ def regime_triclinic(work: Path, args: Any) -> tuple[Probe, list, dict]:
     probe = Probe()
     ctx = probe.attach(make_context(system, pos))
     ctx.setVelocitiesToTemperature(TEMPERATURE_K * unit.kelvin, 42)
-    checks = parity_checks(ctx, ref, pos, probe, threshold=1e-4)
+    checks = parity_checks(ctx, ref, pos, probe, threshold=STEP0_EF_REL_LIMIT)
     ctx.step(5 if args.cpu_smoke else 100)
     checks.append(finite_after_stepping(ctx, "finite_state_after_steps"))
     return probe, checks, {"system": f"tip3p_rhombic_dodecahedron_{edge}nm"}
@@ -536,7 +537,7 @@ def regime_large_box(work: Path, args: Any) -> tuple[Probe | None, list, dict]:
     probe = Probe()
     ctx = probe.attach(make_context(system, pos))
     ctx.setVelocitiesToTemperature(TEMPERATURE_K * unit.kelvin, 42)
-    checks = parity_checks(ctx, ref, pos, probe, threshold=1e-4)
+    checks = parity_checks(ctx, ref, pos, probe, threshold=STEP0_EF_REL_LIMIT)
     ctx.step(100)
     checks.append(finite_after_stepping(ctx, "finite_state_after_steps"))
     state = ctx._morton_tp_state

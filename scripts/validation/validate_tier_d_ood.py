@@ -36,6 +36,8 @@ logger = logging.getLogger("validate_tier_d_ood")
 
 SCHEMA_VERSION = "tier_d_ood.v1"
 MANIFEST_NAME = "fast_path_activation_manifest.json"
+# Step-0 relative E/F limit, triclinic and large-box regimes (decision D-08; spec 3.4 says 1e-4).
+STEP0_EF_REL_LIMIT = 5e-4
 
 # The 8 regimes of spec 3.4. ``expected_status`` is what the spec states; None where it states none.
 REGIMES: dict[str, dict[str, Any]] = {
@@ -258,7 +260,7 @@ def synthetic_controls() -> dict[str, bool]:
         "n_jit_step_calls": 3, "jax_backend": "gpu", "interpret": False,
         "configured_engine": "morton_tile_pairs",
     }  # fmt: skip
-    ok_check = {"name": "e", "kind": "step0", "value": 1e-6, "op": "<", "threshold": 1e-4}
+    ok_check = {"name": "e", "kind": "step0", "value": 1e-6, "op": "<", "threshold": STEP0_EF_REL_LIMIT}
 
     def naive_trusts_config(obs: dict[str, Any]) -> bool:
         return obs.get("configured_engine") == "morton_tile_pairs"
@@ -283,6 +285,9 @@ def synthetic_controls() -> dict[str, bool]:
         "no_threshold_is_null": evaluate_check({**ok_check, "threshold": None}) is None,
         "unmeasured_is_null": evaluate_check({**ok_check, "value": None}) is None,
         "over_threshold_fails": evaluate_check({**ok_check, "value": 1e-3}) is False,
+        # Pin the D-08 limit from both sides: one fails on a revert to 1e-4, one on loosening.
+        "below_d08_limit_passes": evaluate_check({**ok_check, "value": 4.41e-4}) is True,
+        "above_d08_limit_fails": evaluate_check({**ok_check, "value": 6e-4}) is False,
         "no_checks_is_null": build_row("cmap", good)["step0_parity_pass"] is None,
         "host_parity_not_credited": build_row(
             "cmap", {**good, "checks": [{**ok_check, "path": "host"}]}

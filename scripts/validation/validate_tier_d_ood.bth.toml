@@ -3,12 +3,14 @@ hypothesis = """
 On a single GPU, ProlixContext with engine selection on auto executes the persistent Morton tile-pair
 step runner with compiled kernels in the out-of-distribution regimes of spec
 261211_anti-gaming-parity-and-engine-comparison-spec.md section 3.4, falls back only where the spec
-declares it (triclinic box, reason "triclinic_box"), and meets the parity tolerances the spec states.
+declares it (triclinic box, reason "triclinic_box"), and meets the parity tolerances listed below.
 
 Activation is observed, not read from configuration: jit_step calls > 0, jax backend gpu, kernels not
 interpreted. The reference is OpenMM CUDA double in its own interpreter.
 
-Spec-stated tolerances used: triclinic and large-box E/F relative < 1e-4; CMAP |dE| < 1e-4 kcal/mol;
+Triclinic and large-box E/F relative < 5e-4 (owner decision D-08 in
+.praxia/docs/decisions/2026-12-22_tier-c-gates-decisions.md, set before any regime produced a number;
+it replaces the spec's 1e-4). Spec-stated tolerances used: CMAP |dE| < 1e-4 kcal/mol;
 restraint E/F relative < 1e-6; dU/dlambda vs f64 finite difference < 1e-5 relative; resume force RMSE
 == 0.0; zero post-warmup compiles. The spec gives NO tolerance for NPT virial pressure, step-0 E/F in
 NPT / TIP4P-Ew / CMAP total / restrained total / softcore windows, the TIP4P-Ew 1000-step comparison,
@@ -25,7 +27,7 @@ novel = true
 
 [outcomes.pass]
 condition = "cpu_smoke = false AND openmm_platform = 'CUDA' AND git_sha != 'unknown' AND git_dirty = false AND n_regimes = 8 AND manifest_complete = true AND controls_held = true AND all_finite = true AND n_stand_in = 0 AND tier_d_pass = true"
-decision = "All 8 regimes behave as spec 3.4 states, within every stated tolerance."
+decision = "All 8 regimes behave as spec 3.4 states, within every stated tolerance (D-08 limits included)."
 reasoning = "Complete manifest on GPU, live and synthetic controls held, every check passed."
 is_residual = false
 
