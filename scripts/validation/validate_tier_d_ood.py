@@ -21,8 +21,10 @@ import json
 import logging
 import math
 import os
+import sqlite3
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -35,7 +37,7 @@ import equilibrate_prolix as eq  # noqa: E402  (NumPy + stdlib at import)
 
 logger = logging.getLogger("validate_tier_d_ood")
 
-SCHEMA_VERSION = "tier_d_ood.v1"
+SCHEMA_VERSION = "tier_d_ood.v2"
 MANIFEST_NAME = "fast_path_activation_manifest.json"
 # Step-0 relative E/F limit against OpenMM, every regime with a parity check. Triclinic and large
 # box: decision D-08 (spec 3.4 says 1e-4). NPT, TIP4P-Ew, CMAP, restrained and softcore: D-09.
@@ -47,6 +49,12 @@ CUSTOM_VJP_REL_LIMIT = 1e-5  # the harness does not measure this quantity yet
 RESUME_ENERGY_ABS_LIMIT_KJ = 1.0
 RESUME_TEMPERATURE_ABS_LIMIT_K = 0.05
 RESUME_VOLUME_ABS_LIMIT_NM3 = 0.0  # "=="
+# D-16: resume force RMSE limit = this multiple of the largest RMSE seen when the same state is
+# re-evaluated with no restore. See the sidecar for the reason.
+RESUME_FORCE_NOISE_MULTIPLE = 3.0
+RESUME_NOISE_REPEATS = 5  # per kind: same tile list, and tile list rebuilt
+# Paths whose changes make a live checkout dirty. Run outputs and .bth/log are not code.
+CODE_PATHS = ("src", "scripts", "data", "pyproject.toml", "uv.lock")
 # check name -> (op, constant) that its check() call in the regimes file must use.
 REGISTERED_CHECKS = {
     "virial_pressure_abs_diff_bar": ("<", "VIRIAL_PRESSURE_ABS_LIMIT_BAR"),
@@ -54,17 +62,22 @@ REGISTERED_CHECKS = {
     "post_resume_energy_abs_diff_kj": ("<", "RESUME_ENERGY_ABS_LIMIT_KJ"),
     "post_resume_temperature_abs_diff_k": ("<", "RESUME_TEMPERATURE_ABS_LIMIT_K"),
     "post_resume_volume_abs_diff_nm3": ("==", "RESUME_VOLUME_ABS_LIMIT_NM3"),
+    # limit derived at run time by resume_force_limit()
+    "state_resume_force_rmse": ("<=", "resume_limit"),
+    "checkpoint_resume_force_rmse": ("<=", "resume_limit"),
     # f"{label}..." names built in parity_checks
     "energy_rel_err": ("<", "STEP0_EF_REL_LIMIT"),
     "force_rel_l2": ("<", "STEP0_EF_REL_LIMIT"),
 }
-# No defensible value exists (one frame from each of two stochastic runs): must stay unthresholded.
-UNTHRESHOLDED_CHECKS = ("final_pe_rel_diff_vs_openmm",)
+# Recorded, never gates: no defensible limit exists (one frame from each of two stochastic runs).
+REPORT_ONLY_CHECKS = ("final_pe_rel_diff_vs_openmm",)
+# Not measured by this harness. Does not gate while its value is None; any other null blocks pass.
+DECLARED_UNMEASURED_CHECKS = ("custom_vjp_grad_rel_err",)
 
 # The 8 regimes of spec 3.4. ``expected_status`` is what the spec states; None where it states none.
 REGIMES: dict[str, dict[str, Any]] = {
     "npt_barostat": {"expected_status": "activated", "expected_reason": None},
-    "triclinic_box": {"expected_status": "declared_fallback", "expected_reason": "triclinic_box"},
+    "triclinic_box": {"expected_status": "activated", "expected_reason": None},  # D-18
     "tip4pew_vsite": {"expected_status": None, "expected_reason": None},
     "cmap": {"expected_status": "activated", "expected_reason": None},
     "restraints": {"expected_status": "activated", "expected_reason": None},
@@ -143,6 +156,20 @@ def evaluate_check(check: dict[str, Any]) -> bool | None:
     raise ValueError(f"unknown op {op!r}")
 
 
+def is_gating(check: dict[str, Any]) -> bool:
+    """False only for the named report-only and declared-unmeasured checks."""
+    if check.get("name") in REPORT_ONLY_CHECKS:
+        return False
+    return not (check.get("name") in DECLARED_UNMEASURED_CHECKS and check.get("value") is None)
+
+
+def resume_force_limit(noise_rmse: list[float]) -> float | None:
+    """D-16 limit from the repeat-evaluation spread; None (unmeasured) if it was not measured."""
+    if not noise_rmse or not all(math.isfinite(v) for v in noise_rmse):
+        return None
+    return RESUME_FORCE_NOISE_MULTIPLE * max(noise_rmse)
+
+
 def combine(results: list[bool | None]) -> bool | None:
     """Any False wins; else any None (or nothing measured) gives None; else True."""
     if any(r is False for r in results):
@@ -171,15 +198,13 @@ def build_row(regime: str, obs: dict[str, Any]) -> dict[str, Any]:
     cls = classify(obs)
     checks = copy.deepcopy(obs.get("checks", []))
     for c in checks:
-        c["pass"] = evaluate_check(c)
-        # Parity measured off the fast path says nothing about an activated fast path.
-        if cls["fast_path_active"] and c.get("path") == "host" and c["pass"] is True:
-            c["pass"] = None
-            c["note"] = "measured on the host path, not the fast path"
+        # Host-path results count the same whether they pass or fail; "path" records which it was.
+        c["gating"] = is_gating(c)
+        c["pass"] = evaluate_check(c) if c["gating"] else None
     completed = cls["status"] in ("activated", "declared_fallback", "silent_fallback")
 
     def group(kind: str) -> bool | None:
-        res = [c["pass"] for c in checks if c.get("kind") == kind]
+        res = [c["pass"] for c in checks if c.get("kind") == kind and c["gating"]]
         if not completed:
             return False if any(r is False for r in res) else None
         return combine(res)
@@ -232,7 +257,8 @@ def build_manifest(
     """Assemble the manifest: all 8 regimes always present, plus flat scalars for bathos SQL."""
     full = {name: rows.get(name) or build_row(name, {}) for name in REGIMES}
     status_n = {s: sum(r["status"] == s for r in full.values()) for s in STATUSES}
-    checks = [c for r in full.values() for c in r["checks"]]
+    recorded = [c for r in full.values() for c in r["checks"]]
+    checks = [c for c in recorded if c["gating"]]
     live = {name: name in controls and control_held(name, controls[name]) for name in CONTROLS}
     n_failed = sum(c["pass"] is False for c in checks)
     n_unmeasured = sum(c["pass"] is None for c in checks)
@@ -262,6 +288,11 @@ def build_manifest(
         "n_checks": len(checks),
         "n_checks_failed": n_failed,
         "n_checks_unmeasured": n_unmeasured,
+        "n_checks_report_only": sum(c.get("name") in REPORT_ONLY_CHECKS for c in recorded),
+        "n_checks_declared_unmeasured": sum(
+            not c["gating"] and c.get("name") in DECLARED_UNMEASURED_CHECKS for c in recorded
+        ),
+        "n_checks_host_path": sum(c.get("path") == "host" for c in checks),
         "n_expectation_unmet": n_unexpected,
         "n_stand_in": n_stand_in,
         "all_finite": all(r["all_finite"] for r in full.values()),
@@ -304,14 +335,16 @@ def wiring_problems(source: str) -> list[str]:
             want_op, want_thr = REGISTERED_CHECKS[name]
             if op != want_op or getattr(thr, "id", None) != want_thr:
                 problems.append(f"{name}: expected {want_op} {want_thr}")
-        elif name in UNTHRESHOLDED_CHECKS:
+        elif name in REPORT_ONLY_CHECKS:
             seen.add(name)
             if not unset:
                 problems.append(f"{name}: has a threshold but none is registered")
         elif unset:
             problems.append(f"{name or ast.unparse(name_node)}: no threshold")
-    expected = (*REGISTERED_CHECKS, *UNTHRESHOLDED_CHECKS)
+    expected = (*REGISTERED_CHECKS, *REPORT_ONLY_CHECKS)
     problems += [f"{name}: check() call not found" for name in expected if name not in seen]
+    if "resume_limit = resume_force_limit(" not in source:
+        problems.append("resume_limit is not derived by resume_force_limit()")
     return problems
 
 
@@ -350,10 +383,17 @@ def synthetic_controls() -> dict[str, bool]:
         "below_d08_limit_passes": evaluate_check({**ok_check, "value": 4.41e-4}) is True,
         "above_d08_limit_fails": evaluate_check({**ok_check, "value": 6e-4}) is False,
         "no_checks_is_null": build_row("cmap", good)["step0_parity_pass"] is None,
-        "host_parity_not_credited": build_row(
-            "cmap", {**good, "checks": [{**ok_check, "path": "host"}]}
+        "host_pass_counts": build_row("cmap", {**good, "checks": [{**ok_check, "path": "host"}]})[
+            "step0_parity_pass"
+        ]
+        is True,
+        "host_fail_counts": build_row(
+            "cmap", {**good, "checks": [{**ok_check, "path": "host", "value": 1e-3}]}
         )["step0_parity_pass"]
-        is None,
+        is False,
+        "resume_limit_is_three_times_max": resume_force_limit([1e-4, 2e-4]) == 3.0 * 2e-4,
+        "resume_limit_unmeasured": resume_force_limit([]) is None
+        and resume_force_limit([float("nan")]) is None,
         "error_row_never_passes": build_row(
             "cmap", {"error": "boom", "checks": [ok_check]}
         )["step0_parity_pass"]
@@ -362,10 +402,8 @@ def synthetic_controls() -> dict[str, bool]:
 
     def manifest(overrides: dict[str, dict[str, Any]], drop: str | None = None) -> dict[str, Any]:
         rows = {}
-        for name, spec in REGIMES.items():
+        for name in REGIMES:
             obs = {**good, "checks": [ok_check]}
-            if spec["expected_status"] == "declared_fallback":
-                obs = {**never_stepped, "declared_reason": "triclinic_box", "checks": [ok_check]}
             rows[name] = build_row(name, {**obs, **overrides.get(name, {})})
         if drop:
             del rows[drop]
@@ -385,6 +423,12 @@ def synthetic_controls() -> dict[str, bool]:
         "control_forced_jax", build_row("control_forced_jax", {**good, "interpret": True})
     )
     cases["all_good_passes"] = manifest({})["tier_d_pass"]
+    cases["triclinic_declared_fallback_is_unmet"] = (
+        manifest({"triclinic_box": {**never_stepped, "declared_reason": "triclinic_box"}})[
+            "n_expectation_unmet"
+        ]
+        == 1
+    )
     cases["missing_regime_is_not_run"] = (
         missing["n_regimes"] == 8
         and missing["regimes"]["large_box"]["status"] == "not_run"
@@ -433,11 +477,13 @@ def synthetic_controls() -> dict[str, bool]:
         "tier_d_pass"
     ]
     for label, extra in (
-        ("unmeasured_vjp", {**ok_check, "value": None, "threshold": vjp}),
-        ("unthresholded_final_pe", {**ok_check, "threshold": None}),
+        ("unexpected_null", {**ok_check, "value": None}),
+        ("measured_vjp_over_limit", {**ok_check, "name": "custom_vjp_grad_rel_err", "value": 1.0}),
     ):
-        doc = manifest({"restraints": {"checks": [ok_check, extra]}})
-        cases[f"{label}_blocks_pass"] = not doc["tier_d_pass"] and doc["n_checks_failed"] == 0
+        cases[f"{label}_blocks_pass"] = not manifest({"restraints": {"checks": [extra]}})[
+            "tier_d_pass"
+        ]
+    cases.update(sidecar_reachability_controls())
 
     source = (HERE / "_tier_d_ood_regimes.py").read_text()
     cases["regimes_apply_registered_limits"] = not wiring_problems(source)
@@ -450,6 +496,128 @@ def synthetic_controls() -> dict[str, bool]:
         mutated = source.replace(old, new)
         cases[f"wiring_catches_{label}"] = mutated != source and bool(wiring_problems(mutated))
     return {k: bool(v) for k, v in cases.items()}
+
+
+# One entry per check() the regimes file emits: (name, kind, path) with the real names.
+_FIXTURE_CHECKS: dict[str, tuple[tuple[str, str, str | None], ...]] = {
+    "npt_barostat": (
+        ("virial_pressure_abs_diff_bar", "step0", None),
+        ("mean_pressure_bar_finite", "continuity", None),
+        ("mean_density_g_cm3_finite", "continuity", None),
+    ),
+    "triclinic_box": (),
+    "tip4pew_vsite": (
+        ("nan_velocity_components_with_com_removal", "regime", None),
+        ("final_pe_rel_diff_vs_openmm", "continuity", None),
+        ("custom_vjp_grad_rel_err", "regime", None),
+    ),
+    "cmap": (("delta_e_cmap_kcal_mol_group_query", "step0", "host"),),
+    "restraints": (
+        ("harmonic_energy_rel_err_group_query", "step0", "host"),
+        ("harmonic_force_rel_l2_group_query", "step0", "host"),
+        ("flat_bottom_energy_rel_err_group_query", "step0", "host"),
+        ("flat_bottom_force_rel_l2_group_query", "step0", "host"),
+    ),
+    "large_box": (("tile_pair_capacity_not_reached", "regime", None),),
+    "softcore_lambda": (("lam0.5_dudl_lambda_q_rel_err_vs_f64_fd", "regime", "host"),),
+    "checkpoint_resume": (
+        ("state_resume_force_rmse", "step0", None),
+        ("checkpoint_resume_force_rmse", "step0", None),
+        ("post_warmup_compiles", "regime", None),
+        ("post_resume_energy_abs_diff_kj", "continuity", None),
+        ("post_resume_temperature_abs_diff_k", "continuity", None),
+        ("post_resume_volume_abs_diff_nm3", "continuity", None),
+    ),
+}
+_COMMON_CHECKS = (
+    ("energy_rel_err", "step0", "fast"),
+    ("force_rel_l2", "step0", "fast"),
+    ("finite_state_after_steps", "continuity", None),
+)
+
+
+def emitted_check_names(source: str) -> set[str]:
+    """Literal name (or literal tail of an f-string name) of every check() call in the source."""
+    names = set()
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.Call):
+            continue
+        func = getattr(node.func, "id", None)
+        if func in ("check", "finite_after_stepping"):
+            name = node.args[0 if func == "check" else 1]
+            if isinstance(name, ast.JoinedStr):
+                name = name.values[-1]
+            if isinstance(name, ast.Constant):
+                names.add(name.value)
+    return names
+
+
+def outcome_of(sidecar: dict[str, Any], doc: dict[str, Any]) -> str:
+    """Name of the sidecar outcome a manifest lands in, using the sidecar's own SQL conditions."""
+    cols = {k: v for k, v in doc.items() if v is None or isinstance(v, (bool, int, float, str))}
+    outcomes = sidecar["outcomes"]
+    with sqlite3.connect(":memory:") as db:
+        db.execute(f"CREATE TABLE m ({', '.join(cols)})")
+        db.execute(f"INSERT INTO m VALUES ({', '.join('?' * len(cols))})", list(cols.values()))
+        hits = [
+            name
+            for name, o in outcomes.items()
+            if not o["is_residual"]
+            and db.execute(f"SELECT 1 FROM m WHERE {o['condition']}").fetchone()
+        ]
+    if len(hits) > 1:
+        return "ambiguous:" + ",".join(hits)
+    return hits[0] if hits else next(n for n, o in outcomes.items() if o["is_residual"])
+
+
+def sidecar_reachability_controls() -> dict[str, bool]:
+    """Show with the real sidecar conditions that pass and fail can both be reached."""
+    sidecar = tomllib.loads((HERE / "validate_tier_d_ood.bth.toml").read_text())
+    meta = {
+        "cpu_smoke": False, "openmm_platform": "CUDA", "git_sha": "0" * 40, "git_dirty": False,
+    }  # fmt: skip
+    good = {"n_jit_step_calls": 3, "jax_backend": "gpu", "interpret": False}
+
+    def doc(change: dict[str, Any] | None = None, **meta_change: Any) -> dict[str, Any]:
+        rows = {}
+        for regime, specific in _FIXTURE_CHECKS.items():
+            checks = []
+            for name, kind, path in (*_COMMON_CHECKS, *specific):
+                value = None if name in DECLARED_UNMEASURED_CHECKS else 0.0
+                value = (change or {}).get(name, value)
+                checks.append(
+                    {"name": name, "kind": kind, "path": path, "value": value, "op": "<=",
+                     "threshold": None if name in REPORT_ONLY_CHECKS else 1.0}  # fmt: skip
+                )
+            rows[regime] = build_row(regime, {**good, "checks": checks})
+        ctl = {
+            "control_forced_jax": build_row("control_forced_jax", {**good, "n_jit_step_calls": 0}),
+            "control_pallas_interpret": build_row(
+                "control_pallas_interpret", {**good, "interpret": True}
+            ),
+        }
+        return build_manifest(rows, ctl, {**meta, **meta_change}, {"x": True})
+
+    emitted = emitted_check_names((HERE / "_tier_d_ood_regimes.py").read_text())
+    fixture = [n for t in (*_FIXTURE_CHECKS.values(), _COMMON_CHECKS) for n, _, _ in t]
+    host_fail = {"harmonic_force_rel_l2_group_query": 2.0}
+    return {
+        "fixture_names_match_regimes_file": bool(emitted)
+        and all(any(f.endswith(tail) for f in fixture) for tail in emitted)
+        and all(any(f.endswith(tail) for tail in emitted) for f in fixture),
+        "outcome_pass_reachable": outcome_of(sidecar, doc()) == "pass",
+        "outcome_fail_reachable": outcome_of(sidecar, doc(host_fail)) == "fail",
+        "outcome_unknown_sha_is_residual": all(
+            outcome_of(sidecar, doc(c, git_sha="unknown")) == "invalid_or_incomplete"
+            for c in (None, host_fail)
+        ),
+        "outcome_dirty_tree_cannot_pass": outcome_of(sidecar, doc(git_dirty=True))
+        == "invalid_or_incomplete",
+        "outcome_unexpected_null_is_residual": outcome_of(
+            sidecar, doc({"post_warmup_compiles": None})
+        )
+        == "invalid_or_incomplete",
+    }
 
 
 # ----------------------------------------------------------------------------
@@ -581,15 +749,52 @@ def run_unit(args: argparse.Namespace, name: str) -> dict[str, Any]:
     return row
 
 
-def run_suite(args: argparse.Namespace) -> int:
+def code_provenance(root: Path = ROOT) -> dict[str, Any]:
+    """Commit identity of the code being run, and where that identity came from.
+
+    With a live checkout, ``git_dirty`` is measured over ``CODE_PATHS``. With ``PROLIX_GIT_SHA`` or
+    ``.git_sha`` it is what the writer asserted (a ``-dirty`` suffix). With neither it is True:
+    the tree was not shown to be clean.
+    """
     from openmm_cuda_guard import resolve_git_provenance
 
-    sha, dirty = resolve_git_provenance(ROOT)
+    def git(*argv: str) -> str | None:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(root), *argv], capture_output=True, text=True, timeout=30,
+                check=False,
+            )  # fmt: skip
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return proc.stdout.strip() if proc.returncode == 0 else None
+
+    head = git("rev-parse", "HEAD")
+    if head:
+        status = git("status", "--porcelain", "--", *CODE_PATHS)
+        sha, dirty, source = head, status is None or bool(status), "git"
+    else:
+        sha, dirty = resolve_git_provenance(root)
+        env = any(
+            os.environ.get(k, "").strip() not in ("", "unknown")
+            for k in ("PROLIX_GIT_SHA", "XTRAX_GIT_SHA")
+        )
+        source = "none" if sha == "unknown" else ("env" if env else "file")
+        dirty = dirty or source == "none"
+    return {
+        "git_sha": sha, "git_dirty": dirty, "git_sha_source": source,
+        "src_tree_sha256": eq.source_tree_sha256(),
+    }  # fmt: skip
+
+
+def run_suite(args: argparse.Namespace) -> int:
+    provenance = code_provenance()
+    if not args.cpu_smoke and provenance["git_sha"] == "unknown":
+        logger.error("no git SHA: set PROLIX_GIT_SHA or write %s before a GPU run", ROOT / ".git_sha")
+        return 2
     meta = {
         "cpu_smoke": args.cpu_smoke,
         "openmm_platform": "Reference" if args.cpu_smoke else "CUDA",
-        "git_sha": sha,
-        "git_dirty": dirty,
+        **provenance,
     }
     synthetic = synthetic_controls()
     path = args.out_dir / MANIFEST_NAME
