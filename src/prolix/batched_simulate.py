@@ -1704,7 +1704,9 @@ def make_langevin_step_nl_dynamic(
         
         def _perform_update(args):
             r_val, nbrs_val = args
-            return nbrs_val.update(r_val.astype(jnp.float32))
+            # Match the allocation dtype: jax_md's update() lax.cond rejects a
+            # float32 position against a float64 reference_position (x64).
+            return nbrs_val.update(r_val.astype(nbrs_val.reference_position.dtype))
             
         def _skip_update(args):
             _, nbrs_val = args
@@ -1716,7 +1718,8 @@ def make_langevin_step_nl_dynamic(
         new_last_update_positions = jnp.where(should_update, r, last_upd)
 
         # Accumulate overflow flag
-        did_overflow = state.did_overflow | new_nbrs.did_buffer_overflow
+        # did_buffer_overflow is a uint8 error bitmask; keep the carry boolean.
+        did_overflow = state.did_overflow | new_nbrs.did_buffer_overflow.astype(bool)
 
         new_state = _LangevinState(
             positions=r,
