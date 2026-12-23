@@ -30,6 +30,7 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
@@ -113,6 +114,7 @@ FRAME_FORCE_ROWS = (
     Row("frame_Frel_impl_worst_O_M5", "frel", "OT", "M5", 1e-6, False),
 )
 SD_ROW = "frame_sd_dE_upper95"
+N_FRAMES = 20
 SD_LIMIT = 0.298
 GATED_ROWS = tuple(r.name for r in (*STATIC_ROWS, *FRAME_FORCE_ROWS) if r.gated)
 
@@ -342,6 +344,7 @@ def measurement_checks(
     rebuild_delta: float | None,
     nl_missing_pairs: int | None,
     fd_relative_error: float | None,
+    production_dtype: str | None,
     static: bool,
 ) -> dict[str, bool]:
     """Step 2. A check that could not be made is False, except FD and rebuild on frames."""
@@ -355,6 +358,7 @@ def measurement_checks(
         "closure_prolix": closure("P32T", "P32", CLOSURE_TOL_F32_KCAL),
         "closure_openmm": closure("OT", "O", CLOSURE_TOL_OPENMM_KCAL),
         "nl_pairs": nl_missing_pairs == 0,
+        "production_float32": production_dtype == "float32",
     }
     if static:
         checks["openmm_rebuild"] = (
@@ -426,6 +430,8 @@ def gather_evidence(
     if against and "X" in sample:
         for name in involved:
             matched = "M4" if name == "P" else "M5"
+            if matched not in sample:
+                continue  # a failed unit; its rows are already not measured
             for term in parts:
                 e, f = sample[matched][term]
                 ex, fx = sample["X"][term]
@@ -451,16 +457,19 @@ def run_outcome(
     *,
     controls_ok: bool,
     measurement_ok: bool,
+    reference_ok: bool,
+    protocol_ok: bool,
+    n_frames: int,
 ) -> str:
     """``pass`` | ``diagnosed`` | ``fail`` (spec "Localisation"; a failed control is ``fail``)."""
     measured = all(
         name in rows and rows[name]["status"] in ("pass", "fail") for name in GATED_ROWS
     )
-    if not (measured and controls_ok and measurement_ok):
+    if not (measured and controls_ok and measurement_ok and reference_ok):
         return "fail"
     failed = [n for n, r in rows.items() if r["status"] == "fail"]
     if not failed:
-        return "pass"
+        return "pass" if protocol_ok and n_frames == N_FRAMES else "fail"
     if all(verdicts.get(n) not in (None, *NOT_DIAGNOSED) for n in failed):
         return "diagnosed"
     return "fail"
@@ -531,15 +540,22 @@ def self_test() -> list[str]:
 
     rows = {**evaluate_rows(STATIC_ROWS, clean, classes),
             **frame_metrics([clean, clean], classes)[0]}  # fmt: skip
-    ok = {"controls_ok": True, "measurement_ok": True}
+    ok: dict[str, Any] = {"controls_ok": True, "measurement_ok": True, "reference_ok": True,
+          "protocol_ok": True, "n_frames": N_FRAMES}  # fmt: skip
     check("outcome pass", run_outcome(rows, {}, **ok) == "pass")
     no_frames = {**evaluate_rows(STATIC_ROWS, clean, classes), **frame_metrics(None, classes)[0]}
     check("unmeasured is fail", run_outcome(no_frames, {}, **ok) == "fail")
     check("missing row is fail", run_outcome({}, {}, **ok) == "fail")
-    check("control is fail", run_outcome(rows, {}, controls_ok=False, measurement_ok=True)
-          == "fail")  # fmt: skip
+    check("control is fail", run_outcome(rows, {}, **{**ok, "controls_ok": False}) == "fail")
+    bad_inputs: tuple[dict[str, Any], ...] = (
+        {"reference_ok": False}, {"protocol_ok": False}, {"n_frames": 2},
+    )  # fmt: skip
+    for change in bad_inputs:
+        check(f"no pass with {change}", run_outcome(rows, {}, **{**ok, **change}) == "fail")
     failed = {**rows, "E_total_P_O": gate_record("E_total_P_O", 8.6, KT_300K, True)}
     check("diagnosed", run_outcome(failed, {"E_total_P_O": "discretisation"}, **ok) == "diagnosed")
+    check("no matched unit", judge("E_total_P_O", {k: v for k, v in s.items() if k != "M4"}, c)
+          != "")  # fmt: skip
     check("unresolved is fail", run_outcome(failed, {"E_total_P_O": "unresolved"}, **ok) == "fail")
     check("report never fails", gate_record("x", 9.0, 1.0, False)["status"] == "report")
     check("nan not measured", gate_record("x", math.nan, 1.0, True)["status"] == "not_measured")

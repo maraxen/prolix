@@ -1,7 +1,8 @@
 #!/bin/bash
 # Spec 261223 Task 6: parity diagnostic ladder on 1vii (CPU). PREPARED, NOT SUBMITTED.
 # Sidecar: scripts/experiments/parity_ladder_1vii.bth.toml (commit it before the run).
-# Order: emit_nl_1vii_grid.slurm, emit_nl_1vii_frames.slurm, commit both artifacts with MANIFEST,
+# Order: emit_nl_1vii_grid.slurm, then (not concurrently: both rewrite MANIFEST)
+# emit_nl_1vii_frames.slurm, commit both artifacts with MANIFEST,
 # `bth campaign create "parity-ladder-1vii" --mode exploration --question "..."`, then:
 #   myxcel submit engaging prolix scripts/slurm/parity_ladder_1vii.slurm --respect-directives
 # A requeued or resubmitted job reuses finished units under PRLX_LADDER_UNITS.
@@ -37,6 +38,8 @@ mkdir -p "$(dirname "${OUT}")" "${UNITS}"
 
 # Gate logic check, not a finding, not under bth.
 uv run --no-sync python "${DRIVER}" --self-test
+# Both golds and the frame set, each matching its MANIFEST line, before any unit runs.
+uv run --no-sync python "${DRIVER}" --preflight
 
 bth run \
     ${CAMPAIGN_ID:+--campaign-id "${CAMPAIGN_ID}"} \

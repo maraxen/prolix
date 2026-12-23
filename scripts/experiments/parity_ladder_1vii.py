@@ -55,7 +55,7 @@ CHARGE_SCALE = 1.01
 CONTROL_ATOM = 409  # solute atom of largest |q| in nl_1vii.json
 SWEEP_GRIDS = (32, 48, 64, 96)
 SWEEP_ALPHAS = (0.30, 0.34, 0.40)
-TIMEOUT_S = {"prolix": 3600, "openmm": 1800, "reference4": 1800, "reference5": 1800,
+TIMEOUT_S = {"prolix": 5400, "openmm": 1800, "reference4": 1800, "reference5": 1800,
              "exact": 3600}  # fmt: skip
 ENGINES = ("prolix", "openmm", "reference4", "reference5")
 MISSING = -9999.0
@@ -217,11 +217,13 @@ def checks_for(results: dict, sample: dict, prefix: str, record: dict | None, *,
     if o is not None and record is not None:
         rebuild = float(o["E_total"]) - float(record["energy_kcal"])
     fd = None if p is None or "fd_relative_error" not in p else float(p["fd_relative_error"])
+    dtype = None if p is None else str(p["production_dtype"])
     return ladder.measurement_checks(
         sample,
         rebuild_delta=rebuild,
         nl_missing_pairs=None if p is None else int(p["nl_missing_pairs"]),
         fd_relative_error=fd,
+        production_dtype=dtype,
         static=static,
     )
 
@@ -324,8 +326,13 @@ def assemble(
         control_charge = "not_measured"
     controls_ok = control_g32 == "discretisation" and control_charge == "prolix_defect"
     outcome = ladder.run_outcome(
-        rows, verdicts, controls_ok=controls_ok, measurement_ok=measurement_ok
-    )
+        rows, verdicts, controls_ok=controls_ok, measurement_ok=measurement_ok,
+        n_frames=n_frames, **flags,
+    )  # fmt: skip
+    dtypes = sorted(
+        {str(u["production_dtype"]) for u in results.values()
+         if u is not None and "production_dtype" in u}
+    )  # fmt: skip
 
     failed = [n for n in ladder.GATED_ROWS if rows[n]["status"] == "fail"]
     unmeasured = sum(rows[n]["status"] == "not_measured" for n in ladder.GATED_ROWS)
@@ -344,6 +351,7 @@ def assemble(
         "control_charge_verdict": control_charge,
         "control_atom": control_atom(inputs64),
         "n_frames": n_frames,
+        "production_dtype": ",".join(dtypes),
         "n_gated_not_measured": unmeasured,
         "n_failed": len(failed),
         "n_undiagnosed": sum(verdicts[n] in ladder.NOT_DIAGNOSED for n in failed),
@@ -475,6 +483,14 @@ def run(work: Path, openmm_python: str) -> tuple[dict, dict]:
     return flat, detail
 
 
+def preflight() -> int:
+    """Refuse to start hours of units while a cluster-made artifact is missing or unverified."""
+    missing = [p.name for p in (*GOLDS.values(), FRAMES) if not verified(p)]
+    for name in missing:
+        log.error("missing artifact: %s", name)
+    return 1 if missing else 0
+
+
 def sidecar_matches_rows() -> list[str]:
     """The registered pass condition must carry every gated row with the code's limit."""
     if not SIDECAR.is_file():
@@ -503,7 +519,7 @@ def self_test() -> int:
     total = sum(float(m4[f"E_{t}"]) for t in ladder.TERMS)
     forces = sum(m4[f"F_{t}"] for t in ladder.TERMS)
     fake_p = {"E32_total": total, "F32_total": forces, "nl_missing_pairs": 0,
-              "fd_relative_error": 0.0}  # fmt: skip
+              "fd_relative_error": 0.0, "production_dtype": "float32"}  # fmt: skip
     for tag in ("32", "64"):
         fake_p.update({f"{k[0]}{tag}{k[1:]}": v for k, v in m4.items()})
     fake_o = {**m5, "E_total": sum(float(m5[f"E_{t}"]) for t in ladder.TERMS),
@@ -534,7 +550,7 @@ def self_test() -> int:
     o4, o5 = (adapters.run_reference(frame_inputs, f"reference{n}") for n in (4, 5))
     frame_p = {"E32_total": sum(float(o4[f"E_{t}"]) for t in ladder.TERMS),
                "F32_total": sum(o4[f"F_{t}"] for t in ladder.TERMS),
-               "nl_missing_pairs": 0}  # fmt: skip
+               "nl_missing_pairs": 0, "production_dtype": "float32"}  # fmt: skip
     for tag in ("32", "64"):
         frame_p.update({f"{k[0]}{tag}{k[1:]}": v for k, v in o4.items()})
     frame_o = {**o5, "E_total": sum(float(o5[f"E_{t}"]) for t in ladder.TERMS),
@@ -564,10 +580,13 @@ def main() -> int:
     ap.add_argument("--units", type=Path, default=None, help="unit store (default: beside --out)")
     ap.add_argument("--openmm-python", default=None)
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--preflight", action="store_true")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     if args.self_test:
         return self_test()
+    if args.preflight:
+        return preflight()
     if args.out is None or args.openmm_python is None:
         ap.error("--out and --openmm-python are required")
     write_json_atomic(args.out, incomplete_row("started, not finished"))

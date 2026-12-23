@@ -1,13 +1,16 @@
 """Parity diagnostic ladder (spec 261223).
 
 Metric, gate and verdict logic runs on toy inputs. Tests of a cluster-made artifact (64^3 gold,
-frame set) skip with the reason while it is absent; they never pass without it.
+frame set) skip with the reason while it is absent; they never pass without it. A skipped
+acceptance command (FR-3, FR-8) is not met, although pytest exits 0.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -82,7 +85,10 @@ def test_not_measured_frames_make_the_outcome_fail():
     rows = ladder.evaluate_rows(ladder.STATIC_ROWS, sample, classes)
     rows.update(ladder.frame_metrics(None, classes)[0])
     assert rows["frame_Frel_worst_P_O"]["status"] == "not_measured"
-    assert ladder.run_outcome(rows, {}, controls_ok=True, measurement_ok=True) == "fail"
+    assert ladder.run_outcome(
+        rows, {}, controls_ok=True, measurement_ok=True, reference_ok=True, protocol_ok=True,
+        n_frames=0,
+    ) == "fail"  # fmt: skip
 
 
 def test_not_measured_engine_is_never_a_pass():
@@ -104,6 +110,46 @@ def test_two_gates_engine_agreement_does_not_name_a_wrong_engine():
 
 def test_verdict_injected_faults():
     assert ladder.self_test() == []
+
+
+def test_static_metrics_exception_guard_counts_the_mask_not_the_table():
+    adapters.check_exception_table(0, np.array([False]))  # empty table padded to one row
+    adapters.check_exception_table(0, None)
+    adapters.check_exception_table(2, np.array([True, True]))
+    with pytest.raises(RuntimeError):
+        adapters.check_exception_table(1, np.array([False]))
+
+
+def test_static_metrics_float32_guard_rejects_float64():
+    assert adapters.require_float32({"a": np.zeros(1, np.float32)}) == "float32"
+    with pytest.raises(RuntimeError, match="charges"):
+        adapters.require_float32({"charges": np.zeros(1, np.float64)})
+
+
+def test_static_metrics_prolix_unit_with_no_live_exceptions(tmp_path):
+    """The solute-zeroed units have none. Needs JAX; runs the real adapter in its own process."""
+    toy = adapters.ref.toy_system()
+    exceptions = toy.exceptions.copy()
+    exceptions[:, 2] = 0.0
+    exceptions[:, 4] = 0.0
+    inputs = {
+        "positions": toy.positions, "box": toy.box, "charges": toy.charges, "sigmas": toy.sigmas,
+        "epsilons": toy.epsilons, "exceptions": exceptions, "alpha": toy.alpha,
+        "cutoff": toy.cutoff, "switch": toy.switch, "grid": 24,
+    }  # fmt: skip
+    inp, out = tmp_path / "in.npz", tmp_path / "out.npz"
+    adapters.save_npz(inp, inputs)
+    env = {**os.environ, "JAX_PLATFORMS": "cpu", "PROLIX_USE_PALLAS": "0"}
+    env.pop("PROLIX_PME_GRID_POINTS", None)
+    subprocess.run(  # noqa: S603
+        [sys.executable, adapters.__file__, "--engine", "prolix", "--in", str(inp),
+         "--out", str(out)],
+        check=True, env=env, timeout=1800,
+    )  # fmt: skip
+    result = adapters.load_npz(out)
+    assert float(result["E64_exceptions"]) == 0.0
+    assert float(result["E32_exceptions"]) == 0.0
+    assert str(result["production_dtype"]) == "float32"
 
 
 def test_frame_artifact_contents():

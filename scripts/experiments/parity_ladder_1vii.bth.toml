@@ -27,25 +27,30 @@ claim_isolates = ["C_pme_discretisation"]
 # Step 2 finite difference: 30 atoms (seed 261223) with no pair within 1e-4 A of the cutoff, step
 # 1e-5 A; direct Coulomb is truncated, so a pair crossing the cutoff is a jump, not a force error.
 #
+# Precision: every P32 number is computed in a process with x64 off (float32 positions, parameters,
+# energy and gradient, asserted; measurement check production_float32). The closure tolerance 0.05
+# was observed only on float64 arithmetic and is not changed here; a float32 miss reads
+# measurement_invalid.
+#
 # Resume: each engine x configuration x grid unit has its own process, timeout and stamp (input,
 # code, artifact sha256). Reused units are listed in the detail JSON. Resume never changes outcomes.
 # Twenty frames from one run are treated as independent for the SD bound, which is report-only.
 # Wall time UNMEASURED (about 250 units on CPU); job limit 12 h, requeue on preemption.
 
 [outcomes.pass]
-condition = "COALESCE(run_complete = 1 AND controls_ok = 1 AND measurement_ok = 1 AND n_gated_not_measured = 0 AND abs(row_E_total_P_O) <= 0.596 AND abs(row_E_total_P_X) <= 0.596 AND abs(row_E_total_O_X) <= 0.596 AND abs(row_E_total_P32_M4) <= 0.2 AND abs(row_E_total_P64_M4) <= 0.02 AND abs(row_E_total_O_M5) <= 0.02 AND abs(row_E_reciprocal_P32_M4) <= 0.2 AND abs(row_E_reciprocal_P64_M4) <= 0.02 AND abs(row_E_reciprocal_O_M5) <= 0.02 AND abs(row_E_lj_direct_P32_M4) <= 0.1 AND abs(row_E_coulomb_direct_P32_M4) <= 0.1 AND abs(row_E_exceptions_P32_M4) <= 0.01 AND abs(row_E_exceptions_O_M5) <= 0.01 AND abs(row_Frel_P_O) <= 0.0005 AND abs(row_Frel_P_X) <= 0.0005 AND abs(row_Frel_O_X) <= 0.0005 AND abs(row_Frel_solute_P_O) <= 0.0005 AND abs(row_Frel_solute_P_X) <= 0.0005 AND abs(row_Fmax_solute_P_O) <= 0.15 AND abs(row_Fmax_solute_P_X) <= 0.15 AND abs(row_frame_Frel_worst_P_O) <= 0.0005 AND abs(row_frame_Frel_worst_P_X) <= 0.0005 AND abs(row_frame_Frel_worst_O_X) <= 0.0005 AND outcome = 'pass', FALSE)"
+condition = "COALESCE(run_complete = 1 AND controls_ok = 1 AND measurement_ok = 1 AND reference_ok = 1 AND protocol_ok = 1 AND n_frames = 20 AND n_gated_not_measured = 0 AND abs(row_E_total_P_O) <= 0.596 AND abs(row_E_total_P_X) <= 0.596 AND abs(row_E_total_O_X) <= 0.596 AND abs(row_E_total_P32_M4) <= 0.2 AND abs(row_E_total_P64_M4) <= 0.02 AND abs(row_E_total_O_M5) <= 0.02 AND abs(row_E_reciprocal_P32_M4) <= 0.2 AND abs(row_E_reciprocal_P64_M4) <= 0.02 AND abs(row_E_reciprocal_O_M5) <= 0.02 AND abs(row_E_lj_direct_P32_M4) <= 0.1 AND abs(row_E_coulomb_direct_P32_M4) <= 0.1 AND abs(row_E_exceptions_P32_M4) <= 0.01 AND abs(row_E_exceptions_O_M5) <= 0.01 AND abs(row_Frel_P_O) <= 0.0005 AND abs(row_Frel_P_X) <= 0.0005 AND abs(row_Frel_O_X) <= 0.0005 AND abs(row_Frel_solute_P_O) <= 0.0005 AND abs(row_Frel_solute_P_X) <= 0.0005 AND abs(row_Fmax_solute_P_O) <= 0.15 AND abs(row_Fmax_solute_P_X) <= 0.15 AND abs(row_frame_Frel_worst_P_O) <= 0.0005 AND abs(row_frame_Frel_worst_P_X) <= 0.0005 AND abs(row_frame_Frel_worst_O_X) <= 0.0005 AND outcome = 'pass', FALSE)"
 decision = "Parity on the gated rows. Then update the 1vii regression test per FR-9."
 reasoning = "Both controls held, every gated row was measured and is within its limit."
 is_residual = false
 
 [outcomes.diagnosed]
-condition = "COALESCE(run_complete = 1 AND controls_ok = 1 AND measurement_ok = 1 AND n_gated_not_measured = 0 AND n_failed > 0 AND n_undiagnosed = 0 AND outcome = 'diagnosed', FALSE)"
+condition = "COALESCE(run_complete = 1 AND controls_ok = 1 AND measurement_ok = 1 AND reference_ok = 1 AND n_gated_not_measured = 0 AND n_failed > 0 AND n_undiagnosed = 0 AND outcome = 'diagnosed', FALSE)"
 decision = "Not parity. Apply the fix of each verdict; limits are not widened."
 reasoning = "Every gated row was measured and every failed row has a named cause."
 is_residual = false
 
 [outcomes.fail]
-condition = "NOT COALESCE((run_complete = 1 AND controls_ok = 1 AND measurement_ok = 1 AND n_gated_not_measured = 0 AND abs(row_E_total_P_O) <= 0.596 AND abs(row_E_total_P_X) <= 0.596 AND abs(row_E_total_O_X) <= 0.596 AND abs(row_E_total_P32_M4) <= 0.2 AND abs(row_E_total_P64_M4) <= 0.02 AND abs(row_E_total_O_M5) <= 0.02 AND abs(row_E_reciprocal_P32_M4) <= 0.2 AND abs(row_E_reciprocal_P64_M4) <= 0.02 AND abs(row_E_reciprocal_O_M5) <= 0.02 AND abs(row_E_lj_direct_P32_M4) <= 0.1 AND abs(row_E_coulomb_direct_P32_M4) <= 0.1 AND abs(row_E_exceptions_P32_M4) <= 0.01 AND abs(row_E_exceptions_O_M5) <= 0.01 AND abs(row_Frel_P_O) <= 0.0005 AND abs(row_Frel_P_X) <= 0.0005 AND abs(row_Frel_O_X) <= 0.0005 AND abs(row_Frel_solute_P_O) <= 0.0005 AND abs(row_Frel_solute_P_X) <= 0.0005 AND abs(row_Fmax_solute_P_O) <= 0.15 AND abs(row_Fmax_solute_P_X) <= 0.15 AND abs(row_frame_Frel_worst_P_O) <= 0.0005 AND abs(row_frame_Frel_worst_P_X) <= 0.0005 AND abs(row_frame_Frel_worst_O_X) <= 0.0005 AND outcome = 'pass') OR (run_complete = 1 AND controls_ok = 1 AND measurement_ok = 1 AND n_gated_not_measured = 0 AND n_failed > 0 AND n_undiagnosed = 0 AND outcome = 'diagnosed'), FALSE)"
+condition = "NOT COALESCE((run_complete = 1 AND controls_ok = 1 AND measurement_ok = 1 AND reference_ok = 1 AND protocol_ok = 1 AND n_frames = 20 AND n_gated_not_measured = 0 AND abs(row_E_total_P_O) <= 0.596 AND abs(row_E_total_P_X) <= 0.596 AND abs(row_E_total_O_X) <= 0.596 AND abs(row_E_total_P32_M4) <= 0.2 AND abs(row_E_total_P64_M4) <= 0.02 AND abs(row_E_total_O_M5) <= 0.02 AND abs(row_E_reciprocal_P32_M4) <= 0.2 AND abs(row_E_reciprocal_P64_M4) <= 0.02 AND abs(row_E_reciprocal_O_M5) <= 0.02 AND abs(row_E_lj_direct_P32_M4) <= 0.1 AND abs(row_E_coulomb_direct_P32_M4) <= 0.1 AND abs(row_E_exceptions_P32_M4) <= 0.01 AND abs(row_E_exceptions_O_M5) <= 0.01 AND abs(row_Frel_P_O) <= 0.0005 AND abs(row_Frel_P_X) <= 0.0005 AND abs(row_Frel_O_X) <= 0.0005 AND abs(row_Frel_solute_P_O) <= 0.0005 AND abs(row_Frel_solute_P_X) <= 0.0005 AND abs(row_Fmax_solute_P_O) <= 0.15 AND abs(row_Fmax_solute_P_X) <= 0.15 AND abs(row_frame_Frel_worst_P_O) <= 0.0005 AND abs(row_frame_Frel_worst_P_X) <= 0.0005 AND abs(row_frame_Frel_worst_O_X) <= 0.0005 AND outcome = 'pass') OR (run_complete = 1 AND controls_ok = 1 AND measurement_ok = 1 AND reference_ok = 1 AND n_gated_not_measured = 0 AND n_failed > 0 AND n_undiagnosed = 0 AND outcome = 'diagnosed'), FALSE)"
 decision = "No parity claim. If a control or measurement check failed no number is cited."
 reasoning = "Residual: partial run, unmeasured gated row, failed control, or a row without a cause."
 is_residual = true
@@ -55,6 +60,10 @@ run_complete = "int"
 outcome = "str"
 controls_ok = "int"
 measurement_ok = "int"
+reference_ok = "int"
+protocol_ok = "int"
+n_frames = "int"
+production_dtype = "str"
 control_g32_verdict = "str"
 control_charge_verdict = "str"
 n_gated_not_measured = "int"

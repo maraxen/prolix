@@ -11,7 +11,9 @@ One unit is one engine on one input file::
 
 An input is the array dict of :data:`INPUT_KEYS`. Outputs hold ``E_<term>`` / ``F_<term>`` in
 kcal/mol and kcal/(mol A); the Prolix unit holds the float32 production total (``E32_total``,
-``F32_total``) and per-term ``E32_*`` / ``E64_*``.
+``F32_total``) and per-term ``E32_*`` / ``E64_*``. ``make_bundle_from_system`` keeps float64
+arrays when x64 is on, so every ``32`` number is computed in a child process with x64 off and its
+dtypes are asserted (``production_dtype``).
 """
 
 from __future__ import annotations
@@ -19,7 +21,9 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -35,7 +39,9 @@ import _ewald_reference as ref  # noqa: E402
 log = logging.getLogger("_parity_adapters")
 
 TERMS = ref.TERMS
-ENGINES = ("reference4", "reference5", "exact", "openmm", "prolix")
+# "prolix32" is the float32 half of "prolix"; it needs its own process with x64 off.
+ENGINES = ("reference4", "reference5", "exact", "openmm", "prolix", "prolix32")
+FLOAT32_TIMEOUT_S = 3000
 INPUT_KEYS = (
     "positions", "box", "charges", "sigmas", "epsilons", "exceptions",
     "alpha", "cutoff", "switch", "grid",
@@ -263,49 +269,55 @@ def run_openmm(inputs: dict) -> dict:
 
 
 # --------------------------------------------------------------------------- Prolix
-def run_prolix(inputs: dict, *, finite_difference: bool = False) -> dict:
-    """float32 production total plus float32 and float64 term kernels (CPU neighbor-list path)."""
+def check_exception_table(live_count: int, mask) -> None:
+    """The bundle's active 1-4 entries must be the input's nonzero exceptions.
+
+    Count the mask, not the table length: an empty table is padded to one masked row.
+    """
+    active = 0 if mask is None else int(np.sum(np.asarray(mask) != 0))
+    if active != live_count:
+        raise RuntimeError(f"exception table has {active} active rows, input has {live_count}")
+
+
+def require_float32(arrays: dict) -> str:
+    """``"float32"`` when every named array is; otherwise raise naming the offenders."""
+    wrong = {name: str(a.dtype) for name, a in arrays.items() if str(a.dtype) != "float32"}
+    if wrong:
+        raise RuntimeError(f"float32 production path is not float32: {wrong}")
+    return "float32"
+
+
+def _prolix_setup(inputs: dict):
+    """Bundle, neighbor list and PhysicsSystem at whatever x64 setting is active."""
     if os.environ.get("PROLIX_PME_GRID_POINTS", "").strip():
         raise RuntimeError("PROLIX_PME_GRID_POINTS overrides the PME grid; unset it")
-    import jax
-
-    jax.config.update("jax_enable_x64", True)
     import jax.numpy as jnp
     from nl_omm_parity import _bundle_from_1vii_gold
 
-    from prolix.api.bundle_md import (
-        displacement_fn_for_bundle,
-        energy_fn_from_bundle,
-        physics_system_from_bundle,
-    )
-    from prolix.batched_energy import _exception_energy_masked
-    from prolix.constants import COULOMB_CONSTANT
+    from prolix.api.bundle_md import physics_system_from_bundle
     from prolix.pallas_kernels import resolve_pallas_mode
     from prolix.physics import neighbor_list as nl
-    from prolix.physics.optimization import chunked_coulomb_energy_nl, chunked_lj_energy_nl
     from prolix.physics.pbc import create_periodic_space
-    from prolix.physics.pme import make_spme_energy_fn, spme_background_energy
 
     if resolve_pallas_mode(use_pallas=None)[0]:
         raise RuntimeError("Pallas is enabled; this ladder judges the non-Pallas NL path")
 
-    grid = int(inputs["grid"])
-    switch_width = float(inputs["cutoff"]) - float(inputs["switch"])
     exc_rows = [[int(e[0]), int(e[1]), *map(float, e[2:])] for e in inputs["exceptions"]]
-    rec = {
-        "n_atoms": len(inputs["positions"]),
-        "positions_A": inputs["positions"],
-        "box_A": inputs["box"],
-        "charges": inputs["charges"],
-        "sigmas_A": inputs["sigmas"],
-        "epsilons_kcal": inputs["epsilons"],
-        "omm_exceptions": exc_rows,
-        "pme_alpha_per_angstrom": float(inputs["alpha"]),
-        "cutoff_angstrom": float(inputs["cutoff"]),
-    }
-    bundle = _bundle_from_1vii_gold(rec)
+    bundle = _bundle_from_1vii_gold(
+        {
+            "n_atoms": len(inputs["positions"]),
+            "positions_A": inputs["positions"],
+            "box_A": inputs["box"],
+            "charges": inputs["charges"],
+            "sigmas_A": inputs["sigmas"],
+            "epsilons_kcal": inputs["epsilons"],
+            "omm_exceptions": exc_rows,
+            "pme_alpha_per_angstrom": float(inputs["alpha"]),
+            "cutoff_angstrom": float(inputs["cutoff"]),
+        }
+    )
     r = bundle.positions
-    n = len(rec["positions_A"])
+    n = len(inputs["positions"])
 
     displacement_nl, _ = create_periodic_space(jnp.diag(bundle.box))
     neighbor_fn = nl.make_neighbor_list_fn(
@@ -315,17 +327,9 @@ def run_prolix(inputs: dict, *, finite_difference: bool = False) -> dict:
     if bool(nbr.did_buffer_overflow):
         raise RuntimeError("neighbor list overflow")
 
-    energy_fn = energy_fn_from_bundle(
-        bundle,
-        include_nonbonded=True,
-        lj_switch_width=switch_width,
-        pme_grid_points=grid,
-        use_dispersion_correction=False,
+    s = physics_system_from_bundle(
+        bundle, r, pme_grid_points=int(inputs["grid"]), build_dense_exclusions=False
     )
-    e32, g32 = jax.value_and_grad(energy_fn)(r, neighbor=nbr)
-
-    s = physics_system_from_bundle(bundle, r, pme_grid_points=grid, build_dense_exclusions=False)
-    disp32, _ = displacement_fn_for_bundle(bundle)
     if len(s.atom_mask) != n:
         raise RuntimeError("bundle is padded or reordered")
     raw = nbr.idx
@@ -333,89 +337,103 @@ def run_prolix(inputs: dict, *, finite_difference: bool = False) -> dict:
     valid = (raw != -1) & (clean < n) & s.atom_mask[:, None]
     valid = valid & s.atom_mask[jnp.minimum(clean, n - 1)]
     clean = jnp.where(valid, clean, n)
-
-    def term_functions(sys_, displacement):
-        cutoff = float(sys_.nonbonded_cutoff)
-        box_np = np.asarray(sys_.box_size, dtype=np.float64)
-        diag = np.diag(box_np) if box_np.ndim == 2 else box_np
-        # Pin the grid: the spacing round trip can ceil past `grid` for a float64 box.
-        spme = make_spme_energy_fn(
-            box_size=sys_.box_size,
-            alpha=float(sys_.pme_alpha),
-            grid_spacing=float(np.mean(diag)) / grid,
-            grid_dims=(grid, grid, grid),
-            n_atoms=n,
-        )
-
-        def reciprocal(x):
-            background = spme_background_energy(
-                sys_.charges, sys_.atom_mask, sys_.pme_alpha, sys_.box_size
-            )
-            return spme(x, sys_.charges, sys_.atom_mask) + background
-
-        return {
-            "lj_direct": lambda x: chunked_lj_energy_nl(
-                x, sys_.sigmas, sys_.epsilons, sys_.excl_indices, sys_.excl_scales_vdw,
-                clean, displacement, cutoff, 128, switch_width,
-            ),
-            "coulomb_direct": lambda x: chunked_coulomb_energy_nl(
-                x, sys_.charges, sys_.excl_indices, sys_.excl_scales_elec,
-                clean, displacement, float(sys_.pme_alpha), COULOMB_CONSTANT, cutoff, 128,
-            ),
-            "reciprocal": reciprocal,
-            "exceptions": lambda x: _exception_energy_masked(
-                x, sys_.exception_pairs, sys_.exception_sigmas, sys_.exception_epsilons,
-                sys_.exception_chargeprods, sys_.exception_mask, displacement,
-                soft_core_lambda=jnp.array(1.0),
-                softcore_alpha=float(getattr(sys_, "softcore_alpha", 0.5)),
-                softcore_exponent=int(getattr(sys_, "softcore_exponent", 2)),
-            ),
-        }  # fmt: skip
-
-    def values(functions, x):
-        out = {}
-        for name, fn in functions.items():
-            energy, grad = jax.value_and_grad(fn)(x)
-            out[name] = (float(energy), -np.asarray(grad, dtype=np.float64))
-        return out
-
-    f32 = term_functions(s, disp32)
-    terms32 = values(f32, s.positions)
-
-    def a64(value):
-        return jnp.asarray(value, dtype=jnp.float64)
-
     live = [e for e in exc_rows if e[2] != 0.0 or e[4] != 0.0]
-    pairs32, scales_vdw, scales_elec = s.exception_pairs, s.excl_scales_vdw, s.excl_scales_elec
-    if scales_vdw is None or scales_elec is None:
-        raise RuntimeError("bundle carries no exclusion tables")
-    # An empty exception table is None in the PhysicsSystem (the solute-zeroed inputs).
-    if len(live) != (0 if pairs32 is None else pairs32.shape[0]):
-        raise RuntimeError("exception table is reordered; float64 substitution would misalign")
-    box64 = np.asarray(inputs["box"], dtype=np.float64)
-    exception_fields = {}
-    if live:
-        exception_fields = {
-            "exception_sigmas": a64([e[3] for e in live]),
-            "exception_epsilons": a64([e[4] for e in live]),
-            "exception_chargeprods": a64([e[2] for e in live]),
-            "exception_mask": jnp.ones(len(live), dtype=bool),
-            "exception_pairs": jnp.asarray([[e[0], e[1]] for e in live], dtype=jnp.int32),
-        }
-    s64 = s.replace(
-        **exception_fields,
-        positions=a64(inputs["positions"]),
-        charges=a64(inputs["charges"]),
-        sigmas=a64(inputs["sigmas"]),
-        epsilons=a64(inputs["epsilons"]),
-        box_size=box64,
-        pme_alpha=float(inputs["alpha"]),
-        excl_scales_vdw=scales_vdw.astype(jnp.float64),
-        excl_scales_elec=scales_elec.astype(jnp.float64),
+    check_exception_table(len(live), s.exception_mask)
+    return bundle, s, nbr, clean, live
+
+
+def _term_functions(sys_, displacement, neighbors, grid: int, switch_width: float) -> dict:
+    """The four Prolix term energies as functions of position."""
+    import jax.numpy as jnp
+
+    from prolix.batched_energy import _exception_energy_masked
+    from prolix.constants import COULOMB_CONSTANT
+    from prolix.physics.optimization import chunked_coulomb_energy_nl, chunked_lj_energy_nl
+    from prolix.physics.pme import make_spme_energy_fn, spme_background_energy
+
+    n = len(sys_.atom_mask)
+    cutoff = float(sys_.nonbonded_cutoff)
+    box_np = np.asarray(sys_.box_size, dtype=np.float64)
+    diag = np.diag(box_np) if box_np.ndim == 2 else box_np
+    # Pin the grid: the spacing round trip can ceil past `grid` for a float64 box.
+    spme = make_spme_energy_fn(
+        box_size=sys_.box_size,
+        alpha=float(sys_.pme_alpha),
+        grid_spacing=float(np.mean(diag)) / grid,
+        grid_dims=(grid, grid, grid),
+        n_atoms=n,
     )
-    disp64, _ = create_periodic_space(jnp.asarray(box64))
-    f64 = term_functions(s64, disp64)
-    terms64 = values(f64, s64.positions)
+
+    def reciprocal(x):
+        background = spme_background_energy(
+            sys_.charges, sys_.atom_mask, sys_.pme_alpha, sys_.box_size
+        )
+        return spme(x, sys_.charges, sys_.atom_mask) + background
+
+    return {
+        "lj_direct": lambda x: chunked_lj_energy_nl(
+            x, sys_.sigmas, sys_.epsilons, sys_.excl_indices, sys_.excl_scales_vdw,
+            neighbors, displacement, cutoff, 128, switch_width,
+        ),
+        "coulomb_direct": lambda x: chunked_coulomb_energy_nl(
+            x, sys_.charges, sys_.excl_indices, sys_.excl_scales_elec,
+            neighbors, displacement, float(sys_.pme_alpha), COULOMB_CONSTANT, cutoff, 128,
+        ),
+        "reciprocal": reciprocal,
+        "exceptions": lambda x: _exception_energy_masked(
+            x, sys_.exception_pairs, sys_.exception_sigmas, sys_.exception_epsilons,
+            sys_.exception_chargeprods, sys_.exception_mask, displacement,
+            soft_core_lambda=jnp.array(1.0),
+            softcore_alpha=float(getattr(sys_, "softcore_alpha", 0.5)),
+            softcore_exponent=int(getattr(sys_, "softcore_exponent", 2)),
+        ),
+    }  # fmt: skip
+
+
+def _term_values(functions: dict, x) -> dict:
+    import jax
+
+    out = {}
+    for name, fn in functions.items():
+        energy, grad = jax.value_and_grad(fn)(x)
+        out[name] = (float(energy), -np.asarray(grad, dtype=np.float64))
+    return out
+
+
+def run_prolix32(inputs: dict) -> dict:
+    """float32 production total and term kernels. Turns x64 off: run in its own process."""
+    import jax
+
+    jax.config.update("jax_enable_x64", False)
+    import jax.numpy as jnp
+
+    from prolix.api.bundle_md import displacement_fn_for_bundle, energy_fn_from_bundle
+
+    bundle, s, nbr, clean, _ = _prolix_setup(inputs)
+    r = bundle.positions
+    n = len(inputs["positions"])
+    switch_width = float(inputs["cutoff"]) - float(inputs["switch"])
+    energy_fn = energy_fn_from_bundle(
+        bundle,
+        include_nonbonded=True,
+        lj_switch_width=switch_width,
+        pme_grid_points=int(inputs["grid"]),
+        use_dispersion_correction=False,
+    )
+    e32, g32 = jax.value_and_grad(energy_fn)(r, neighbor=nbr)
+    dtype = require_float32(
+        {
+            "positions": s.positions,
+            "charges": s.charges,
+            "sigmas": s.sigmas,
+            "epsilons": s.epsilons,
+            "energy": jnp.asarray(e32),
+            "gradient": g32,
+        }
+    )
+    disp, _ = displacement_fn_for_bundle(bundle)
+    functions = _term_functions(s, disp, clean, int(inputs["grid"]), switch_width)
+    terms = _term_values(functions, s.positions)
 
     # Neighbor list against brute force, on the positions the list was built from.
     x32 = np.asarray(r, dtype=np.float64)
@@ -431,15 +449,74 @@ def run_prolix(inputs: dict, *, finite_difference: bool = False) -> dict:
     brute = np.concatenate(
         [i * n + j for i, j, _, _ in ref.neighbor_pairs(x32, box32, cutoff - 1e-4)]
     )
-
-    out = {
+    return {
         "E32_total": float(e32),
         "F32_total": -np.asarray(g32, dtype=np.float64),
-        **_pack(terms32, "32"),
-        **_pack(terms64, "64"),
+        **_pack(terms, "32"),
         "nl_missing_pairs": int(np.setdiff1d(brute, listed).size),
-        "production_dtype": str(r.dtype),
+        "production_dtype": dtype,
     }
+
+
+def run_prolix32_subprocess(inputs: dict) -> dict:
+    """:func:`run_prolix32` in a child process with x64 off, on the CPU neighbor-list path."""
+    env = {**os.environ, "JAX_ENABLE_X64": "0", "JAX_PLATFORMS": "cpu", "PROLIX_USE_PALLAS": "0"}
+    with tempfile.TemporaryDirectory() as tmp:
+        inp, out = Path(tmp) / "in.npz", Path(tmp) / "out.npz"
+        save_npz(inp, inputs)
+        cmd = [sys.executable, str(Path(__file__).resolve()), "--engine", "prolix32",
+               "--in", str(inp), "--out", str(out)]  # fmt: skip
+        subprocess.run(cmd, check=True, env=env, timeout=FLOAT32_TIMEOUT_S)  # noqa: S603
+        return load_npz(out)
+
+
+def run_prolix(inputs: dict, *, finite_difference: bool = False) -> dict:
+    """float32 results from a child process plus float64 term kernels in this one."""
+    float32 = run_prolix32_subprocess(inputs)
+
+    import jax
+
+    jax.config.update("jax_enable_x64", True)
+    import jax.numpy as jnp
+
+    from prolix.physics.pbc import create_periodic_space
+
+    _, s, _, clean, live = _prolix_setup(inputs)
+    scales_vdw, scales_elec = s.excl_scales_vdw, s.excl_scales_elec
+    if scales_vdw is None or scales_elec is None:
+        raise RuntimeError("bundle carries no exclusion tables")
+
+    def a64(value):
+        return jnp.asarray(value, dtype=jnp.float64)
+
+    # With no live exceptions the padded, fully masked table stays as it is.
+    exception_fields = {}
+    if live:
+        exception_fields = {
+            "exception_sigmas": a64([e[3] for e in live]),
+            "exception_epsilons": a64([e[4] for e in live]),
+            "exception_chargeprods": a64([e[2] for e in live]),
+            "exception_mask": jnp.ones(len(live), dtype=bool),
+            "exception_pairs": jnp.asarray([[e[0], e[1]] for e in live], dtype=jnp.int32),
+        }
+    box64 = np.asarray(inputs["box"], dtype=np.float64)
+    s64 = s.replace(
+        **exception_fields,
+        positions=a64(inputs["positions"]),
+        charges=a64(inputs["charges"]),
+        sigmas=a64(inputs["sigmas"]),
+        epsilons=a64(inputs["epsilons"]),
+        box_size=box64,
+        pme_alpha=float(inputs["alpha"]),
+        excl_scales_vdw=scales_vdw.astype(jnp.float64),
+        excl_scales_elec=scales_elec.astype(jnp.float64),
+    )
+    disp64, _ = create_periodic_space(jnp.asarray(box64))
+    switch_width = float(inputs["cutoff"]) - float(inputs["switch"])
+    f64 = _term_functions(s64, disp64, clean, int(inputs["grid"]), switch_width)
+    terms64 = _term_values(f64, s64.positions)
+
+    out = {**float32, **_pack(terms64, "64")}
     if finite_difference:
 
         @jax.jit
@@ -448,7 +525,7 @@ def run_prolix(inputs: dict, *, finite_difference: bool = False) -> dict:
 
         forces = sum(terms64[t][1] for t in TERMS)
         x0 = np.asarray(s64.positions)
-        atoms = fd_sample(x0, box64, cutoff)
+        atoms = fd_sample(x0, box64, float(inputs["cutoff"]))
         worst = 0.0
         for a in atoms:
             for d in range(3):
@@ -467,6 +544,8 @@ def run_unit(inputs: dict, engine: str, *, finite_difference: bool = False) -> d
         return run_openmm(inputs)
     if engine == "prolix":
         return run_prolix(inputs, finite_difference=finite_difference)
+    if engine == "prolix32":
+        return run_prolix32(inputs)
     return run_reference(inputs, engine)
 
 

@@ -254,32 +254,20 @@ G64_FORCE_REL = 5e-4
 G64_SOLUTE_MAX = 0.15
 
 
-def _prolix_energy_forces(bundle, grid: int):
-    """float32 production energy and forces on the CPU neighbor-list path."""
-    from prolix.api.bundle_md import energy_fn_from_bundle
-    from prolix.physics import neighbor_list as nl
-    from prolix.physics.pbc import create_periodic_space
+def _prolix_energy_forces(gold_1vii, grid: int):
+    """float32 production energy, forces and dtype, from a process with x64 off.
 
-    energy_fn = energy_fn_from_bundle(
-        bundle,
-        include_nonbonded=True,
-        lj_switch_width=1.0,
-        pme_grid_points=grid,
-        use_dispersion_correction=False,
-    )
-    displacement_fn, _ = create_periodic_space(jnp.diag(bundle.box))
-    neighbor_fn = nl.make_neighbor_list_fn(
-        displacement_fn, jnp.diag(bundle.box), float(bundle.cutoff_distance),
-    )
-    nbr = neighbor_fn.update(bundle.positions, neighbor_fn.allocate(bundle.positions))
-    assert not bool(nbr.did_buffer_overflow), "Neighbor list buffer overflow detected"
-    energy, gradient = jax.value_and_grad(energy_fn)(bundle.positions, neighbor=nbr)
-    return float(energy), -np.asarray(gradient, dtype=np.float64)
+    This module runs with x64 on, where the bundle keeps float64 arrays.
+    """
+    out = adapters.run_prolix32_subprocess(adapters.inputs_from_record(gold_1vii, grid))
+    dtype = str(out["production_dtype"])
+    assert dtype == "float32"
+    return float(out["E32_total"]), out["F32_total"], dtype
 
 
 @pytest.fixture(scope="module", params=[32, 64], ids=["g32", "g64"])
-def against_reference(request, gold_1vii, bundle_1vii):
-    """(grid, Prolix (E, F), NumPy order-4 (E, F)) on the gold configuration."""
+def against_reference(request, gold_1vii):
+    """(grid, Prolix (E, F, dtype), NumPy order-4 (E, F)) on the gold configuration."""
     grid = request.param
     inputs = adapters.inputs_from_record(gold_1vii, grid)
     terms = adapters.run_reference(inputs, "reference4")
@@ -287,17 +275,18 @@ def against_reference(request, gold_1vii, bundle_1vii):
         sum(terms[f"E_{t}"] for t in ladder.TERMS),
         sum(terms[f"F_{t}"] for t in ladder.TERMS),
     )
-    return grid, _prolix_energy_forces(bundle_1vii, grid), reference
+    return grid, _prolix_energy_forces(gold_1vii, grid), reference
 
 
 def test_1vii_energy_matches_numpy_reference(against_reference):
-    grid, (energy, _), (ref_energy, _) = against_reference
+    grid, (energy, _, _), (ref_energy, _) = against_reference
     assert abs(energy - ref_energy) <= IMPL_ENERGY_KCAL, f"grid {grid}: {energy - ref_energy}"
 
 
 def test_1vii_force_against_numpy_reference_is_recorded(against_reference, record_property):
     """Report only (D-15): records the value; asserts only that it was measured."""
-    grid, (_, forces), (_, ref_forces) = against_reference
+    grid, (_, forces, dtype), (_, ref_forces) = against_reference
+    record_property("prolix_production_dtype", dtype)
     value = ladder.rel_l2(forces - ref_forces, ref_forces)
     record_property(f"force_rel_l2_vs_numpy_order4_g{grid}", value)
     log.warning("g%d force rel L2 vs NumPy order 4: %.3e (report-only limit %.0e)",
@@ -306,8 +295,8 @@ def test_1vii_force_against_numpy_reference_is_recorded(against_reference, recor
 
 
 @pytest.fixture(scope="module")
-def against_gold_g64(gold_1vii, bundle_1vii):
-    """(gold record, Prolix (E, F), solute mask) at 64^3."""
+def against_gold_g64(gold_1vii):
+    """(gold record, Prolix (E, F, dtype), solute mask) at 64^3."""
     path = _ORACLE / "nl_1vii_g64.json"
     if not path.is_file():
         pytest.skip(
@@ -321,22 +310,22 @@ def against_gold_g64(gold_1vii, bundle_1vii):
     rec = json.loads(path.read_text())
     inputs = adapters.inputs_from_record(gold_1vii, 64)
     solute = adapters.atom_classes(inputs["charges"], inputs["exceptions"])["solute"]
-    return rec, _prolix_energy_forces(bundle_1vii, 64), solute
+    return rec, _prolix_energy_forces(gold_1vii, 64), solute
 
 
 def test_1vii_g64_energy_against_openmm(against_gold_g64):
-    rec, (energy, _), _ = against_gold_g64
+    rec, (energy, _, _), _ = against_gold_g64
     assert abs(energy - rec["energy_kcal"]) <= G64_ENERGY_KCAL
 
 
 def test_1vii_g64_force_against_openmm(against_gold_g64):
-    rec, (_, forces), _ = against_gold_g64
+    rec, (_, forces, _), _ = against_gold_g64
     gold = np.asarray(rec["forces_kcal_mol_A"])
     assert ladder.rel_l2(forces - gold, gold) <= G64_FORCE_REL
 
 
 def test_1vii_g64_solute_force_against_openmm(against_gold_g64):
-    rec, (_, forces), solute = against_gold_g64
+    rec, (_, forces, _), solute = against_gold_g64
     gold = np.asarray(rec["forces_kcal_mol_A"])
     assert ladder.rel_l2((forces - gold)[solute], gold[solute]) <= G64_FORCE_REL
     assert float(np.abs((forces - gold)[solute]).max()) <= G64_SOLUTE_MAX
