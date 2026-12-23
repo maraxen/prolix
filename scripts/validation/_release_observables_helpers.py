@@ -32,6 +32,7 @@ import jax.numpy as jnp  # noqa: E402
 import numpy as np  # noqa: E402
 from scipy import stats  # noqa: E402
 
+from prolix.constants import BOLTZMANN_KCAL_PER_MOL_K, COULOMB_CONSTANT  # noqa: E402
 from prolix.openmm.converter import from_openmm_system  # noqa: E402
 from prolix.physics.cmap import precompute_cmap_coefficients  # noqa: E402
 from scripts.benchmarks._b1_paramize import _resolve_ff_path  # noqa: E402
@@ -44,6 +45,15 @@ from scripts.benchmarks.bench_v34_system_ladder import (  # noqa: E402
     build_holo_protein_ligand_bundle,
 )
 from scripts.benchmarks.openmm_cuda_guard import require_openmm_cuda_context  # noqa: E402
+from scripts.validation._md_statistics import (  # noqa: E402
+    MIN_BUILDS,
+    MIN_FRAMES_PER_G,
+    _dielectric_engine,
+    _dipole_builds,
+    dielectric_from_sums,
+    pooled_statistical_inefficiency,
+    water_box_dipoles,
+)
 
 if TYPE_CHECKING:
     from prolix.types.bundles import MolecularBundle
@@ -1911,9 +1921,107 @@ def compute_protein_replica_observables(
     return out
 
 
+def compute_water_static_dielectric(
+    replicas_pos_A: np.ndarray,
+    spec: ValidatedSystemSpec,
+    *,
+    box_L: np.ndarray | float,
+    build_ids: np.ndarray | list,
+    temperature_k: float,
+) -> dict[str, Any]:
+    """Static dielectric constant of a PME water box from `(B, T, N, 3)` positions in A.
+
+    `box_L` is a cubic edge in A given as a scalar, `(B,)` or `(B, T)`. Replicas that share a
+    build id are pooled; the build is the independent unit.
+    """
+    if spec.electrostatics != "pme":
+        msg = f"eps_0 assumes conducting-boundary PME, got {spec.electrostatics!r}"
+        raise ValueError(msg)
+    positions = np.asarray(replicas_pos_A)
+    if positions.ndim != 4 or not 3 * spec.n_waters == spec.n_real_atoms == positions.shape[-2]:
+        msg = (
+            f"need (B, T, N, 3) of pure water: shape {positions.shape}, "
+            f"n_waters {spec.n_waters}, n_real_atoms {spec.n_real_atoms}"
+        )
+        raise ValueError(msg)
+    n_replicas, n_frames = positions.shape[:2]
+    if len(build_ids) != n_replicas:
+        msg = f"{len(build_ids)} build ids for {n_replicas} replicas"
+        raise ValueError(msg)
+    edges = np.asarray(box_L, dtype=np.float64)
+    if edges.shape == (n_replicas,):
+        edges = edges[:, None]
+    elif edges.shape not in ((), (n_replicas, n_frames)):
+        msg = f"box_L must be a scalar, (B,) or (B, T), got {edges.shape}"
+        raise ValueError(msg)
+    edges = np.broadcast_to(edges, (n_replicas, n_frames))
+
+    water_indices = np.asarray(spec.bundle_f64.water_indices)[: spec.n_waters]
+    charges = np.asarray(spec.bundle_f64.charges, dtype=np.float64)[: spec.n_real_atoms]
+    dipoles = np.stack(
+        [
+            water_box_dipoles(
+                positions[b], charges, water_indices, np.repeat(edges[b][:, None], 3, axis=1)
+            )
+            for b in range(n_replicas)
+        ]
+    )
+
+    rows: dict[Any, list[int]] = {}
+    for b, build_id in enumerate(build_ids):
+        rows.setdefault(build_id, []).append(b)
+    builds = _dipole_builds(
+        {k: dipoles[v] for k, v in rows.items()},
+        {k: edges[v] ** 3 for k, v in rows.items()},
+        list(rows),
+    )
+    engine = _dielectric_engine(builds)
+    kt = BOLTZMANN_KCAL_PER_MOL_K * temperature_k
+    constants = {"kT": kt, "coulomb_constant": COULOMB_CONSTANT}
+    return {
+        "eps": float(dielectric_from_sums(engine.sums.sum(axis=0), **constants)),
+        "per_build_eps": [float(x) for x in dielectric_from_sums(engine.sums, **constants)],
+        "n_builds": len(rows),
+        "n_eff": float(engine.n_frames / engine.g),
+        "g": engine.g,
+        "mean_m_sq_ratio": engine.mean_m_sq_ratio,
+        "descriptive_only": bool(
+            len(rows) < MIN_BUILDS or engine.min_length < MIN_FRAMES_PER_G * engine.g
+        ),
+    }
+
+
 def strip_private_arrays(obs: dict[str, Any]) -> dict[str, Any]:
     """Return a JSON-serializable copy of `obs` with private `_` pooled arrays removed."""
     return {k: v for k, v in obs.items() if not k.startswith("_")}
+
+
+def _decorrelated_comparison(
+    name: str, obs_a: dict[str, Any], obs_b: dict[str, Any]
+) -> dict[str, float | None]:
+    """Autocorrelation-aware numbers for the pooled observable `_{name}_pooled`.
+
+    All four values are `None` when `g` is undefined (fewer than 4 frames per replica, or an
+    ensemble whose replicas are all constant), so that short smoke runs still report.
+    """
+    series = [
+        np.asarray(obs[f"_{name}_pooled"], dtype=np.float64).reshape(
+            obs["n_replicas"], obs["n_frames_per_replica"]
+        )
+        for obs in (obs_a, obs_b)
+    ]
+    keys = (f"{name}_g", f"{name}_n_eff_a", f"{name}_n_eff_b", f"{name}_ks_stat_decorrelated")
+    if any(x.shape[1] < 4 or np.all(np.ptp(x, axis=1) == 0) for x in series):
+        return dict.fromkeys(keys)
+    g = max(pooled_statistical_inefficiency(list(x)) for x in series)
+    thinned_a, thinned_b = (x[:, :: int(np.ceil(g))].ravel() for x in series)
+    values = (
+        g,
+        series[0].size / g,
+        series[1].size / g,
+        float(stats.ks_2samp(thinned_a, thinned_b).statistic),
+    )
+    return dict(zip(keys, values, strict=True))
 
 
 def compare_protein_ensembles(obs_a: dict[str, Any], obs_b: dict[str, Any]) -> dict[str, Any]:
@@ -1963,8 +2071,11 @@ def compare_protein_ensembles(obs_a: dict[str, Any], obs_b: dict[str, Any]) -> d
         "hbond_persistence_pearson_r": hb_r,
         "hbond_persistence_mae": hb_mae,
     }
+    res |= _decorrelated_comparison("ca_rmsd", obs_a, obs_b)
+    res |= _decorrelated_comparison("rg", obs_a, obs_b)
 
     if "_lig_rmsd_pooled" in obs_a and "_lig_rmsd_pooled" in obs_b:
+        res |= _decorrelated_comparison("lig_rmsd", obs_a, obs_b)
         ks_lig = stats.ks_2samp(obs_a["_lig_rmsd_pooled"], obs_b["_lig_rmsd_pooled"])
         la = obs_a["holo_ligand"]
         lb = obs_b["holo_ligand"]
