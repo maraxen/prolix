@@ -9,8 +9,9 @@
 # OpenMM units run through scripts/slurm/openmm_cuda_python.sh (conda-forge OpenMM CUDA; override the
 # interpreter with PROLIX_OPENMM_PYTHON). The Prolix units keep the job environment.
 #
-# REQUIRED: CAMPAIGN_ID. Create the campaign before the first run:
-#   bth campaign create "tip3p-npt-density" --mode exploration --question "Does Prolix NPT TIP3P density match OpenMM within 0.005 g/cm3?"
+# Campaign b956d472-7398-4149-a042-806c899744db (tip3p-npt-density), created before the first run.
+# CAMPAIGN_ID is optional: set it only where that catalog knows the campaign (an unknown id makes
+# `bth run` exit). Otherwise attach the run after `bth sync engaging --pull`.
 # The smoke pass and self-test run outside bth on purpose: they are checks, not findings.
 # A requeued or resubmitted job resumes from outputs/tip3p_npt_density/units.
 #
@@ -37,7 +38,8 @@ source "scripts/slurm/_bth_env.sh"
 export PYTHONPATH="src:."
 export XLA_PYTHON_CLIENT_PREALLOCATE=false
 
-: "${CAMPAIGN_ID:?create the bathos campaign first and pass its id as CAMPAIGN_ID}"
+CAMPAIGN_ARGS=()
+if [[ -n "${CAMPAIGN_ID:-}" ]]; then CAMPAIGN_ARGS=(--campaign-id "${CAMPAIGN_ID}"); fi
 OPENMM_PY="${PWD}/scripts/slurm/openmm_cuda_python.sh"
 
 BASE="outputs/tip3p_npt_density"
@@ -64,7 +66,7 @@ uv run --no-sync python "${DRIVER}" --smoke --job-limit-h 12 --openmm-python "${
     --unit-dir "${BASE}/smoke_units" --out "${BASE}/smoke.json"
 
 bth run \
-    --campaign-id "${CAMPAIGN_ID}" \
+    "${CAMPAIGN_ARGS[@]}" \
     --tags tip3p-npt-density \
     --tags equilibration \
     --output-paths "${BASE}/result.json" \
