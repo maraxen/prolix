@@ -28,13 +28,14 @@ sidecar. No Tier D output was used, CPU-smoke output included.
 - Prolix defaults to `pme_order = 4` [V, `openmm/config.py`]; OpenMM uses order 5 [R]. The harness
   pins alpha and grid on both engines but not the order, so the force floor is probably PME
   discretization, not float32 rounding [E].
-- These regimes evaluate at a **minimized** geometry. Smaller force norms raise a relative L2 error,
-  so the Tier A0 number may not transfer. This also applies to the D-08 5e-4 limit.
+- These regimes evaluate at a **minimized** geometry. A different force norm may change the relative L2
+  error (size unknown), so the Tier A0 number may not transfer. This also applies to the D-08 5e-4 limit.
 - A 5e-4 **energy** limit has no base-tier derivation. Proposing it only keeps energy consistent with
   D-08 [J]. Total energy is insensitive: 5e-4 is about 20 kJ/mol for a 3 nm water box and about
   190 kJ/mol for DHFR [E]. The force check carries most of the sensitivity.
 - Numeric floor: float32 unit roundoff is 6e-8; a summed energy or force is good to about 1e-6
-  relative [E]. Every 5e-4 limit is far above it.
+  relative [E]. Every 5e-4 limit is far above this rounding floor, but the force limit may be close to the
+  discretization floor above.
 
 ## Step-0 energy and force (14 checks)
 
@@ -116,6 +117,12 @@ What the checkpoint restores [V, `openmm/context.py` `createCheckpoint` / `loadC
 positions, velocities, box, time, step count, parameters and the PRNG key. It does **not** save the
 Morton tile-pair state (permutation, reference positions); it marks it dirty and rebuilds. A rebuild
 changes float32 summation order, so bit-identical trajectories are not expected [E].
+
+Thermostat noise is tied to atom or water identity, not to the Morton slot, so a rebuild does not
+give an atom different noise [V, `physics/settle.py`: solute draws keyed on `safe_local` (~line 7204),
+water draws on `offs_w` or `sO/sH1/sH2` (~lines 7403 and 7444); seeds are
+`fold_in(key, step)` in `openmm/context.py`, with key and step count both restored]. This was read
+statically; no resume was executed.
 
 | Check | Proposed | Derivation | Floor | Tag |
 |---|---|---|---|---|
