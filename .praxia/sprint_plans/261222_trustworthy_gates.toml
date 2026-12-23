@@ -98,6 +98,7 @@ where = "titanix CPU"
 steps = [
   "Check callers first. Found by rg on branch feat/sprint-wave1-closeout: redsox consumer lists (redsox.toml, src/prolix/governance/redsox_adapter.py); tests test_batched_simulate, test_batched_produce_stability, test_batched_workflow_cold_start, test_batched_known_issue_documentation, test_nl_parity, test_pallas_full_potential_parity, test_nl_dense_parity, test_neighbor_list_energy, test_gpu_profile_components, test_hp1_migration_smoke, test_safe_map_varying_shape_spec; scripts diagnose_fire_nan.py, benchmark_nlvsdense.py, slurm/smoke_batched_simulate_cpu*.slurm; CHANGELOG, knob_governance.md, AGENTS.md. (simulate.batched_simulate_frames is a different function.)",
   "CHANGELOG and docs/superpowers/specs/2026-05-20-legacy-api-migration.md schedule batched_produce removal for v2.0: check the current version and confirm with the owner if removal now breaks that.",
+  "Owner decision D-05: batched_produce is deprecate-only in this sprint (warns now, removed in v2.0). Do not remove it or the helpers it depends on (safe_map, make_langevin_step); retire the rest of the legacy batched_simulate code.",
   "Removing a redsox consumer file can leave KnobSurface leaves unread (U1 check_prolix_reachability). Probe before deleting.",
   "Migrate or delete callers, then remove the paths.",
   "Debt 4137 also names physics/sharding.py and padding.pad_protein. The owner decision names only batched_simulate; leave those two unless the owner widens it.",

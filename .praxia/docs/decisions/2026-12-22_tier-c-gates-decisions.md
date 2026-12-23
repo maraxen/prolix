@@ -1,0 +1,126 @@
+---
+title: tier-c-gates Decisions
+description: Decision register for tier-c-gates
+status: active
+task_id: 261222_decision_records
+date: 2026-12-22
+topic: tier-c-gates
+doc_type: decision_register
+---
+# tier-c-gates Decisions
+
+### D-02: eps_0 equivalence margin (TIP3P, PME) is 10%, with a 15% fallback
+- id: D-02
+- date: 2026-12-22
+- decision: The pooled eps ratio Prolix/OpenMM must lie within [1/1.1, 1.1] (90% interval, spec FR-3). 15%, i.e. [1/1.15, 1.15], may be chosen only before production, from a reference-only pilot, never after an inconclusive result.
+- owner_quote: 10%, 15% fallback (Recommended) | earlier: what is a reasonable value here, let's record the reasoning in a persistent record
+- source: AskUserQuestion, 2026-12-22
+- premises: ["A10: TIP3P dipole relaxation is about 7 ps (unverified)","Margin and fallback are judgement; no published cross-engine eps tolerance was found and no source was read in full (unverified)"]
+- implemented_by: [".praxia/docs/specs/261222_tier-c-statistics-tooling.md"]
+- status: active
+- tags: ["tier-c","eps0"]
+
+#### D-02 reasoning (literature pass dsp_a6638f281ef9dacb; its "Decision" is what the owner then accepted)
+
+Task 261222_eps_margin. Date 2026-12-22. Confidence: medium.
+
+Verification rule: NO source was read in full text. "[S]" = value seen in a web-search summary or snippet. "[D]" = my derivation. "[R]" = recalled, unverified. "[J]" = judgement.
+
+#### D-02 reasoning: Decision
+- Margin: **10% on the pooled eps ratio**, L = ln(1.1), i.e. eps_Prolix/eps_OpenMM in [0.909, 1.10]. Verdict by the 90% interval (spec FR-3). Reference is a matched OpenMM run, never a literature or experimental value.
+- Plan: 8 builds x 1.4 ns per engine (about 11 ns per engine).
+- Fallback: **15%**, chosen before production, triggered only by a reference-only pilot's g, variance or the budget. Never by the observed engine difference. Never widen after `inconclusive`.
+- Meaning of a pass: no discrepancy larger than about 10% in eps under this protocol. It does not show the engines are identical.
+
+#### D-02 reasoning: What is evidence and what is judgement
+Evidence: model swaps move eps by about 30% or more; sampling cost follows from dipole correlation time.
+Judgement: choosing 10% rather than 15% or 20%; the 15% fallback; the 81% power target. No published cross-engine eps tolerance was found.
+
+#### D-02 reasoning: Literature values (298 K)
+| Item | Value | Note |
+|---|---|---|
+| Experiment | about 78.5 [S, secondary] | Fernandez et al., J Phys Chem Ref Data 26:1125 (1997), https://srd.nist.gov/jpcrdreprint/1.555997.pdf ; value and uncertainty not checked there |
+| TIP3P | 97±7 and 97±6 (two variants) [S] | Hochtl et al., J Chem Phys 109:4927 (1998). Same source: SPC/E 68±6, SPC 65±5; tau_D 7.3 (TIP3P), 12.1 ps (SPC/E) (tau seen via a secondary citation) |
+| TIP3P | 94 [S] | https://arxiv.org/pdf/2204.12114 (also TIP4P-Ew 66, SPC/E 68) |
+| TIP3P / TIP4P-Ew | 95 (preprint about 97.5) / 63 [S] | Shevy et al., J Chem Phys 165:084101, doi 10.1063/5.0344621, https://www.osti.gov/pages/servlets/purl/3729580 |
+| TIP3P, reaction field | 102±3 [S] | https://www.tandfonline.com/doi/abs/10.1080/08927029808024175 |
+| TIP3P, other | 100.2 [S] | https://www.mdpi.com/1099-4300/27/10/1073 |
+| TIP3P-Ew (refit) | 89; 76 with LJ long-range correction [S] | Price and Brooks, J Chem Phys 121:10096 (2004), https://pubmed.ncbi.nlm.nih.gov/15267980 ; authors call the 89 to 76 gain about the size of the uncertainty |
+| SPC/E across studies | 68 to 75, beyond statistical error [S] | APS 2026 abstract, https://meetings-archive.aps.org/smt/2026/mar-u66/8/ |
+
+Spread of quoted TIP3P values is about 94 to 102. It mixes noise, variants and protocols, so it is a reason to run a matched reference, not a justification for the margin.
+
+#### D-02 reasoning: Can the margin tell models apart?
+- SPC/E vs TIP3P: 68/97, ln = -0.36 [D from S]. TIP4P-Ew: ln = -0.35 to -0.40. Both 10% and 20% (ln 0.18) reject these. **Model discrimination does not choose between 10% and 20%.**
+- Flexible TIP3P: flexibility appears to raise eps substantially (perhaps 20 to 40%) [S, weak: one table partly uninterpretable, https://pmc.ncbi.nlm.nih.gov/articles/PMC10201526/ ]. SPC/Fw about 23% above SPC [S], doi 10.1063/1.2136877.
+- Not resolvable at 10%: original vs CHARMM-modified TIP3P; the TIP3P-Ew value of 89 (5 to 8% from TIP3P). The 76 value (about 20% lower) is outside 10%, so LJ tail treatment must be matched.
+
+#### D-02 reasoning: Sampling and statistics [D]
+For Gaussian M with exponential decay time tau: SE(ln eps) = sqrt(2 tau / (3 T)) per engine. At T = 11.2 ns, tau = 7 ps: 2.0% per engine, 2.9% on the difference; minimum provable margin about 10%.
+
+About 80% power, zero true difference, no build variance:
+| Margin | ns per engine |
+|---|---|
+| 5% | about 43 |
+| 10% | about 11 |
+| 15% | about 5.2 |
+| 20% | about 3 |
+
+- Power at 10% falls to about 60% if the true difference is 3%, about 40% if 5% (normal approximation).
+- `different` needs observed |ln ratio| above about 0.15; 80% power needs a true ratio about <=0.84 or >=1.19. True shifts of 10 to 16% will mostly be `inconclusive`.
+- Sizing rule to register: total ns per engine = 11.2 x (g_pilot / 7 ps), where g_pilot is the inefficiency of |M|^2 in ps. For |M|^2, g = tau; for a single component Mx, g = 2 tau. FR-4 reports the maximum over both, so do not plug the reported maximum into this rule without halving or using the |M|^2 value.
+- The 7.3 ps Debye time supports spec assumption A10 [S]. Thermostat friction can lengthen it [J]; the pilot must measure it.
+- Conflict: one summary says 20 ns gives 1% for SPC/E (https://arxiv.org/pdf/1401.5090); the formula above gives about 2% at tau = 12 ps.
+
+#### D-02 reasoning: Which errors would the gate catch?
+| Error | Effect | Caught at 10%? |
+|---|---|---|
+| Vacuum-boundary dynamics analysed with the tin-foil formula | 1+3(eps-1)/(eps+2), about 3.9 for eps=97 [D] | yes |
+| Missing rigidity (flexible water) | 20 to 40% [S, weak] | likely |
+| Charge scale off 1% | about 2% before structural response [D] | no; about 5% or more would be needed |
+| Temperature off 1 K | about -0.5% per K for real water [R]; no TIP3P slope found | no (about 20 K needed) |
+| Density/volume off 1% | about 1% explicit factor [D] | no |
+| PME tolerance, constraint tolerance, LJ/direct cutoff | no eps-specific magnitude found | assume no |
+
+Small errors belong to the force/energy, density and kinetic-temperature gates. Passing eps does not replace them.
+
+#### D-02 reasoning: Cross-engine tolerances
+- Shirts et al. 2017, J Comput Aided Mol Des 31:147, doi 10.1007/s10822-016-9977-1: single-point energies agree within 0.1% [S]; Coulomb-constant choice is a leading discrepancy. Not eps.
+- Schappals et al. 2017, doi 10.1021/acs.jctc.7b00489: inter-group deviations often exceeded statistical error [S]. Alkanes, not eps.
+- OpenMM validation docs, https://docs.openmm.org/latest/userguide/library/07_testing_validation.html : force comparisons with GROMACS and strong Ewald-tolerance dependence of accuracy [S]. Not eps.
+
+#### D-02 reasoning: Gaps
+No full text read; no published eps equivalence tolerance; no same-protocol table confirming TIP4P-Ew next to TIP3P beyond secondary summaries (Vega and Abascal doi 10.1039/C1CP22168J exists, dielectric numbers not seen); no error-size data for PME/constraint/cutoff; no SAMPL eps criterion.
+
+### D-03: Equilibration for Tier C builds is to run within Prolix
+- id: D-03
+- date: 2026-12-22
+- decision: Builds are to be equilibrated in Prolix, which may require building a new feature. Ensemble and design are not decided (spec OQ3 stays open); the Tier C campaign is blocked on this, spec Tasks 1-3 are not.
+- owner_quote: we want to have equilibartion within prolix, so this might be a feature we need to build.
+- source: AskUserQuestion, 2026-12-22
+- premises: ["The current Prolix Tier 4 stepper shows no barostat (unverified: capability survey pending)"]
+- implemented_by: []
+- status: active
+- tags: ["tier-c","equilibration"]
+
+### D-04: Tier C method and gates: jackknife, 8 x 1.4 ns after a pilot, new gates replace old
+- id: D-04
+- date: 2026-12-22
+- decision: se is the paired delete-one-build jackknife (spec FR-3, OQ6; build bootstrap rejected). Sampling is 8 builds x 1.4 ns per engine after a pilot measures g (OQ2). The equivalence gates replace the parent spec's KS / 'within 2 sigma' gates for eps_0 and scalar means, with the other OQ5 amendments accepted (parent file not yet edited).
+- owner_quote: Jackknife (Recommended) | 8 x 1.4 ns, after pilot (Recommended) | Replace (Recommended)
+- source: AskUserQuestion, 2026-12-22
+- premises: ["D-02: the sampling plan assumes a 10% margin","A8: 8-build t interval has near-nominal coverage (unverified: probe was of the bootstrap, not the jackknife)","A10: TIP3P dipole relaxation is about 7 ps (unverified)","A13: builds after 200 ps equilibration of one packed box are independent (unverified)","A14: 1.4 ns per build gives a usable per-build eps (unverified)"]
+- implemented_by: [".praxia/docs/specs/261222_tier-c-statistics-tooling.md",".praxia/sprint_plans/261222_trustworthy_gates.toml"]
+- status: active
+- tags: ["tier-c","statistics"]
+
+### D-05: Retire legacy batched_simulate; batched_produce is deprecate-only until v2.0
+- id: D-05
+- date: 2026-12-22
+- decision: The legacy batched_simulate code is to be retired. batched_produce is to emit a deprecation warning now and be removed in v2.0.
+- owner_quote: Retire it (Recommended) | Deprecate now (Recommended)
+- source: AskUserQuestion, 2026-12-22
+- premises: ["batched_produce removal is scheduled for v2.0 (CHANGELOG and 2026-05-20 legacy-api-migration spec, per sprint plan; unverified)"]
+- implemented_by: [".praxia/sprint_plans/261222_trustworthy_gates.toml"]
+- status: active
+- tags: ["legacy"]
