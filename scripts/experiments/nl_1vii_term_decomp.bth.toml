@@ -14,8 +14,10 @@ claim_isolates = ["C_flash_not_cutoff"]
 #                      (so large cancelling terms cannot count as localized)
 # controls_ok is the AND of: Prolix terms sum to energy_fn_from_bundle within 0.05 (float32
 # rounding; one ulp at 1.5e5 kcal/mol is 0.016); OpenMM terms sum to the OpenMM total within 0.01; the OpenMM System rebuilt from the gold reproduces the gold within
-# 0.01; NumPy 1-4 energy matches OpenMM within 0.01; platform is Reference; PME alpha and
-# cutoff match the gold. Pallas enabled, a PME grid override or neighbor overflow aborts the run.
+# 0.01; NumPy 1-4 energy matches OpenMM within 0.01; platform is Reference; PME alpha,
+# cutoff and production grid match the gold. Pallas enabled, a PME grid override or neighbor overflow aborts the run.
+#
+# OpenMM terms come from four separately built systems (no exception readback, backlog 5055).
 #
 # The gated Prolix numbers are the production path, whose bundle arrays are float32 even with x64
 # on. float64 re-evaluations (delta_f64_*) are diagnostics and gate nothing.

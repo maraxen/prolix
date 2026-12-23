@@ -185,45 +185,75 @@ def exceptions_energy_numpy(rec: dict, coulomb_constant: float) -> float:
 
 
 def openmm_terms(rec: dict, grid: int) -> tuple[dict[str, float], float, dict]:
-    """Rebuild the gold NonbondedForce and decompose it on the Reference platform."""
+    """Evaluate the four terms from four OpenMM Reference systems built from the gold arrays.
+
+    Exceptions are only ever written, never read back: ``getNumExceptions`` /
+    ``getExceptionParameters`` returned garbage and once segfaulted on Engaging (backlog 5055),
+    which also rules out ``prolix.profiling.tier_a`` here. Each system is independent, so
+    ``full == sum of terms`` is a real closure check.
+    """
     import openmm as mm
+    from openmm import unit
 
-    from prolix.profiling.tier_a import decompose_openmm_system_forces
-
-    system = mm.System()
+    kcal = unit.kilocalories_per_mole
     box_nm = [float(x) / 10.0 for x in rec["box_A"]]
-    system.setDefaultPeriodicBoxVectors(
-        mm.Vec3(box_nm[0], 0, 0), mm.Vec3(0, box_nm[1], 0), mm.Vec3(0, 0, box_nm[2])
-    )
-    nb = mm.NonbondedForce()
-    nb.setNonbondedMethod(mm.NonbondedForce.PME)
-    nb.setCutoffDistance(float(rec["cutoff_angstrom"]) / 10.0)
-    nb.setUseSwitchingFunction(True)
-    nb.setSwitchingDistance(float(rec["switch_distance_angstrom"]) / 10.0)
-    nb.setUseDispersionCorrection(False)
-    nb.setPMEParameters(float(rec["pme_alpha_per_angstrom"]) * 10.0, grid, grid, grid)
-    for q, sig_a, eps in zip(rec["charges"], rec["sigmas_A"], rec["epsilons_kcal"], strict=True):
-        system.addParticle(1.0)
-        nb.addParticle(q, sig_a / 10.0, eps * _KJ_PER_KCAL)
-    for i, j, qq, sig_a, eps in rec["omm_exceptions"]:
-        nb.addException(int(i), int(j), qq, sig_a / 10.0, eps * _KJ_PER_KCAL)
-    system.addForce(nb)
+    positions_nm = np.asarray(rec["positions_A"], dtype=np.float64) / 10.0
+    platforms: set[str] = set()
 
-    dec = decompose_openmm_system_forces(
-        system, np.asarray(rec["positions_A"], dtype=np.float64), platform_name="Reference"
-    )
-    e = dec.energies_kcal_mol
+    def energies(*, charges: bool, lj: bool, exceptions: bool) -> tuple[float, float]:
+        """(direct-space, reciprocal-space) energy with the named parts switched on."""
+        system = mm.System()
+        system.setDefaultPeriodicBoxVectors(
+            mm.Vec3(box_nm[0], 0, 0), mm.Vec3(0, box_nm[1], 0), mm.Vec3(0, 0, box_nm[2])
+        )
+        nb = mm.NonbondedForce()
+        nb.setNonbondedMethod(mm.NonbondedForce.PME)
+        nb.setCutoffDistance(float(rec["cutoff_angstrom"]) / 10.0)
+        nb.setUseSwitchingFunction(True)
+        nb.setSwitchingDistance(float(rec["switch_distance_angstrom"]) / 10.0)
+        nb.setUseDispersionCorrection(False)
+        nb.setPMEParameters(float(rec["pme_alpha_per_angstrom"]) * 10.0, grid, grid, grid)
+        nb.setForceGroup(0)
+        nb.setReciprocalSpaceForceGroup(1)
+        for q, sig_a, eps in zip(
+            rec["charges"], rec["sigmas_A"], rec["epsilons_kcal"], strict=True
+        ):
+            system.addParticle(1.0)
+            nb.addParticle(
+                q if charges else 0.0, sig_a / 10.0, eps * _KJ_PER_KCAL if lj else 0.0
+            )
+        for i, j, qq, sig_a, eps in rec["omm_exceptions"]:
+            nb.addException(
+                int(i),
+                int(j),
+                qq if exceptions else 0.0,
+                sig_a / 10.0,
+                eps * _KJ_PER_KCAL if exceptions else 0.0,
+            )
+        system.addForce(nb)
+        context = mm.Context(
+            system, mm.VerletIntegrator(0.001), mm.Platform.getPlatformByName("Reference")
+        )
+        context.setPositions(positions_nm * unit.nanometer)
+        platforms.add(context.getPlatform().getName())
+        direct, recip = (
+            context.getState(getEnergy=True, groups={g}).getPotentialEnergy().value_in_unit(kcal)
+            for g in (0, 1)
+        )
+        return float(direct), float(recip)
+
+    full = sum(energies(charges=True, lj=True, exceptions=True))
+    lj_only = sum(energies(charges=False, lj=True, exceptions=False))
+    coul_direct, coul_recip = energies(charges=True, lj=False, exceptions=False)
+    exc_only = sum(energies(charges=False, lj=False, exceptions=True))
     terms = {
-        "lj_direct": e["lj"],
-        "coulomb_direct": e["coulomb_direct"],
-        "reciprocal": e["coulomb_recip"],
-        "exceptions": e["exceptions_14"],
+        "lj_direct": lj_only,
+        "coulomb_direct": coul_direct,
+        "reciprocal": coul_recip,
+        "exceptions": exc_only,
     }
-    info = {
-        "openmm_version": mm.version.version,
-        "openmm_platform": dec.provenance.get("platform_name", ""),
-    }
-    return terms, float(e["total"]), info
+    info = {"openmm_version": mm.version.version, "openmm_platform": ",".join(sorted(platforms))}
+    return terms, full, info
 
 
 def prolix_terms(rec: dict) -> tuple[dict[str, float], float, dict[str, bool], dict]:
@@ -295,8 +325,12 @@ def prolix_terms(rec: dict) -> tuple[dict[str, float], float, dict[str, bool], d
     )
     clean = jnp.where(valid, clean, n)
 
-    def reciprocal(sys_, points: int) -> tuple[float, tuple[int, int, int]]:
-        """Mesh + self + background at a given grid, built as single_padded_energy does."""
+    def reciprocal(sys_, points: int, *, pin: bool) -> tuple[float, tuple[int, int, int]]:
+        """Mesh + self + background.
+
+        ``pin=False`` derives the grid from a spacing, as single_padded_energy does. With a
+        float64 box that round trip can ceil past ``points``, so diagnostics pin the grid.
+        """
         box_np = np.asarray(sys_.box_size, dtype=np.float64)
         diag = np.diag(box_np) if box_np.ndim == 2 else box_np
         spacing = float(np.mean(diag)) / points
@@ -304,14 +338,16 @@ def prolix_terms(rec: dict) -> tuple[dict[str, float], float, dict[str, bool], d
             box_size=sys_.box_size,
             alpha=float(sys_.pme_alpha),
             grid_spacing=spacing,
+            grid_dims=(points,) * 3 if pin else None,
             n_atoms=n,
         )
         e = fn(sys_.positions, sys_.charges, sys_.atom_mask) + spme_background_energy(
             sys_.charges, sys_.atom_mask, sys_.pme_alpha, sys_.box_size
         )
-        return float(e), compute_pme_grid_dims(sys_.box_size, spacing)
+        dims = (points,) * 3 if pin else compute_pme_grid_dims(sys_.box_size, spacing)
+        return float(e), dims
 
-    def evaluate(sys_, displacement) -> dict[str, float]:
+    def evaluate(sys_, displacement, *, pin: bool) -> dict[str, float]:
         """The four terms for one PhysicsSystem."""
         x = sys_.positions
         cutoff = float(sys_.nonbonded_cutoff)
@@ -341,13 +377,13 @@ def prolix_terms(rec: dict) -> tuple[dict[str, float], float, dict[str, bool], d
         return {
             "lj_direct": float(e_lj),
             "coulomb_direct": float(e_coul),
-            "reciprocal": reciprocal(sys_, grid)[0],
+            "reciprocal": reciprocal(sys_, grid, pin=pin)[0],
             "exceptions": float(e_exc),
         }
 
-    terms = evaluate(s, disp)
-    dims = reciprocal(s, grid)[1]
-    e_recip_fine, dims_fine = reciprocal(s, FINE_GRID)
+    terms = evaluate(s, disp, pin=False)
+    dims = reciprocal(s, grid, pin=False)[1]
+    e_recip_fine, dims_fine = reciprocal(s, FINE_GRID, pin=True)
 
     # float64 diagnostic: same kernels and neighbor list, arrays taken straight from the gold.
     f64 = functools.partial(jnp.asarray, dtype=jnp.float64)
@@ -370,10 +406,11 @@ def prolix_terms(rec: dict) -> tuple[dict[str, float], float, dict[str, bool], d
         exception_mask=jnp.ones(len(exc), dtype=bool),
         exception_pairs=jnp.asarray([[e[0], e[1]] for e in exc], dtype=jnp.int32),
     )
-    disp64, _ = create_periodic_space(jnp.diag(jnp.asarray(box64)))
-    terms64 = evaluate(s64, disp64)
+    disp64, _ = create_periodic_space(jnp.asarray(box64))
+    terms64 = evaluate(s64, disp64, pin=True)
 
     controls = {
+        "control_pme_grid": tuple(dims) == (grid,) * 3,
         "control_pme_settings": (
             abs(float(s.pme_alpha) - float(rec["pme_alpha_per_angstrom"])) < 1e-6
             and abs(float(s.nonbonded_cutoff) - float(rec["cutoff_angstrom"])) < 1e-6
