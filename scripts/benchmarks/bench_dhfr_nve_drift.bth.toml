@@ -1,0 +1,214 @@
+[experiment]
+hypothesis = "On DHFR (hybrid path, NVE, gamma 0) Prolix with water_position_solver=reference_shake has, at both 1.0 and 0.5 fs, a total-energy drift inside +/-0.001 kcal/(mol ns dof) and within +/-0.001 of an OpenMM CUDA mixed reference started from the same states. Spec .praxia/docs/specs/261223_dhfr-nve-drift.md (r4, on feat/sprint-wave1-closeout); limits D-26, D-27, D-28."
+stage_name = "validation"
+novel = true
+
+# Registration facts (spec FR-1, step one). Frozen here, before any new unit runs.
+#
+# Base commit: this branch, run/261223-dhfr-nve-drift, is cut from b8dce15, given by the dispatching
+# agent as the commit the water jobs were submitted from. No committed submission record naming it was
+# found. OWNER: confirm it against the job records.
+#
+# Seen flags: both false. Basis: the fixer that wrote this file opened no water stage JSON, log or
+# unit file, and saw no record that anyone had. It cannot know what other people or sessions read.
+# OWNER: confirm before stage 1; if anyone read a drift value from that stage before this commit,
+# the flag is true and the affected conditions are non-prospective.
+[registration]
+water_commit = "b8dce15"
+s3a_seen_before_registration = false
+s3b_seen_before_registration = false
+spec_revision = "r4"
+
+# Fixed analysis rules (the conditions below repeat the band as a literal).
+[rules]
+band_kcal_mol_ns_dof = 0.001
+force_rel_l2_gate = 0.001
+force_rel_l2_report = 0.0005
+bond_tol_A = 1e-06
+n_dof = 48381
+ps = 100.0
+sample_fs = 100.0
+discard_ps = 5.0
+damping_ratio_lo = 0.5
+damping_ratio_hi = 1.5
+seed_rule = "s = larger sample SD of per-seed Horn drift in the water pilot (1 and 2 fs); n_star = smallest n in [8, 32] with t(0.975, n-1)*sqrt(2)*s/sqrt(n) <= band/2, else 32 and underpowered; n = max(n_star, n_water); all cells use seeds 0 to n-1."
+stage_rule = "Stage 1: force gate and OpenMM O and ON on seeds 0 to n_water-1 (plus the 0.5 fs Prolix control when the water S3b cell is wholly absent). Stage 2 launches only if ref_gate_ok, not ref_out, and the OpenMM damping controls at both dt pass. It reads no Prolix drift contrast. A stop at stage 1 is aggregated from stage 1."
+launch_rule = "Nothing launches unless the water result has smoke=false, controls_ok=true, shake_broken=false, unsafe=false, its S3a (and, when present, S3b 0.5 fs) controls show active_s, active_h and misroute_tripped, and it belongs to the water directory (schema_version, n_seeds_dhfr against the pilot units, no diff of the hashed files from its git_sha)."
+estimator = "D = least-squares slope of total energy per dof against time, same drift_per_seed function for both engines; C_S = D_S - D_O and C_H = D_H - D_O, signed, per seed and dt; two-sided Student t over seeds (95%, 97.5% for residual_S)."
+prospectivity_rule = "When prospective_1fs (or prospective_05fs) is false, every condition using D_S, D_H, C_S or C_H at that dt is labelled non-prospective."
+
+# Resume (FR-9): units are reused only when input and artifact sha256 both match. Resuming never
+# changes the outcomes. A quantity that was not measured is null (SQL NULL), never a number, so no
+# comparison on it holds. Conditions are mutually exclusive; the driver's --self-test checks that.
+
+[outcomes.reference_invalid]
+condition = "smoke = false AND ref_gate_ok = true AND (D_O_dt1_lo95 > 0.001 OR D_O_dt1_hi95 < -0.001 OR D_O_dt05_lo95 > 0.001 OR D_O_dt05_hi95 < -0.001)"
+decision = "No Prolix verdict. The reference itself does not meet the band; report its drift."
+reasoning = "ref_gate_ok and ref_out: the 95% interval of the OpenMM drift lies wholly outside +/-0.001 at one or both time steps."
+is_residual = false
+
+[outcomes.shake_residual_drift]
+condition = "smoke = false AND system_ok = true AND D_O_dt1_lo95 >= -0.001 AND D_O_dt1_hi95 <= 0.001 AND D_O_dt05_lo95 >= -0.001 AND D_O_dt05_hi95 <= 0.001 AND (((C_S_dt1_lo975 > 0.001 AND D_S_dt1_lo975 > 0.001) OR (C_S_dt1_hi975 < -0.001 AND D_S_dt1_hi975 < -0.001)) OR ((C_S_dt05_lo975 > 0.001 AND D_S_dt05_lo975 > 0.001) OR (C_S_dt05_hi975 < -0.001 AND D_S_dt05_hi975 < -0.001)))"
+decision = "Reference SHAKE does not close the gap. Report the remainder and its change with dt; open a task."
+reasoning = "At one time step the 97.5% intervals of both C_S and D_S lie beyond the band on the same side."
+is_residual = false
+
+[outcomes.shake_matches_openmm]
+condition = "smoke = false AND controls_ok = true AND D_O_dt1_lo95 >= -0.001 AND D_O_dt1_hi95 <= 0.001 AND D_O_dt05_lo95 >= -0.001 AND D_O_dt05_hi95 <= 0.001 AND NOT (((C_S_dt1_lo975 > 0.001 AND D_S_dt1_lo975 > 0.001) OR (C_S_dt1_hi975 < -0.001 AND D_S_dt1_hi975 < -0.001)) OR ((C_S_dt05_lo975 > 0.001 AND D_S_dt05_lo975 > 0.001) OR (C_S_dt05_hi975 < -0.001 AND D_S_dt05_hi975 < -0.001))) AND C_S_dt1_lo95 >= -0.001 AND C_S_dt1_hi95 <= 0.001 AND D_S_dt1_lo95 >= -0.001 AND D_S_dt1_hi95 <= 0.001 AND C_S_dt05_lo95 >= -0.001 AND C_S_dt05_hi95 <= 0.001 AND D_S_dt05_lo95 >= -0.001 AND D_S_dt05_hi95 <= 0.001 AND C_H_dt1_hi95 < -0.001"
+decision = "The Horn drain is reproduced and reference SHAKE removes it down to the OpenMM level."
+reasoning = "C_S and D_S are inside the band at both time steps and Horn minus OpenMM at 1 fs lies wholly below -0.001."
+is_residual = false
+
+[outcomes.horn_also_matches]
+condition = "smoke = false AND controls_ok = true AND D_O_dt1_lo95 >= -0.001 AND D_O_dt1_hi95 <= 0.001 AND D_O_dt05_lo95 >= -0.001 AND D_O_dt05_hi95 <= 0.001 AND NOT (((C_S_dt1_lo975 > 0.001 AND D_S_dt1_lo975 > 0.001) OR (C_S_dt1_hi975 < -0.001 AND D_S_dt1_hi975 < -0.001)) OR ((C_S_dt05_lo975 > 0.001 AND D_S_dt05_lo975 > 0.001) OR (C_S_dt05_hi975 < -0.001 AND D_S_dt05_hi975 < -0.001))) AND NOT (C_H_dt1_hi95 < -0.001) AND C_H_dt1_lo95 >= -0.001 AND C_H_dt1_hi95 <= 0.001 AND D_H_dt1_lo95 >= -0.001 AND D_H_dt1_hi95 <= 0.001 AND C_H_dt05_lo95 >= -0.001 AND C_H_dt05_hi95 <= 0.001 AND D_H_dt05_lo95 >= -0.001 AND D_H_dt05_hi95 <= 0.001"
+decision = "The drain is not reproduced; do not attribute a gain to the solver."
+reasoning = "C_H and D_H are inside the band at both time steps."
+is_residual = false
+
+[outcomes.inconclusive_or_invalid]
+condition = "TRUE"
+decision = "No verdict, including a reference interval that straddles a band edge. Read the flags, failed units and intervals. Any rerun needs a new registration."
+reasoning = "Residual."
+is_residual = true
+
+[result_schema]
+schema_version = "str"
+verdict = "str"
+smoke = "bool"
+ref_gate_ok = "bool"
+system_ok = "bool"
+controls_ok = "bool"
+damping_controls_ok = "bool"
+water_controls_ok = "bool"
+prospective_1fs = "bool"
+prospective_05fs = "bool"
+underpowered = "bool"
+stage_reached = "int"
+n_seeds = "int"
+n_seeds_water = "int"
+planned_cells = "int"
+completed_cells = "int"
+pilot_sd = "float"
+force_rel_l2_max = "float"
+force_le_5e4 = "bool"
+D_S_dt1_mean = "float"
+D_S_dt1_sd = "float"
+D_S_dt1_lo95 = "float"
+D_S_dt1_hi95 = "float"
+D_S_dt05_mean = "float"
+D_S_dt05_sd = "float"
+D_S_dt05_lo95 = "float"
+D_S_dt05_hi95 = "float"
+D_H_dt1_mean = "float"
+D_H_dt1_sd = "float"
+D_H_dt1_lo95 = "float"
+D_H_dt1_hi95 = "float"
+D_H_dt05_mean = "float"
+D_H_dt05_sd = "float"
+D_H_dt05_lo95 = "float"
+D_H_dt05_hi95 = "float"
+D_O_dt1_mean = "float"
+D_O_dt1_sd = "float"
+D_O_dt1_lo95 = "float"
+D_O_dt1_hi95 = "float"
+D_O_dt05_mean = "float"
+D_O_dt05_sd = "float"
+D_O_dt05_lo95 = "float"
+D_O_dt05_hi95 = "float"
+C_S_dt1_mean = "float"
+C_S_dt1_sd = "float"
+C_S_dt1_lo95 = "float"
+C_S_dt1_hi95 = "float"
+C_S_dt05_mean = "float"
+C_S_dt05_sd = "float"
+C_S_dt05_lo95 = "float"
+C_S_dt05_hi95 = "float"
+C_H_dt1_mean = "float"
+C_H_dt1_sd = "float"
+C_H_dt1_lo95 = "float"
+C_H_dt1_hi95 = "float"
+C_H_dt05_mean = "float"
+C_H_dt05_sd = "float"
+C_H_dt05_lo95 = "float"
+C_H_dt05_hi95 = "float"
+D_S_dt1_lo975 = "float"
+D_S_dt1_hi975 = "float"
+D_S_dt05_lo975 = "float"
+D_S_dt05_hi975 = "float"
+C_S_dt1_lo975 = "float"
+C_S_dt1_hi975 = "float"
+C_S_dt05_lo975 = "float"
+C_S_dt05_hi975 = "float"
+halfwidth_CS_dt1 = "float"
+mde_CS_dt1 = "float"
+halfwidth_CS_dt05 = "float"
+mde_CS_dt05 = "float"
+halfwidth_CH_dt1 = "float"
+mde_CH_dt1 = "float"
+halfwidth_CH_dt05 = "float"
+mde_CH_dt05 = "float"
+gain_dt1_mean = "float"
+gain_dt1_lo95 = "float"
+gain_dt1_hi95 = "float"
+gain_dt1_label = "str"
+gain_dt05_mean = "float"
+gain_dt05_lo95 = "float"
+gain_dt05_hi95 = "float"
+gain_dt05_label = "str"
+D_H_dt1_half1 = "float"
+D_H_dt1_half2 = "float"
+D_H_dt05_half1 = "float"
+D_H_dt05_half2 = "float"
+ratio_H_05_over_1 = "float"
+ratio_H_05_over_1_lo95 = "float"
+ratio_H_05_over_1_hi95 = "float"
+D_S_dt1_half1 = "float"
+D_S_dt1_half2 = "float"
+D_S_dt05_half1 = "float"
+D_S_dt05_half2 = "float"
+ratio_S_05_over_1 = "float"
+ratio_S_05_over_1_lo95 = "float"
+ratio_S_05_over_1_hi95 = "float"
+D_O_dt1_half1 = "float"
+D_O_dt1_half2 = "float"
+D_O_dt05_half1 = "float"
+D_O_dt05_half2 = "float"
+ratio_O_05_over_1 = "float"
+ratio_O_05_over_1_lo95 = "float"
+ratio_O_05_over_1_hi95 = "float"
+damp_prolix_dt1_mean = "float"
+damp_prolix_dt1_lo95 = "float"
+damp_prolix_dt1_hi95 = "float"
+damp_prolix_dt1_ratio = "float"
+damp_prolix_dt1_ok = "bool"
+damp_omm_dt1_mean = "float"
+damp_omm_dt1_lo95 = "float"
+damp_omm_dt1_hi95 = "float"
+damp_omm_dt1_ratio = "float"
+damp_omm_dt1_ok = "bool"
+damp_omm_dt05_mean = "float"
+damp_omm_dt05_lo95 = "float"
+damp_omm_dt05_hi95 = "float"
+damp_omm_dt05_ratio = "float"
+damp_omm_dt05_ok = "bool"
+band005_reference_ok = "bool"
+band005_ref_out = "bool"
+band005_residual_S = "bool"
+band005_S_in = "bool"
+band005_H_in = "bool"
+band005_H1_out = "bool"
+band005_verdict = "str"
+series_sha256 = "str"
+system_xml_sha256 = "str"
+openmm_platform = "str"
+openmm_precision = "str"
+openmm_version = "str"
+jax_version = "str"
+gpu_model = "str"
+git_sha = "str"
+water_git_sha = "str"
+git_dirty = "bool"
+s3a_seen_before_registration = "bool"
+s3b_seen_before_registration = "bool"
+reused_units = "list"
+failed_units = "list"
