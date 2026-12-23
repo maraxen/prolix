@@ -3,6 +3,16 @@ hypothesis = "On DHFR (hybrid path, NVE at 1 and 2 fs) water_position_solver=ref
 stage_name = "water-solver-old-vs-new"
 novel = true
 
+# Resume (FR-11): each unit runs in its own process with its own timeout and writes <unit>.npz then a
+# stamp, atomically, under --unit-dir. It is reused only when its input sha256 (config, src/prolix,
+# harness and imported repo scripts, uv.lock, fixtures, dependency states, jax/jaxlib, PROLIX_*,
+# JAX_*, XLA_FLAGS, GPU model) and artifact sha256 both match. Reused units are listed in
+# reused_units. Resuming never changes the outcomes.
+#
+# Wall time UNMEASURED (spec D6 estimate): S3a with pilot and equilibration 1.5 to 5 h; S3b, S3c,
+# S3d and S4 1 to 2 h; S1 and S2 1 to 3 h; S1p (CPU) 1 to 3 h; compiles 2 to 4 h, plus 2 to 5 h for
+# fltflt without a compile cache. Total about 7 to 22 h. --smoke measures and projects it.
+#
 # Conditions are mutually exclusive; bench_water_solver_old_vs_new.py --self-test evaluates them on
 # synthetic cells and checks them against the harness verdict. Missing numbers are -9999; every
 # outcome that compares a number also requires controls_ok, which is false when one is missing.
@@ -61,6 +71,8 @@ damping_controls_ok = "bool"
 horn_constraints_ok = "bool"
 s1p_routing_ok = "bool"
 routing_check_ok = "bool"
+cells = "list"
+periodic_settings = "list"
 planned_cells = "int"
 completed_cells = "int"
 drift_H_dt1_mean = "float"

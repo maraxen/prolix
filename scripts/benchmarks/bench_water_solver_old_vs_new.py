@@ -516,6 +516,36 @@ def _slopes(
     return w4071.drift_per_seed(t, e, n_dof)
 
 
+def cell_table(
+    units: dict[str, dict[str, Any]], results: dict[str, dict[str, Any]], smoke: bool
+) -> list[dict[str, Any]]:
+    """One descriptive record per cell and arm (FR-7 half slopes, S1, S3b). Gates nothing."""
+    table = []
+    for (cell, arm), names in _cells(units).items():
+        done = [n for n in names if n in results]
+        unit = units[names[0]]
+        metas = [json.loads(str(results[n]["meta"])) for n in done if "meta" in results[n]]
+        times = [float(m["s_per_step"]) for m in metas if m.get("s_per_step") is not None]
+        row: dict[str, Any] = {
+            "cell": cell, "arm": arm, "n_units": len(names), "n_done": len(done),
+            "n_seeds": sum(np.asarray(results[n]["bond"]).size for n in done),
+            "finite": bool(done) and all(_finite(results, n) for n in done),
+            "max_bond_A": _max_of(results, done, "bond"), "max_vres": _max_of(results, done, "vres"),
+            "max_cons_A": _max_of(results, done, "cons"),
+            "s_per_step": float(np.mean(times)) if times else None,
+        }  # fmt: skip
+        if unit["kind"] == "traj" and unit["gamma"] == 0:
+            n_dof = N_DOF[unit["system"]]
+            full = _slopes(results, names, n_dof, smoke)
+            m, lo, hi = w4071.mean_ci(full) if full is not None else (math.nan,) * 3
+            row.update(drift_mean=m, drift_ci_lo=lo, drift_ci_hi=hi)
+            for half in (1, 2):
+                sl = _slopes(results, names, n_dof, smoke, half=half)
+                row[f"drift_half{half}_mean"] = math.nan if sl is None else float(sl.mean())
+        table.append(row)
+    return table
+
+
 def aggregate(
     units: dict[str, dict[str, Any]], results: dict[str, dict[str, Any]],
     failures: dict[str, str], smoke: bool,
@@ -703,6 +733,7 @@ def aggregate(
         r["shake_broken"]
         or (r["controls_ok"] and (r["temp_bad"] or any(r[f"gain_dt{d}_ci_hi"] < -DELTA for d in (1, 2))))
     )
+    r["cells"] = cell_table(units, results, smoke)
     r["planned_cells"] = len(units)
     r["completed_cells"] = len(set(results) & set(units))
     return r
@@ -1257,6 +1288,11 @@ class Periodic:
         self.cons_pairs = np.asarray(bun.constraint_pairs)[cm] if cm.size else np.zeros((0, 2), dtype=np.int64)
         self.cons_lengths = np.asarray(bun.constraint_lengths, dtype=np.float64)[cm] if cm.size else np.zeros(0)
         self.n_dof = N_DOF[system]
+        # Knob values passed to the runner; alpha is the runner's bundle fallback (ensemble_plan).
+        self.settings = {
+            "system": system, "skin_A": self.skin, "cutoff_A": CUTOFF, "grid": [grid] * 3,
+            "pme_order": PME_ORDER, "pme_alpha_per_A": float(getattr(bun, "pme_alpha", BOX_PME_ALPHA)),
+        }  # fmt: skip
         has_cons = len(self.cons_pairs) > 0
         self.wi_b = jnp.asarray(bun.water_indices, dtype=jnp.int32)[None]
         self.wm_b = jnp.asarray(bun.water_mask, dtype=jnp.int32)[None]
@@ -1627,7 +1663,8 @@ def unit_control(unit: dict[str, Any], unit_dir: Path) -> dict[str, Any]:
         with np.load(unit_dir / "ref_s1.npz") as z:
             ref_h, ref_s = (z[f"{a}_dt{unit['dt']:g}_{bits}"] for a in ("H", "S"))
     res = evaluate_controls(out, ref_h, ref_s, BOND_TOL[unit["path"]], system.box, periodic)
-    res["meta"] = _meta(jax, unit, {"flags": resolved_flags(unit["path"]), "max_pairs": system.max_pairs})
+    res["meta"] = _meta(jax, unit, {"flags": resolved_flags(unit["path"]), "max_pairs": system.max_pairs,
+                                  "periodic_settings": getattr(system, "settings", None)})  # fmt: skip
     return res
 
 
@@ -1646,10 +1683,18 @@ def _interpret_reference(
     wi = jnp.asarray(system.waters, dtype=jnp.int32)[None]
     wm = jnp.ones(wi.shape[:2], dtype=jnp.int32)
     roh, rhh, mo, mh = system.entry["water_settle_params"]
+    has_cons = system.cp_b is not None
+    topology: dict[str, Any] = {"atom_mask": system.entry["am_b"][:, :n]}
+    if has_cons:
+        topology.update(
+            constraint_pairs=system.cp_b,
+            constraint_lengths=jnp.asarray(system.bundle.constraint_lengths, dtype=jnp.float64)[None],
+            constraint_mask=system.cm_b,
+        )
     out = settle._pallas_baoab_pre_force_batch(
-        1, (True,) * 10, x, p, jnp.zeros_like(x), mass, jax.random.PRNGKey(0)[None], wi, wm,
+        1, (True,) * (14 if has_cons else 11), x, p, jnp.zeros_like(x), mass, jax.random.PRNGKey(0)[None], wi, wm,
         system.box_b.astype(jnp.float64), jnp.full((1,), dt), jnp.zeros((1,)), gamma, roh, rhh, mo,
-        mh, True, True, True, f64_accumulators=True, water_position_solver=water_position_solver,
+        mh, True, True, True, f64_accumulators=True, water_position_solver=water_position_solver, **topology,
     )  # fmt: skip
     return np.asarray(out[0], dtype=np.float64).reshape(1, n, 3)
 
@@ -1747,6 +1792,7 @@ def unit_traj(unit: dict[str, Any], unit_dir: Path) -> dict[str, Any]:
         "solver_first": solver, "solver_inner": solver, "flags": resolved_flags(unit["path"]),
         "max_pairs": system.max_pairs, "n_pairs_max": int(carry["n_pairs_max"]),
         "compile_s": compile_s, "s_per_step": per_step, "truncated": not ok,
+        "periodic_settings": getattr(system, "settings", None),
     })  # fmt: skip
     empty = np.zeros((0, len(seeds)))
     return {
@@ -1840,6 +1886,8 @@ def unit_s4(unit: dict[str, Any], unit_dir: Path) -> dict[str, Any]:
         )  # fmt: skip
         traj = out[0] if isinstance(out, (list, tuple)) else out
         jax.block_until_ready(traj.positions)
+        if traj.positions.dtype != np.float64:  # float32 rounding would exceed the bond tolerance
+            raise HarnessError(f"S4 positions are {traj.positions.dtype}, need float64")
         return np.asarray(traj.positions[-1], dtype=np.float64)
 
     solvers = {arm: plan.water_position_solver for arm, plan in plans.items()}
@@ -1864,6 +1912,8 @@ def unit_s4(unit: dict[str, Any], unit_dir: Path) -> dict[str, Any]:
         t0 = time.perf_counter()
         try:
             out = run(arm, n)
+        except HarnessError:
+            raise
         except Exception:  # an arm-specific failure is that arm's result (FR-9)
             logger.exception("S4 arm %s failed", arm)
             finite[arm] = False
@@ -1948,6 +1998,9 @@ def provenance(metas: list[dict[str, Any]]) -> dict[str, Any]:
         "ffi_flags": "PROLIX_FFI_NONBONDED unset, PROLIX_FFI_SPME unset, backend=pallas",
         "call_site_solvers": solvers,
         "pair_headroom_min": min(headroom) if headroom else None,
+        "periodic_settings": sorted(
+            {json.dumps(m["periodic_settings"], sort_keys=True) for m in compiled if m.get("periodic_settings")}
+        ),
     }  # fmt: skip
 
 
@@ -2001,6 +2054,14 @@ def smoke_report(unit_dir: Path, names: list[str], units: dict[str, dict[str, An
             flags = {k: bool(res[k]) for k in ("active_s", "active_h", "misroute_tripped", "loop_ok")}
             if not all(flags.values()):
                 bad.append(f"{name}: {flags}")
+        if unit["kind"] == "s4_speed":
+            for arm in ("h", "s"):
+                if not (bool(res[f"finite_{arm}"]) and float(res[f"bond_{arm}"]) <= BOND_TOL["hybrid"]):
+                    bad.append(f"{name}: arm {arm} misses FR-8 (bond {float(res[f'bond_{arm}']):.2e})")
+        if unit["kind"] == "s4_route":
+            d_sh, d_hh = float(res["dist_s_h"]), float(res["dist_h_h"])
+            if not (bool(res["finite"]) and d_sh > 10 * d_hh and d_sh > ROUTE_MIN_A):
+                bad.append(f"{name}: routing check S-H {d_sh:.2e}, H-H {d_hh:.2e}")
         if unit["kind"] == "s0_test" and (int(res["failed"]) or (unit["test"] == GPU_TEST and int(res["skipped"]))):
             bad.append(f"{name}: failed or skipped")
         meta = json.loads(str(res["meta"]))

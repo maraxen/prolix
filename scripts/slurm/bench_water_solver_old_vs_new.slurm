@@ -1,7 +1,7 @@
 #!/bin/bash
 #SBATCH --job-name=water_solver
 #SBATCH --partition=pi_so3
-#SBATCH --gres=gpu:1
+#SBATCH --gres=gpu:h200:1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=64G
 #SBATCH --time=12:00:00
@@ -12,7 +12,7 @@
 # Spec: .praxia/docs/specs/261223_water-solver-old-vs-new-prereg.md
 #
 # One job per group; every job reads and extends the same unit directory, so a resubmission
-# resumes. All jobs must land on one GPU model (pin --constraint / --gres if the partition mixes).
+# resumes. The GPU model is pinned (spec D5). To use another, pass the same --gres to every job.
 #
 #   JOB=smoke|s0|s12|s3a|s3bcd|aggregate
 #   CAMPAIGN=<bth campaign id>          required except for JOB=smoke
