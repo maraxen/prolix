@@ -1,0 +1,103 @@
+[experiment]
+hypothesis = "On DHFR (hybrid path, NVE at 1 and 2 fs) water_position_solver=reference_shake reduces the absolute energy drift of horn by more than 0.005 kcal/(mol ns dof) and leaves drift within +/-0.005, without gross temperature, constraint or speed regressions. Spec .praxia/docs/specs/261223_water-solver-old-vs-new-prereg.md (r2); thresholds approved as D-13. Registered predictions, gating nothing: S1 f64int 1 fs horn drift near -0.099 with reference_shake inside +/-0.001 (run 2703b563); DHFR horn minus reference_shake at 1 fs near -0.087 (result field water_share_explained)."
+stage_name = "water-solver-old-vs-new"
+novel = true
+
+# Conditions are mutually exclusive; bench_water_solver_old_vs_new.py --self-test evaluates them on
+# synthetic cells and checks them against the harness verdict. Missing numbers are -9999; every
+# outcome that compares a number also requires controls_ok, which is false when one is missing.
+
+[outcomes.unsafe]
+condition = "smoke = false AND (shake_broken = true OR (controls_ok = true AND (temp_bad = true OR gain_dt1_ci_hi < -0.005 OR gain_dt2_ci_hi < -0.005)))"
+decision = "Keep horn; fix or retire the reference_shake option."
+reasoning = "reference_shake failed where horn passed the same cell, or a valid run shows gross temperature harm or a larger absolute drift."
+is_residual = false
+
+[outcomes.adopt_candidate]
+condition = "smoke = false AND unsafe = false AND controls_ok = true AND secondary_ok = true AND temp_ok = true AND gain_dt1_ci_lo > 0.005 AND gain_dt2_ci_lo > 0.005 AND shake_dt1_ci_lo >= -0.005 AND shake_dt1_ci_hi <= 0.005 AND shake_dt2_ci_lo >= -0.005 AND shake_dt2_ci_hi <= 0.005 AND speed_ratio_hi <= 1.05"
+decision = "Recommend reference_shake as default for the tested scope (orthorhombic or open, single replica, NVE/NVT, mixed for drift). Untested: multi-replica and ragged batching, triclinic, NPT, single-precision drift and the spec Non-goals paths."
+reasoning = "Drift improves and is small at both timesteps, side stages pass and the slowdown is within 5%."
+is_residual = false
+
+[outcomes.improves_too_slow]
+condition = "smoke = false AND unsafe = false AND controls_ok = true AND secondary_ok = true AND temp_ok = true AND gain_dt1_ci_lo > 0.005 AND gain_dt2_ci_lo > 0.005 AND shake_dt1_ci_lo >= -0.005 AND shake_dt1_ci_hi <= 0.005 AND shake_dt2_ci_lo >= -0.005 AND shake_dt2_ci_hi <= 0.005 AND speed_ratio_hi > 1.05"
+decision = "Owner trades accuracy against speed."
+reasoning = "As adopt_candidate, but the upper bound of the speed ratio exceeds 1.05."
+is_residual = false
+
+[outcomes.improves_floor_remains]
+condition = "smoke = false AND unsafe = false AND controls_ok = true AND temp_ok = true AND gain_dt1_ci_lo > 0.005 AND gain_dt2_ci_lo > 0.005 AND (shake_dt1_ci_lo > 0.005 OR shake_dt1_ci_hi < -0.005 OR shake_dt2_ci_lo > 0.005 OR shake_dt2_ci_hi < -0.005)"
+decision = "Report how much drift disappeared. Owner decides; open a task for the remainder."
+reasoning = "The gain exceeds the minimum at both timesteps but the remaining reference_shake drift lies wholly outside the band."
+is_residual = false
+
+[outcomes.equivalent]
+condition = "smoke = false AND unsafe = false AND controls_ok = true AND temp_ok = true AND gain_dt1_ci_lo >= -0.005 AND gain_dt1_ci_hi <= 0.005 AND gain_dt2_ci_lo >= -0.005 AND gain_dt2_ci_hi <= 0.005"
+decision = "Keep horn; the swap does not change DHFR drift."
+reasoning = "The gain interval lies inside the band at both timesteps."
+is_residual = false
+
+[outcomes.inconclusive_or_invalid]
+condition = "TRUE"
+decision = "No verdict. Read the flags, failed units and intervals. Any rerun needs a new registration."
+reasoning = "Includes a smoke run, an incomplete or invalid run, a failed side stage and an improvement whose residual interval straddles a band edge."
+is_residual = true
+
+[result_schema]
+schema_version = "str"
+verdict = "str"
+smoke = "bool"
+unsafe = "bool"
+shake_broken = "bool"
+shake_broken_cells = "list"
+controls_ok = "bool"
+secondary_ok = "bool"
+s0_tests_ok = "bool"
+temp_ok = "bool"
+temp_bad = "bool"
+active_checks_ok = "bool"
+misroute_tripped = "bool"
+damping_controls_ok = "bool"
+horn_constraints_ok = "bool"
+s1p_routing_ok = "bool"
+routing_check_ok = "bool"
+planned_cells = "int"
+completed_cells = "int"
+drift_H_dt1_mean = "float"
+drift_H_dt2_mean = "float"
+drift_S_dt1_mean = "float"
+drift_S_dt2_mean = "float"
+gain_dt1_mean = "float"
+gain_dt1_ci_lo = "float"
+gain_dt1_ci_hi = "float"
+gain_dt2_mean = "float"
+gain_dt2_ci_lo = "float"
+gain_dt2_ci_hi = "float"
+shake_dt1_ci_lo = "float"
+shake_dt1_ci_hi = "float"
+shake_dt2_ci_lo = "float"
+shake_dt2_ci_hi = "float"
+nonlinear_drift = "bool"
+water_share_explained = "float"
+speed_ratio = "float"
+speed_ratio_hi = "float"
+plan_water_position_solver = "str"
+n_seeds_dhfr = "int"
+pilot_sd = "float"
+underpowered_by_pilot = "bool"
+backend = "str"
+interpret = "bool"
+tile_pairs_saturated = "bool"
+pair_headroom_min = "int"
+git_sha = "str"
+git_dirty = "bool"
+gpu_model = "str"
+jax_version = "str"
+prolix_env = "str"
+precision_flags = "str"
+ffi_flags = "str"
+call_site_solvers = "list"
+failed_units = "list"
+n_failed_units = "int"
+reused_units = "list"
+stale_units = "list"
