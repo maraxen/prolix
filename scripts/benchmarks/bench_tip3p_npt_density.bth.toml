@@ -22,11 +22,14 @@ novel = true
 #   Validity gates (else residual): not a smoke run; >= 6 builds and no failed unit; synthetic
 #   positive and negative controls pass; settings read back from both engines match; OpenMM ran on
 #   CUDA; |PE(OpenMM) - PE(Prolix)| on the Prolix final configuration <= 0.1 kJ/mol per water;
-#   each engine's mean kinetic temperature within 3 K of 300 K (density shifts with temperature);
+#   each engine's mean kinetic temperature within 10 K of 300 K (gross-failure gate only: Prolix
+#   reports on-step velocities and OpenMM its LangevinMiddle velocities, so a few K offset at
+#   dt 2 fs is expected and unmeasured; a thermostat error that shifts density shows as different);
 #   every production series at least 20 g frames long.
 #
 # Known differences between engines that this run cannot remove: PME spline order (Prolix 4, OpenMM
-# 5), BAOAB against LangevinMiddle, minimiser, and the Monte Carlo proposal (Prolix dV proportional
+# 5), BAOAB against LangevinMiddle, kinetic-temperature estimator, water-constraint algorithm and
+# tolerance, minimiser, and the Monte Carlo proposal (Prolix dV proportional
 # to V with N in the acceptance, about 1.5 bar or 1e-4 g/cm3, well inside the margin).
 #
 # Context: docs/benchmarks/261111_l40s_pallas_v35_physics_validation.json reports Prolix below

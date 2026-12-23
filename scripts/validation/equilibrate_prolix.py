@@ -524,6 +524,10 @@ def prolix_settings(sim: Any, protocol: Protocol) -> dict[str, Any]:
         "temperature_k": float(
             ctx._integrator.getTemperature().value_in_unit(unit.kelvin)
         ),
+        "dt_fs": float(ctx._integrator.getStepSize().value_in_unit(unit.femtoseconds)),
+        "friction_ps": float(
+            ctx._integrator.getFriction().value_in_unit(unit.picosecond**-1)
+        ),
         "barostat_pressure_bar": baro.get("pressure_bar"),
         "barostat_temperature_k": baro.get("temperature_k"),
         "barostat_frequency": baro.get("frequency"),
