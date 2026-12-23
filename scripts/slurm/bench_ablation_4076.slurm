@@ -13,7 +13,7 @@
 #SBATCH --job-name=ablation-4076
 #SBATCH --partition=mit_preemptable
 #SBATCH --requeue
-#SBATCH --nice=5000
+#SBATCH --nice=10000
 #SBATCH --gres=gpu:l40s:1
 #SBATCH --time=05:00:00
 #SBATCH --ntasks=1
