@@ -1,0 +1,713 @@
+"""JAX/Prolix side of the Tier D harness: system builders, activation probe, the 8 regimes.
+
+Imported only inside a regime worker process (``validate_tier_d_ood.py --worker``). Every regime uses
+``ProlixContext`` with ``precision="mixed"`` and engine selection left on ``auto``.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import subprocess
+import sys
+import traceback
+import warnings
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+for _p in (str(ROOT / "src"), str(HERE), str(ROOT / "scripts" / "benchmarks")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import equilibrate_prolix as eq  # noqa: E402
+import jax  # noqa: E402
+
+jax.config.update("jax_enable_x64", True)
+
+import openmm as mm  # noqa: E402
+from openmm import app, unit  # noqa: E402
+
+from prolix.openmm import ProlixContext, ProlixOpenMMConfig  # noqa: E402
+from prolix.physics import pallas_tile_pairs  # noqa: E402
+from prolix.physics.pallas_bonded import _triton_gpu_available  # noqa: E402
+
+logger = logging.getLogger("tier_d_ood.regimes")
+
+KJ = unit.kilojoules_per_mole
+FORCE = unit.kilojoules_per_mole / unit.nanometer
+KCAL_TO_KJ = 4.184
+R_KJ = 0.0083144626  # kJ/(mol K)
+TEMPERATURE_K = 300.0
+BAR_PER_KJ_MOL_NM3 = 16.6054
+
+
+def check(
+    name: str,
+    value: Any,
+    kind: str,
+    op: str = "<",
+    threshold: float | None = None,
+    path: str | None = None,
+) -> dict[str, Any]:
+    """One measured quantity. ``threshold=None`` means spec 3.4 gives none (pass stays null)."""
+    if isinstance(value, (np.floating, np.integer, np.bool_)):
+        value = value.item()
+    non_finite = isinstance(value, float) and not np.isfinite(value)
+    return {
+        "name": name, "kind": kind, "value": value, "op": op, "threshold": threshold,
+        "path": path, "non_finite": non_finite,
+    }  # fmt: skip
+
+
+# ----------------------------------------------------------------------------
+# Activation probe
+# ----------------------------------------------------------------------------
+class Probe:
+    """Counts what actually runs. Configuration is recorded but never taken as evidence."""
+
+    def __init__(self) -> None:
+        self.calls = {"jit_step": 0, "jit_energy_and_forces": 0, "jit_unpermute_forces": 0}
+        self.ffi_calls = 0
+        self.messages: list[str] = []
+        self._ctx: Any = None
+
+    def attach(self, ctx: Any) -> Any:
+        self._ctx = ctx
+        original = ctx._ensure_morton_runner
+
+        def counted(key: str, fn: Any) -> Any:
+            def inner(*args: Any, **kwargs: Any) -> Any:
+                out = fn(*args, **kwargs)
+                self.calls[key] += 1  # after the call: a raise is not an execution
+                return out
+
+            return inner
+
+        def ensure(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            runner = original(*args, **kwargs)
+            return {**runner, **{k: counted(k, runner[k]) for k in self.calls}}
+
+        ctx._ensure_morton_runner = ensure
+        ffi = pallas_tile_pairs.ffi_nonbonded_tile_pairs_fwd
+
+        def ffi_counted(*args: Any, **kwargs: Any) -> Any:
+            self.ffi_calls += 1  # trace-time count: the FFI kernel is in the compiled program
+            return ffi(*args, **kwargs)
+
+        pallas_tile_pairs.ffi_nonbonded_tile_pairs_fwd = ffi_counted
+        return ctx
+
+    def observations(self) -> dict[str, Any]:
+        ctx = self._ctx
+        interpret = bool(
+            ctx._pallas_interpret
+            or not _triton_gpu_available()
+            or jax.default_backend() == "cpu"
+        )
+        ran_fast = self.calls["jit_step"] > 0
+        if ran_fast:
+            engine = "morton_tile_pairs"
+            backend = "pallas_interpret" if interpret else ("cuda_ffi" if self.ffi_calls else "pallas")
+        else:
+            engine = f"host:{ctx._nonbonded_engine}"
+            backend = "host_pallas" if ctx._use_pallas else "host_jax"
+        declared = next(
+            (m for m in self.messages if "fallback" in m.lower() or "falling back" in m.lower()),
+            None,
+        )
+        return {
+            "n_jit_step_calls": self.calls["jit_step"],
+            "n_jit_eval_calls": self.calls["jit_energy_and_forces"],
+            "jax_backend": jax.default_backend(),
+            "interpret": interpret,
+            "configured_engine": ctx._nonbonded_engine,
+            "engine_selected": engine,
+            "backend_selected": backend,
+            "declared_reason": declared,
+            "front_end": "ProlixContext",
+            "n_atoms": ctx._n_particles,
+        }
+
+
+class _Collect(logging.Handler):
+    def __init__(self, sink: list[str]) -> None:
+        super().__init__(logging.WARNING)
+        self.sink = sink
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.sink.append(record.getMessage())
+
+
+class _CompileCounter(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(logging.DEBUG)
+        self.n = 0
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.getMessage().startswith("Compiling "):
+            self.n += 1
+
+
+# ----------------------------------------------------------------------------
+# Contexts and the OpenMM reference
+# ----------------------------------------------------------------------------
+def integrator() -> mm.LangevinMiddleIntegrator:
+    integ = mm.LangevinMiddleIntegrator(
+        TEMPERATURE_K * unit.kelvin, 1.0 / unit.picosecond, 0.002 * unit.picoseconds
+    )
+    integ.setRandomNumberSeed(20261222)
+    return integ
+
+
+def make_context(system: mm.System, pos_nm: np.ndarray, **config: Any) -> Any:
+    cfg = ProlixOpenMMConfig(**{"precision": "mixed", "virtual_site_mode": "auto", **config})
+    ctx = ProlixContext(system, integrator(), config=cfg)
+    ctx.setPositions(pos_nm * unit.nanometer)
+    return ctx
+
+
+def state_arrays(ctx: Any, groups: set[int] | None = None) -> tuple[float, np.ndarray]:
+    kwargs: dict[str, Any] = {} if groups is None else {"groups": groups}
+    st = ctx.getState(getEnergy=True, getForces=True, **kwargs)
+    energy = float(st.getPotentialEnergy().value_in_unit(KJ))
+    return energy, np.asarray(st.getForces(asNumpy=True).value_in_unit(FORCE), dtype=np.float64)
+
+
+class Reference:
+    """OpenMM in its own interpreter (CUDA double; Reference platform under --cpu-smoke)."""
+
+    def __init__(self, work: Path, args: Any, system: mm.System) -> None:
+        self.work, self.args, self.n = work, args, 0
+        work.mkdir(parents=True, exist_ok=True)
+        self.xml = work / f"system_{id(system)}.xml"
+        self.xml.write_text(mm.XmlSerializer.serialize(system))
+        self.provenance: dict[str, Any] = {}
+        # Force parity is over particles with mass: the engines report virtual-site forces differently.
+        self.massive = np.array(
+            [system.getParticleMass(i).value_in_unit(unit.dalton) > 0.0
+             for i in range(system.getNumParticles())]
+        )  # fmt: skip
+
+    def run(self, op: str, states: list[dict[str, Any]], **extra: Any) -> dict[str, np.ndarray]:
+        self.n += 1
+        stem = self.work / f"ref_{id(self)}_{self.n}"
+        arrays: dict[str, Any] = {}
+        params: dict[str, dict[str, float]] = {}
+        groups: dict[str, list[int]] = {}
+        for i, s in enumerate(states):
+            arrays[f"pos_{i}"] = s["pos"]
+            if s.get("box") is not None:
+                arrays[f"box_{i}"] = s["box"]
+            if s.get("params"):
+                params[str(i)] = s["params"]
+            if s.get("groups") is not None:
+                groups[str(i)] = sorted(s["groups"])
+        eq.write_npz_atomic(stem.with_suffix(".in.npz"), **arrays)
+        request = {
+            "op": op, "system_xml": str(self.xml), "states": str(stem.with_suffix(".in.npz")),
+            "n_states": len(states), "params": params, "groups": groups,
+            "out": str(stem.with_suffix(".out.npz")), "cpu_smoke": self.args.cpu_smoke, **extra,
+        }  # fmt: skip
+        req_path = stem.with_suffix(".json")
+        req_path.write_text(json.dumps(request))
+        script = HERE / "validate_tier_d_ood.py"
+        subprocess.run(
+            [self.args.openmm_python, str(script), "--openmm-worker", str(req_path)], check=True
+        )
+        self.provenance = json.loads(Path(request["out"] + ".prov.json").read_text())
+        with np.load(request["out"]) as z:
+            return {k: z[k] for k in z.files}
+
+
+def parity_checks(
+    ctx: Any,
+    ref: Reference,
+    pos_nm: np.ndarray,
+    probe: Probe,
+    *,
+    threshold: float | None,
+    label: str = "",
+    params: dict[str, float] | None = None,
+) -> list[dict[str, Any]]:
+    """Step-0 relative energy and relative-L2 force error against the reference."""
+    before = probe.calls["jit_energy_and_forces"]
+    e, f = state_arrays(ctx)
+    path = "fast" if probe.calls["jit_energy_and_forces"] > before else "host"
+    out = ref.run("eval", [{"pos": pos_nm, "params": params}])
+    de = abs(e - float(out["e_0"])) / max(abs(float(out["e_0"])), 1.0)
+    m = ref.massive
+    df = float(np.linalg.norm(f[m] - out["f_0"][m]) / max(np.linalg.norm(out["f_0"][m]), 1e-12))
+    return [
+        check(f"{label}energy_rel_err", de, "step0", threshold=threshold, path=path),
+        check(f"{label}force_rel_l2", df, "step0", threshold=threshold, path=path),
+    ]
+
+
+def finite_after_stepping(ctx: Any, name: str) -> dict[str, Any]:
+    st = ctx.getState(getPositions=True, getVelocities=True)
+    pos = np.asarray(st.getPositions(asNumpy=True).value_in_unit(unit.nanometer))
+    vel = np.asarray(st.getVelocities(asNumpy=True).value_in_unit(unit.nanometer / unit.picosecond))
+    ok = bool(np.all(np.isfinite(pos)) and np.all(np.isfinite(vel)))
+    return check(name, ok, "continuity", op="==", threshold=True)
+
+
+# ----------------------------------------------------------------------------
+# System builders
+# ----------------------------------------------------------------------------
+def _nonbonded(system: mm.System) -> mm.NonbondedForce:
+    return next(f for f in system.getForces() if isinstance(f, mm.NonbondedForce))
+
+
+def _pin_pme(system: mm.System, box_nm: np.ndarray) -> None:
+    """Same explicit PME parameters on both engines (grid spacing <= 0.1 nm, 5-smooth)."""
+
+    def smooth(n: int) -> int:
+        while True:
+            m = n
+            for p in (2, 3, 5):
+                while m % p == 0:
+                    m //= p
+            if m == 1:
+                return n
+            n += 1
+
+    dims = [smooth(int(np.ceil(box_nm[i, i] / 0.1))) for i in range(3)]
+    _nonbonded(system).setPMEParameters(3.4, *dims)
+    _nonbonded(system).setUseDispersionCorrection(True)
+
+
+def _finish(modeller: app.Modeller, ff: app.ForceField) -> tuple[mm.System, app.Topology, np.ndarray]:
+    system = ff.createSystem(
+        modeller.topology,
+        nonbondedMethod=app.PME,
+        nonbondedCutoff=0.9 * unit.nanometer,
+        constraints=app.HBonds,
+        rigidWater=True,
+        removeCMMotion=True,
+    )
+    box = np.array(
+        [v.value_in_unit(unit.nanometer) for v in modeller.topology.getPeriodicBoxVectors()]
+    )
+    system.setDefaultPeriodicBoxVectors(*[mm.Vec3(*row) for row in box])
+    _pin_pme(system, box)
+    pos = np.array(modeller.positions.value_in_unit(unit.nanometer), dtype=np.float64)
+    return system, modeller.topology, pos
+
+
+def water_system(
+    edge_nm: float, model: str = "tip3p", shape: str = "cubic"
+) -> tuple[mm.System, app.Topology, np.ndarray]:
+    xml = {"tip3p": "amber14/tip3p.xml", "tip4pew": "amber14/tip4pew.xml"}[model]
+    ff = app.ForceField(xml)
+    modeller = app.Modeller(app.Topology(), unit.Quantity([], unit.nanometer))
+    if shape == "cubic":
+        modeller.addSolvent(ff, model=model, boxSize=mm.Vec3(edge_nm, edge_nm, edge_nm) * unit.nanometer)
+    else:  # rhombic dodecahedron, OpenMM reduced lower-triangular form
+        d = edge_nm
+        vectors = (
+            mm.Vec3(d, 0, 0),
+            mm.Vec3(0, d, 0),
+            mm.Vec3(d / 2, d / 2, d * np.sqrt(2) / 2),
+        )
+        modeller.addSolvent(ff, model=model, boxVectors=tuple(v * unit.nanometer for v in vectors))
+    return _finish(modeller, ff)
+
+
+def cmap_system() -> tuple[mm.System, np.ndarray]:
+    """Solvated chignolin (1UAO) in CHARMM36, which carries CMAP backbone terms."""
+    ff = app.ForceField("charmm36.xml", "charmm36/water.xml")
+    pdb = app.PDBFile(str(ROOT / "data" / "pdb" / "1UAO.pdb"))
+    modeller = app.Modeller(pdb.topology, pdb.positions)
+    modeller.deleteWater()
+    modeller.addHydrogens(ff)
+    modeller.addSolvent(ff, padding=1.0 * unit.nanometer)
+    system, _, pos = _finish(modeller, ff)
+    return system, pos
+
+
+def minimized(work: Path, args: Any, system: mm.System, pos: np.ndarray) -> np.ndarray:
+    iterations = 20 if args.cpu_smoke else 200
+    return Reference(work, args, system).run("minimize", [{"pos": pos}], iterations=iterations)["pos_0"]
+
+
+# ----------------------------------------------------------------------------
+# Regimes. Each returns (probe, checks, extra observations).
+# ----------------------------------------------------------------------------
+def _pressure_fd(
+    ctx: Any, ref: Reference, system: mm.System, topology_molecules: list[list[int]]
+) -> dict[str, float]:
+    """Virial pressure term -dE/dV by central difference, scaling molecular centres, in bar."""
+    st = ctx.getState(getPositions=True)
+    pos = np.asarray(st.getPositions(asNumpy=True).value_in_unit(unit.nanometer), dtype=np.float64)
+    box = np.asarray(st.getPeriodicBoxVectors(asNumpy=True).value_in_unit(unit.nanometer))
+    volume = float(np.linalg.det(box))
+    delta = 1e-3
+    states = []
+    for sign in (+1.0, -1.0):
+        s = (1.0 + sign * delta) ** (1.0 / 3.0)
+        new = pos.copy()
+        for mol in topology_molecules:
+            com = pos[mol].mean(axis=0)
+            new[mol] += (s - 1.0) * com
+        states.append({"pos": new, "box": box * s})
+    energies = []
+    for state in states:
+        ctx.setPeriodicBoxVectors(*[mm.Vec3(*row) for row in state["box"]])
+        ctx.setPositions(state["pos"] * unit.nanometer)
+        energies.append(state_arrays(ctx)[0])
+    ctx.setPeriodicBoxVectors(*[mm.Vec3(*row) for row in box])
+    ctx.setPositions(pos * unit.nanometer)
+    out = ref.run("eval", states)
+    dv = 2.0 * delta * volume
+    kinetic = len(topology_molecules) * R_KJ * TEMPERATURE_K / volume
+    virial_p = -(energies[0] - energies[1]) / dv
+    virial_o = -(float(out["e_0"]) - float(out["e_1"])) / dv
+    return {
+        "prolix_bar": (kinetic + virial_p) * BAR_PER_KJ_MOL_NM3,
+        "openmm_bar": (kinetic + virial_o) * BAR_PER_KJ_MOL_NM3,
+    }
+
+
+def regime_npt(work: Path, args: Any) -> tuple[Probe, list, dict]:
+    stand_in = args.cpu_smoke
+    if stand_in:
+        system, _, pos = water_system(2.2)
+    else:  # DHFR 23,558 atoms, tracked system XML and coordinates
+        system = mm.XmlSerializer.deserialize(
+            (ROOT / "data" / "pdb" / "dhfr_jac_benchmark_system.xml").read_text()
+        )
+        pdb = app.PDBFile(str(ROOT / "data" / "pdb" / "dhfr_jac_benchmark.pdb"))
+        pos = np.array(pdb.positions.value_in_unit(unit.nanometer), dtype=np.float64)
+        box = np.array([v.value_in_unit(unit.nanometer) for v in system.getDefaultPeriodicBoxVectors()])
+        _pin_pme(system, box)
+    pos = minimized(work, args, system, pos)
+    barostat = mm.MonteCarloBarostat(1.0 * unit.atmosphere, TEMPERATURE_K * unit.kelvin, 25)
+    barostat.setRandomNumberSeed(7)
+    system.addForce(barostat)
+    ref = Reference(work, args, system)
+    probe = Probe()
+    ctx = probe.attach(make_context(system, pos))
+    ctx.setVelocitiesToTemperature(TEMPERATURE_K * unit.kelvin, 42)
+    checks = parity_checks(ctx, ref, pos, probe, threshold=None)
+    molecules = [list(m) for m in mm.Context(system, mm.VerletIntegrator(0.001),
+                 mm.Platform.getPlatformByName("Reference")).getMolecules()]  # fmt: skip
+    p0 = _pressure_fd(ctx, ref, system, molecules)
+    checks.append(check("virial_pressure_abs_diff_bar", abs(p0["prolix_bar"] - p0["openmm_bar"]), "step0"))
+    total_mass = sum(
+        system.getParticleMass(i).value_in_unit(unit.dalton) for i in range(system.getNumParticles())
+    )
+    n_steps, n_blocks = (20, 2) if args.cpu_smoke else (500, 5)
+    pressures, densities = [], []
+    for _ in range(n_blocks):
+        ctx.step(n_steps // n_blocks)
+        pressures.append(_pressure_fd(ctx, ref, system, molecules)["prolix_bar"])
+        box = np.asarray(ctx.getState().getPeriodicBoxVectors(asNumpy=True).value_in_unit(unit.nanometer))
+        densities.append(total_mass * 1.66053906660e-3 / float(np.linalg.det(box)))  # g/cm3
+    for name, series in (("mean_pressure_bar", pressures), ("mean_density_g_cm3", densities)):
+        mean = float(np.mean(series))
+        checks.append(check(f"{name}_finite", bool(np.isfinite(mean)), "continuity", "==", True))
+    checks.append(finite_after_stepping(ctx, "finite_state_after_steps"))
+    metrics = {
+        "step0_pressure": p0, "mean_pressure_bar": float(np.mean(pressures)),
+        "pressure_samples_bar": pressures, "density_samples_g_cm3": densities, "n_steps": n_steps,
+    }  # fmt: skip
+    system_name = "water_2.2nm_stand_in_for_DHFR" if stand_in else "DHFR_23558"
+    return probe, checks, {"metrics": metrics, "system": system_name, "system_is_stand_in": stand_in}
+
+
+def regime_triclinic(work: Path, args: Any) -> tuple[Probe, list, dict]:
+    edge = 2.8 if args.cpu_smoke else 4.0
+    system, _, pos = water_system(edge, shape="dodecahedron")
+    pos = minimized(work, args, system, pos)
+    ref = Reference(work, args, system)
+    probe = Probe()
+    ctx = probe.attach(make_context(system, pos))
+    ctx.setVelocitiesToTemperature(TEMPERATURE_K * unit.kelvin, 42)
+    checks = parity_checks(ctx, ref, pos, probe, threshold=1e-4)
+    ctx.step(5 if args.cpu_smoke else 100)
+    checks.append(finite_after_stepping(ctx, "finite_state_after_steps"))
+    return probe, checks, {"system": f"tip3p_rhombic_dodecahedron_{edge}nm"}
+
+
+def regime_tip4pew(work: Path, args: Any) -> tuple[Probe, list, dict]:
+    edge = 2.0 if args.cpu_smoke else 3.0
+    system, _, pos = water_system(edge, model="tip4pew")
+    pos = minimized(work, args, system, pos)
+    n_massless = sum(
+        system.getParticleMass(i).value_in_unit(unit.dalton) == 0.0
+        for i in range(system.getNumParticles())
+    )
+    if n_massless == 0:
+        raise RuntimeError("TIP4P-Ew system has no massless M sites")
+    ref = Reference(work, args, system)
+    probe = Probe()
+    ctx = probe.attach(make_context(system, pos))
+    ctx.setVelocitiesToTemperature(TEMPERATURE_K * unit.kelvin, 42)
+    checks = parity_checks(ctx, ref, pos, probe, threshold=None)
+    n_steps = 20 if args.cpu_smoke else 1000
+    ctx.step(n_steps)
+    st = ctx.getState(getEnergy=True, getVelocities=True)
+    vel = np.asarray(st.getVelocities(asNumpy=True).value_in_unit(unit.nanometer / unit.picosecond))
+    n_nan = int(np.sum(~np.isfinite(vel)))
+    checks.append(check("nan_velocity_components_with_com_removal", n_nan, "regime", "==", 0))
+    checks.append(finite_after_stepping(ctx, "finite_state_after_steps"))
+    md = ref.run("md", [{"pos": pos}], steps=n_steps)
+    pe = float(st.getPotentialEnergy().value_in_unit(KJ))
+    checks.append(check("final_pe_rel_diff_vs_openmm", abs(pe - float(md["pe"])) / abs(float(md["pe"])),
+                        "continuity"))  # fmt: skip
+    # Spec 3.4 also asks for @jax.custom_vjp parity; this harness does not measure it.
+    checks.append(check("custom_vjp_grad_rel_err", None, "regime"))
+    metrics = {"n_massless": n_massless, "n_steps": n_steps, "pe_kj": pe,
+               "openmm_pe_kj": float(md["pe"]), "openmm_ke_kj": float(md["ke"])}  # fmt: skip
+    return probe, checks, {"system": f"tip4pew_{edge}nm", "metrics": metrics}
+
+
+def regime_cmap(work: Path, args: Any) -> tuple[Probe, list, dict]:
+    system, pos = cmap_system()
+    cmaps = [f for f in system.getForces() if isinstance(f, mm.CMAPTorsionForce)]
+    if not cmaps or cmaps[0].getNumTorsions() == 0:
+        raise RuntimeError("CHARMM36 system has no CMAP torsions")
+    pos = minimized(work, args, system, pos)
+    for f in cmaps:
+        f.setForceGroup(1)
+    ref = Reference(work, args, system)
+    probe = Probe()
+    ctx = probe.attach(make_context(system, pos))
+    ctx.setVelocitiesToTemperature(TEMPERATURE_K * unit.kelvin, 42)
+    checks = parity_checks(ctx, ref, pos, probe, threshold=None)
+    e_cmap = state_arrays(ctx, {1})[0]
+    e_ref = float(ref.run("eval", [{"pos": pos, "groups": {1}}])["e_0"])
+    # A per-group query leaves the fused runner, so this does not exercise pallas_cmap_torsions.
+    checks.append(check("delta_e_cmap_kcal_mol_group_query", abs(e_cmap - e_ref) / KCAL_TO_KJ,
+                        "step0", threshold=1e-4, path="host"))  # fmt: skip
+    ctx.step(5 if args.cpu_smoke else 100)
+    checks.append(finite_after_stepping(ctx, "finite_state_after_steps"))
+    metrics = {"n_cmap_torsions": cmaps[0].getNumTorsions(), "e_cmap_prolix_kj": e_cmap,
+               "e_cmap_openmm_kj": e_ref}  # fmt: skip
+    return probe, checks, {"system": "1UAO_charmm36_solvated", "metrics": metrics}
+
+
+def regime_restraints(work: Path, args: Any) -> tuple[Probe, list, dict]:
+    edge = 2.0 if args.cpu_smoke else 3.0
+    system, _, pos = water_system(edge)
+    pos = minimized(work, args, system, pos)
+    k = 10.0 * KCAL_TO_KJ * 100.0  # 10 kcal/(mol A^2) in kJ/(mol nm^2)
+    harmonic = mm.CustomExternalForce("0.5*k*periodicdistance(x, y, z, x0, y0, z0)^2")
+    flat = mm.CustomExternalForce("0.5*k*max(0, periodicdistance(x, y, z, x0, y0, z0) - r0)^2")
+    for force, group, atoms in ((harmonic, 1, range(0, 30, 3)), (flat, 2, range(30, 60, 3))):
+        force.addGlobalParameter("k", k)
+        for name in ("x0", "y0", "z0"):
+            force.addPerParticleParameter(name)
+        if force is flat:
+            force.addGlobalParameter("r0", 0.02)
+        for i in atoms:
+            force.addParticle(i, list(pos[i] + np.array([0.05, 0.0, 0.0])))
+        force.setForceGroup(group)
+        system.addForce(force)
+    ref = Reference(work, args, system)
+    probe = Probe()
+    ctx = probe.attach(make_context(system, pos))
+    ctx.setVelocitiesToTemperature(TEMPERATURE_K * unit.kelvin, 42)
+    checks = parity_checks(ctx, ref, pos, probe, threshold=None)
+    for label, group in (("harmonic", 1), ("flat_bottom", 2)):
+        e, f = state_arrays(ctx, {group})
+        out = ref.run("eval", [{"pos": pos, "groups": {group}}])
+        de = abs(e - float(out["e_0"])) / abs(float(out["e_0"]))
+        df = float(np.linalg.norm(f - out["f_0"]) / np.linalg.norm(out["f_0"]))
+        checks.append(check(f"{label}_energy_rel_err_group_query", de, "step0", threshold=1e-6, path="host"))
+        checks.append(check(f"{label}_force_rel_l2_group_query", df, "step0", threshold=1e-6, path="host"))
+    ctx.step(5 if args.cpu_smoke else 100)
+    checks.append(finite_after_stepping(ctx, "finite_state_after_steps"))
+    return probe, checks, {"system": f"tip3p_{edge}nm_restrained"}
+
+
+def regime_large_box(work: Path, args: Any) -> tuple[Probe | None, list, dict]:
+    if args.cpu_smoke:
+        return None, [], {"skipped": "a > 113 A box (~180k atoms) is not run under --cpu-smoke"}
+    system, _, pos = water_system(12.2)
+    pos = minimized(work, args, system, pos)
+    ref = Reference(work, args, system)
+    probe = Probe()
+    ctx = probe.attach(make_context(system, pos))
+    ctx.setVelocitiesToTemperature(TEMPERATURE_K * unit.kelvin, 42)
+    checks = parity_checks(ctx, ref, pos, probe, threshold=1e-4)
+    ctx.step(100)
+    checks.append(finite_after_stepping(ctx, "finite_state_after_steps"))
+    state = ctx._morton_tp_state
+    n_pairs = max_pairs = None
+    if probe.calls["jit_step"] and state is not None:
+        n_pairs, max_pairs = int(np.max(np.asarray(state.n_valid_pairs))), int(state.max_pairs)
+    headroom = None if n_pairs is None else n_pairs < max_pairs
+    checks.append(check("tile_pair_capacity_not_reached", headroom, "regime", "==", True))
+    metrics = {"n_valid_tile_pairs": n_pairs, "max_tile_pairs": max_pairs, "edge_nm": 12.2}
+    return probe, checks, {"system": "tip3p_12.2nm", "metrics": metrics}
+
+
+def regime_softcore(work: Path, args: Any) -> tuple[Probe, list, dict]:
+    edge = 2.0 if args.cpu_smoke else 3.0
+    system, _, pos = water_system(edge)
+    pos = minimized(work, args, system, pos)
+    nb = _nonbonded(system)
+    nb.addGlobalParameter("lambda_q", 0.5)
+    nb.addGlobalParameter("lambda_lj", 0.5)
+    for i in range(3):  # one water molecule is alchemical
+        q, sig, eps = nb.getParticleParameters(i)
+        q_e = q.value_in_unit(unit.elementary_charge)
+        eps_kj = eps.value_in_unit(KJ)
+        nb.setParticleParameters(i, 0.0, sig, 0.0)
+        nb.addParticleParameterOffset("lambda_q", i, q_e, 0.0, 0.0)
+        nb.addParticleParameterOffset("lambda_lj", i, 0.0, 0.0, eps_kj)
+    ref = Reference(work, args, system)
+    probe = Probe()
+    ctx = probe.attach(make_context(system, pos))
+    fd_ctx = make_context(system, pos, precision="double")
+    ctx.setVelocitiesToTemperature(TEMPERATURE_K * unit.kelvin, 42)
+    checks: list[dict[str, Any]] = []
+    metrics: dict[str, Any] = {"windows": []}
+    h = 1e-4
+    for lam in (0.0, 0.25, 0.5, 0.75):
+        params = {"lambda_q": lam, "lambda_lj": lam}
+        for name, value in params.items():
+            ctx.setParameter(name, value)
+        checks += parity_checks(ctx, ref, pos, probe, threshold=None, label=f"lam{lam}_", params=params)
+        analytic = ctx.getState(getParameterDerivatives=True).getEnergyParameterDerivatives()
+        for name in params:
+            energies = []
+            for sign in (+1.0, -1.0):
+                for other, value in params.items():
+                    fd_ctx.setParameter(other, value)
+                fd_ctx.setParameter(name, lam + sign * h)
+                energies.append(state_arrays(fd_ctx)[0])
+            fd = (energies[0] - energies[1]) / (2.0 * h)
+            err = abs(analytic[name] - fd) / max(abs(fd), 1.0)
+            checks.append(check(f"lam{lam}_dudl_{name}_rel_err_vs_f64_fd", err, "regime", threshold=1e-5))
+            metrics["windows"].append({"lambda": lam, "param": name, "analytic": analytic[name], "fd": fd})
+    ctx.step(5 if args.cpu_smoke else 100)
+    checks.append(finite_after_stepping(ctx, "finite_state_after_steps"))
+    return probe, checks, {"system": f"tip3p_{edge}nm_one_alchemical_water", "metrics": metrics}
+
+
+def _snapshot(ctx: Any, system: mm.System, n_dof: int) -> dict[str, Any]:
+    st = ctx.getState(getPositions=True, getVelocities=True, getForces=True, getEnergy=True)
+    box = np.asarray(st.getPeriodicBoxVectors(asNumpy=True).value_in_unit(unit.nanometer))
+    ke = float(st.getKineticEnergy().value_in_unit(KJ))
+    return {
+        "pos": np.asarray(st.getPositions(asNumpy=True).value_in_unit(unit.nanometer)),
+        "vel": np.asarray(st.getVelocities(asNumpy=True).value_in_unit(unit.nanometer / unit.picosecond)),
+        "f": np.asarray(st.getForces(asNumpy=True).value_in_unit(FORCE)),
+        "e": float(st.getPotentialEnergy().value_in_unit(KJ)),
+        "t": 2.0 * ke / (n_dof * R_KJ),
+        "v": float(np.linalg.det(box)),
+    }
+
+
+def regime_resume(work: Path, args: Any) -> tuple[Probe, list, dict]:
+    edge = 2.0 if args.cpu_smoke else 3.0
+    system, _, pos = water_system(edge)
+    pos = minimized(work, args, system, pos)
+    n_real = system.getNumParticles()
+    n_dof = 3 * n_real - system.getNumConstraints() - 3
+    probe = Probe()
+    ctx = probe.attach(make_context(system, pos))
+    ctx.setVelocitiesToTemperature(TEMPERATURE_K * unit.kelvin, 42)
+    n_steps = 10 if args.cpu_smoke else 100
+    ctx.step(n_steps)
+    checkpoint = ctx.createCheckpoint()
+    snap = _snapshot(ctx, system, n_dof)
+    ctx.step(n_steps)
+    uninterrupted = _snapshot(ctx, system, n_dof)
+
+    def rmse(a: np.ndarray, b: np.ndarray) -> float:
+        return float(np.sqrt(np.mean((a - b) ** 2)))
+
+    # Route 1, as spec 3.4 words it: setPositions / setVelocities / getState.
+    ctx.setPositions(snap["pos"] * unit.nanometer)
+    ctx.setVelocities(snap["vel"] * unit.nanometer / unit.picosecond)
+    rmse_set = rmse(_snapshot(ctx, system, n_dof)["f"], snap["f"])
+    # Route 2: checkpoint, which also restores the random key and step count.
+    ctx.loadCheckpoint(checkpoint)
+    rmse_chk = rmse(_snapshot(ctx, system, n_dof)["f"], snap["f"])
+    counter = _CompileCounter()
+    jax_logger = logging.getLogger("jax")
+    jax.config.update("jax_log_compiles", True)
+    jax_logger.addHandler(counter)
+    ctx.step(n_steps)
+    resumed = _snapshot(ctx, system, n_dof)
+    n_compiles = counter.n
+    jax.jit(lambda x: x * 3 + 1)(np.arange(7))  # must be seen, or a zero count means nothing
+    counter_works = counter.n > n_compiles
+    jax_logger.removeHandler(counter)
+    jax.config.update("jax_log_compiles", False)
+    checks = [
+        check("state_resume_force_rmse", rmse_set, "step0", "==", 0.0),
+        check("checkpoint_resume_force_rmse", rmse_chk, "step0", "==", 0.0),
+        check("post_warmup_compiles", n_compiles if counter_works else None, "regime", "==", 0),
+        check("post_resume_energy_abs_diff_kj", abs(resumed["e"] - uninterrupted["e"]), "continuity"),
+        check("post_resume_temperature_abs_diff_k", abs(resumed["t"] - uninterrupted["t"]), "continuity"),
+        check("post_resume_volume_abs_diff_nm3", abs(resumed["v"] - uninterrupted["v"]), "continuity"),
+        finite_after_stepping(ctx, "finite_state_after_steps"),
+    ]
+    metrics = {"n_steps_each_side": n_steps, "position_rmse_vs_uninterrupted_nm":
+               rmse(resumed["pos"], uninterrupted["pos"])}  # fmt: skip
+    return probe, checks, {"system": f"tip3p_{edge}nm", "metrics": metrics}
+
+
+def control_run(work: Path, args: Any, **config: Any) -> tuple[Probe, list, dict]:
+    """Negative control: a context that must not be reported as activated."""
+    system, _, pos = water_system(2.0)
+    probe = Probe()
+    ctx = probe.attach(make_context(system, pos, **config))
+    ctx.setVelocitiesToTemperature(TEMPERATURE_K * unit.kelvin, 42)
+    ctx.step(2)
+    return probe, [], {"system": "tip3p_2.0nm"}
+
+
+RUNNERS = {
+    "npt_barostat": regime_npt,
+    "triclinic_box": regime_triclinic,
+    "tip4pew_vsite": regime_tip4pew,
+    "cmap": regime_cmap,
+    "restraints": regime_restraints,
+    "large_box": regime_large_box,
+    "softcore_lambda": regime_softcore,
+    "checkpoint_resume": regime_resume,
+    "control_forced_jax": lambda w, a: control_run(w, a, backend="jax"),
+    # Morton runner with interpreted kernels: jit_step runs, but it is not the fast path.
+    "control_pallas_interpret": lambda w, a: control_run(
+        w, a, use_pallas=True, pallas_interpret=True, nonbonded_engine="morton_tile_pairs"
+    ),
+}
+
+
+def run_regime(name: str, args: Any) -> dict[str, Any]:
+    """Run one regime and return its raw observations; an exception becomes an ``error``."""
+    work = args.out_dir / "units" / name / "reference"
+    messages: list[str] = []
+    handler = _Collect(messages)
+    logging.getLogger("prolix").addHandler(handler)
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            probe, checks, extra = RUNNERS[name](work, args)
+        messages += [str(w.message) for w in caught if "src/prolix" in str(w.filename)]
+        obs: dict[str, Any] = {"checks": checks, **extra}
+        if probe is not None:
+            probe.messages = messages
+            obs.update(probe.observations())
+        else:
+            obs["jax_backend"] = jax.default_backend()
+        return obs
+    except Exception as exc:  # recorded in the row, never swallowed into a pass
+        logger.exception("regime %s failed", name)
+        return {
+            "error": f"{type(exc).__name__}: {exc}",
+            "traceback": traceback.format_exc()[-4000:],
+            "jax_backend": jax.default_backend(),
+            "system_is_stand_in": False,
+        }
+    finally:
+        logging.getLogger("prolix").removeHandler(handler)
