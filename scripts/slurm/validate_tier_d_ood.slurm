@@ -14,7 +14,8 @@
 #SBATCH --partition=pi_so3,mit_preemptable
 #SBATCH --requeue
 #SBATCH --nice=5000
-#SBATCH --time=08:00:00
+# 10 units (8 regimes + 2 controls) at the 3600 s unit timeout is 10 h.
+#SBATCH --time=12:00:00
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
 #SBATCH --gpus=1

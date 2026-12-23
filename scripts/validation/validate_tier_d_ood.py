@@ -81,17 +81,16 @@ def classify(obs: dict[str, Any]) -> dict[str, Any]:
         and obs.get("interpret") is False
     ):
         status = "activated"
+    elif obs.get("declared_reason"):
+        status, reason, source = "declared_fallback", str(obs["declared_reason"]), "prolix"
     else:
-        if obs.get("declared_reason"):
-            status, reason, source = "declared_fallback", str(obs["declared_reason"]), "prolix"
+        status, source = "silent_fallback", "harness_inferred"
+        if obs.get("jax_backend") != "gpu":
+            reason = f"jax_backend={obs.get('jax_backend')}"
+        elif obs.get("interpret") is not False:
+            reason = "pallas_interpret"
         else:
-            status, source = "silent_fallback", "harness_inferred"
-            if obs.get("jax_backend") != "gpu":
-                reason = f"jax_backend={obs.get('jax_backend')}"
-            elif obs.get("interpret") is not False:
-                reason = "pallas_interpret"
-            else:
-                reason = f"no_jit_step_calls(configured={obs.get('configured_engine')})"
+            reason = f"no_jit_step_calls(configured={obs.get('configured_engine')})"
     return {
         "status": status,
         "fast_path_active": status == "activated",
@@ -190,6 +189,16 @@ def build_row(regime: str, obs: dict[str, Any]) -> dict[str, Any]:
     return clean
 
 
+def control_held(name: str, row: dict[str, Any]) -> bool:
+    """A live control holds only if it failed to activate for the intended reason."""
+    if row["status"] not in ("declared_fallback", "silent_fallback"):
+        return False
+    calls = row.get("n_jit_step_calls")
+    if name == "control_pallas_interpret":  # the runner must really have stepped, interpreted
+        return bool(calls) and row.get("interpret") is True
+    return calls == 0  # forced jax: the Morton step runner must never be called
+
+
 def build_manifest(
     rows: dict[str, dict[str, Any]],
     controls: dict[str, dict[str, Any]],
@@ -200,10 +209,7 @@ def build_manifest(
     full = {name: rows.get(name) or build_row(name, {}) for name in REGIMES}
     status_n = {s: sum(r["status"] == s for r in full.values()) for s in STATUSES}
     checks = [c for r in full.values() for c in r["checks"]]
-    live = {
-        name: name in controls and controls[name]["status"] in ("declared_fallback", "silent_fallback")
-        for name in CONTROLS
-    }
+    live = {name: name in controls and control_held(name, controls[name]) for name in CONTROLS}
     n_failed = sum(c["pass"] is False for c in checks)
     n_unmeasured = sum(c["pass"] is None for c in checks)
     n_unexpected = sum(r["expectation_met"] is False for r in full.values())
@@ -297,10 +303,21 @@ def synthetic_controls() -> dict[str, bool]:
             rows[name] = build_row(name, {**obs, **overrides.get(name, {})})
         if drop:
             del rows[drop]
-        ctl = {c: build_row(c, never_stepped) for c in CONTROLS}
+        ctl = {
+            "control_forced_jax": build_row("control_forced_jax", never_stepped),
+            "control_pallas_interpret": build_row(
+                "control_pallas_interpret", {**good, "interpret": True}
+            ),
+        }
         return build_manifest(rows, ctl, {}, {"x": True})
 
     missing = manifest({}, drop="large_box")
+    cases["interpret_control_that_never_stepped_is_not_held"] = not control_held(
+        "control_pallas_interpret", build_row("control_pallas_interpret", never_stepped)
+    )
+    cases["forced_jax_control_that_stepped_is_not_held"] = not control_held(
+        "control_forced_jax", build_row("control_forced_jax", {**good, "interpret": True})
+    )
     cases["all_good_passes"] = manifest({})["tier_d_pass"]
     cases["missing_regime_is_not_run"] = (
         missing["n_regimes"] == 8
@@ -400,7 +417,7 @@ def unit_input_sha(args: argparse.Namespace, name: str) -> str:
             ],
             "data": [
                 eq.sha256_file(ROOT / "data" / "pdb" / f)
-                for f in ("dhfr_jac_benchmark.pdb", "dhfr_jac_benchmark_system.xml", "1UAO.pdb")
+                for f in ("dhfr_jac_benchmark.pdb", "dhfr_jac_benchmark_system.xml", "1UAO_solvated_tip3p.pdb")
             ],
             "versions": eq.package_versions(("jax", "jaxlib", "openmm", "numpy")),
             "env": {k: v for k, v in sorted(os.environ.items()) if k.startswith("PROLIX_")

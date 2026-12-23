@@ -280,11 +280,13 @@ def _pin_pme(system: mm.System, box_nm: np.ndarray) -> None:
     _nonbonded(system).setUseDispersionCorrection(True)
 
 
-def _finish(modeller: app.Modeller, ff: app.ForceField) -> tuple[mm.System, app.Topology, np.ndarray]:
+def _finish(
+    modeller: app.Modeller, ff: app.ForceField, cutoff_nm: float = 0.9
+) -> tuple[mm.System, app.Topology, np.ndarray]:
     system = ff.createSystem(
         modeller.topology,
         nonbondedMethod=app.PME,
-        nonbondedCutoff=0.9 * unit.nanometer,
+        nonbondedCutoff=cutoff_nm * unit.nanometer,
         constraints=app.HBonds,
         rigidWater=True,
         removeCMMotion=True,
@@ -299,7 +301,7 @@ def _finish(modeller: app.Modeller, ff: app.ForceField) -> tuple[mm.System, app.
 
 
 def water_system(
-    edge_nm: float, model: str = "tip3p", shape: str = "cubic"
+    edge_nm: float, model: str = "tip3p", shape: str = "cubic", cutoff_nm: float = 0.9
 ) -> tuple[mm.System, app.Topology, np.ndarray]:
     xml = {"tip3p": "amber14/tip3p.xml", "tip4pew": "amber14/tip4pew.xml"}[model]
     ff = app.ForceField(xml)
@@ -314,18 +316,18 @@ def water_system(
             mm.Vec3(d / 2, d / 2, d * np.sqrt(2) / 2),
         )
         modeller.addSolvent(ff, model=model, boxVectors=tuple(v * unit.nanometer for v in vectors))
-    return _finish(modeller, ff)
+    return _finish(modeller, ff, cutoff_nm)
 
 
 def cmap_system() -> tuple[mm.System, np.ndarray]:
-    """Solvated chignolin (1UAO) in CHARMM36, which carries CMAP backbone terms."""
-    ff = app.ForceField("charmm36.xml", "charmm36/water.xml")
-    pdb = app.PDBFile(str(ROOT / "data" / "pdb" / "1UAO.pdb"))
-    modeller = app.Modeller(pdb.topology, pdb.positions)
-    modeller.deleteWater()
-    modeller.addHydrogens(ff)
-    modeller.addSolvent(ff, padding=1.0 * unit.nanometer)
-    system, _, pos = _finish(modeller, ff)
+    """Solvated chignolin (1UAO) in ff19SB, which carries CMAP backbone terms.
+
+    Not CHARMM36: its NBFIX LennardJonesForce becomes a CustomNonbondedForce, which would test
+    custom-force handling instead of CMAP.
+    """
+    ff = app.ForceField("amber19/protein.ff19SB.xml", "amber14/tip3p.xml")
+    pdb = app.PDBFile(str(ROOT / "data" / "pdb" / "1UAO_solvated_tip3p.pdb"))
+    system, _, pos = _finish(app.Modeller(pdb.topology, pdb.positions), ff)
     return system, pos
 
 
@@ -356,10 +358,10 @@ def _pressure_fd(
         states.append({"pos": new, "box": box * s})
     energies = []
     for state in states:
-        ctx.setPeriodicBoxVectors(*[mm.Vec3(*row) for row in state["box"]])
+        ctx.setPeriodicBoxVectors(*[mm.Vec3(*row) * unit.nanometer for row in state["box"]])
         ctx.setPositions(state["pos"] * unit.nanometer)
         energies.append(state_arrays(ctx)[0])
-    ctx.setPeriodicBoxVectors(*[mm.Vec3(*row) for row in box])
+    ctx.setPeriodicBoxVectors(*[mm.Vec3(*row) * unit.nanometer for row in box])
     ctx.setPositions(pos * unit.nanometer)
     out = ref.run("eval", states)
     dv = 2.0 * delta * volume
@@ -470,7 +472,7 @@ def regime_cmap(work: Path, args: Any) -> tuple[Probe, list, dict]:
     system, pos = cmap_system()
     cmaps = [f for f in system.getForces() if isinstance(f, mm.CMAPTorsionForce)]
     if not cmaps or cmaps[0].getNumTorsions() == 0:
-        raise RuntimeError("CHARMM36 system has no CMAP torsions")
+        raise RuntimeError("ff19SB system has no CMAP torsions")
     pos = minimized(work, args, system, pos)
     for f in cmaps:
         f.setForceGroup(1)
@@ -488,7 +490,7 @@ def regime_cmap(work: Path, args: Any) -> tuple[Probe, list, dict]:
     checks.append(finite_after_stepping(ctx, "finite_state_after_steps"))
     metrics = {"n_cmap_torsions": cmaps[0].getNumTorsions(), "e_cmap_prolix_kj": e_cmap,
                "e_cmap_openmm_kj": e_ref}  # fmt: skip
-    return probe, checks, {"system": "1UAO_charmm36_solvated", "metrics": metrics}
+    return probe, checks, {"system": "1UAO_ff19SB_tip3p_solvated", "metrics": metrics}
 
 
 def regime_restraints(work: Path, args: Any) -> tuple[Probe, list, dict]:
@@ -560,7 +562,8 @@ def regime_softcore(work: Path, args: Any) -> tuple[Probe, list, dict]:
         eps_kj = eps.value_in_unit(KJ)
         nb.setParticleParameters(i, 0.0, sig, 0.0)
         nb.addParticleParameterOffset("lambda_q", i, q_e, 0.0, 0.0)
-        nb.addParticleParameterOffset("lambda_lj", i, 0.0, 0.0, eps_kj)
+        if eps_kj > 0.0:
+            nb.addParticleParameterOffset("lambda_lj", i, 0.0, 0.0, eps_kj)
     ref = Reference(work, args, system)
     probe = Probe()
     ctx = probe.attach(make_context(system, pos))
@@ -569,7 +572,8 @@ def regime_softcore(work: Path, args: Any) -> tuple[Probe, list, dict]:
     checks: list[dict[str, Any]] = []
     metrics: dict[str, Any] = {"windows": []}
     h = 1e-4
-    for lam in (0.0, 0.25, 0.5, 0.75):
+    # No lambda = 0: eps_ij ~ sqrt(lambda), so dU/dlambda_lj diverges there.
+    for lam in (0.25, 0.5, 0.75):
         params = {"lambda_q": lam, "lambda_lj": lam}
         for name, value in params.items():
             ctx.setParameter(name, value)
@@ -584,7 +588,9 @@ def regime_softcore(work: Path, args: Any) -> tuple[Probe, list, dict]:
                 energies.append(state_arrays(fd_ctx)[0])
             fd = (energies[0] - energies[1]) / (2.0 * h)
             err = abs(analytic[name] - fd) / max(abs(fd), 1.0)
-            checks.append(check(f"lam{lam}_dudl_{name}_rel_err_vs_f64_fd", err, "regime", threshold=1e-5))
+            # Prolix computes parameter derivatives with Pallas off, so this is a host-path result.
+            checks.append(check(f"lam{lam}_dudl_{name}_rel_err_vs_f64_fd", err, "regime",
+                                threshold=1e-5, path="host"))  # fmt: skip
             metrics["windows"].append({"lambda": lam, "param": name, "analytic": analytic[name], "fd": fd})
     ctx.step(5 if args.cpu_smoke else 100)
     checks.append(finite_after_stepping(ctx, "finite_state_after_steps"))
@@ -658,12 +664,12 @@ def regime_resume(work: Path, args: Any) -> tuple[Probe, list, dict]:
 
 def control_run(work: Path, args: Any, **config: Any) -> tuple[Probe, list, dict]:
     """Negative control: a context that must not be reported as activated."""
-    system, _, pos = water_system(2.0)
+    system, _, pos = water_system(1.4, cutoff_nm=0.6)
     probe = Probe()
     ctx = probe.attach(make_context(system, pos, **config))
     ctx.setVelocitiesToTemperature(TEMPERATURE_K * unit.kelvin, 42)
     ctx.step(2)
-    return probe, [], {"system": "tip3p_2.0nm"}
+    return probe, [], {"system": "tip3p_1.4nm_cutoff_0.6nm"}
 
 
 RUNNERS = {
