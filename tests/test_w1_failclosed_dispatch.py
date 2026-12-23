@@ -67,9 +67,9 @@ def _make_nonperiodic_system():
 
 
 def test_openmm_config_new_knobs_and_fail_closed_contradictions() -> None:
-    """Verify the 49 config fields, defaults, and fail-closed validation in ProlixOpenMMConfig."""
-    assert len(dataclasses.fields(ProlixOpenMMConfig)) == 49
-    assert len(KnobSurface.leaf_field_names()) == 99
+    """Verify the 50 config fields, defaults, and fail-closed validation in ProlixOpenMMConfig."""
+    assert len(dataclasses.fields(ProlixOpenMMConfig)) == 50
+    assert len(KnobSurface.leaf_field_names()) == 100
 
     cfg_ok = ProlixOpenMMConfig(
         precision="mixed",

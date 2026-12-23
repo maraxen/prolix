@@ -301,7 +301,7 @@ class SETTLEConstraint(ConstraintAlgorithm):
   mass_hydrogen: float
   n_iters: int
   settle_velocity_tol: float | None
-  water_position_solver: str = "horn"
+  water_position_solver: str = eqx.field(default="horn", static=True)
 
   def apply_positions(
       self, pos_start: Array, pos_unconstrained: Array, mass: Array, box: Array | None = None

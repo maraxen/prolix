@@ -6248,6 +6248,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
                     int(nl_update_every),
                     bool(use_flash_forces),
                     nb_cfg,
+                    self.water_position_solver,
                     use_pallas,
                     use_pallas_pme,
                     bool(jax.config.read("jax_enable_x64")),

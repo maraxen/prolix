@@ -519,10 +519,10 @@ class TestProlixPlatformShimStress:
         assert plat.supportsKernels() is True
 
     def test_all_39_platform_property_defaults_and_mutation(self):
-        """Test getting and setting default values across all 49 properties."""
+        """Test getting and setting default values across all 50 properties."""
         plat = ProlixPlatform()
         names = plat.getPropertyNames()
-        assert len(names) == 49
+        assert len(names) == 50
 
         for name in names:
             # Case-insensitivity for property access

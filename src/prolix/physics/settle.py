@@ -424,6 +424,7 @@ def _shake_water_newton_delta(
   sigma: tuple[Array, Array, Array],
   inv_mO: Array,
   inv_mH: Array,
+  neg_inv_mH: Array,
 ) -> tuple[Array, Array, Array]:
   """Solve ``J delta = sigma`` for one Newton step of the three water constraints.
 
@@ -435,9 +436,9 @@ def _shake_water_newton_delta(
   two = jnp.asarray(2.0, dtype=sigma[0].dtype)
   diag = inv_mO + inv_mH
   coupling = (
-    (diag, inv_mO, zero - inv_mH),
+    (diag, inv_mO, neg_inv_mH),
     (inv_mO, diag, inv_mH),
-    (zero - inv_mH, inv_mH, two * inv_mH),
+    (neg_inv_mH, inv_mH, two * inv_mH),
   )
 
   def _entry(k: int, col: int) -> Array:
@@ -499,6 +500,7 @@ def _shake_water_core(
   inv_mH = jnp.asarray(1.0 / float(mass_hydrogen), dtype=dtype)
   inv_mO_j = jnp.asarray(1.0 / float(mass_oxygen), dtype=j_dtype)
   inv_mH_j = jnp.asarray(1.0 / float(mass_hydrogen), dtype=j_dtype)
+  neg_inv_mH_j = jnp.asarray(-1.0 / float(mass_hydrogen), dtype=j_dtype)
   len_sq = (
     jnp.asarray(float(r_OH) * float(r_OH), dtype=dtype),
     jnp.asarray(float(r_OH) * float(r_OH), dtype=dtype),
@@ -536,6 +538,7 @@ def _shake_water_core(
       cast("Any", tuple(v.astype(j_dtype) for v in sigma)),
       inv_mO_j,
       inv_mH_j,
+      neg_inv_mH_j,
     )
     g = tuple(g[k] - delta[k].astype(dtype) for k in range(3))
 
@@ -3520,6 +3523,7 @@ def _shake_water_fltflt_core(
   inv_mH = _const_ff(1.0 / float(mass_hydrogen))
   inv_mO_f = jnp.asarray(1.0 / float(mass_oxygen), dtype=jnp.float32)
   inv_mH_f = jnp.asarray(1.0 / float(mass_hydrogen), dtype=jnp.float32)
+  neg_inv_mH_f = jnp.asarray(-1.0 / float(mass_hydrogen), dtype=jnp.float32)
   len_sq = (
     _const_ff(float(r_OH) * float(r_OH)),
     _const_ff(float(r_OH) * float(r_OH)),
@@ -3561,6 +3565,7 @@ def _shake_water_fltflt_core(
       cast("Any", sigma),
       inv_mO_f,
       inv_mH_f,
+      neg_inv_mH_f,
     )
     g = tuple(ff_add_f32(g[k], zero_f - delta[k]) for k in range(3))
 

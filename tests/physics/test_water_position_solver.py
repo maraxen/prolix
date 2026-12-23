@@ -128,12 +128,12 @@ def test_settle_positions_option_matches_reference_and_old_bond_directions():
     """The option equals the numpy SHAKE and corrects along the old bonds, unlike Horn."""
     old, new = _waters()
     got = _settle(old, new, water_position_solver=SHAKE)
-    np.testing.assert_allclose(got, _reference_shake(old, new), atol=1e-12)
+    np.testing.assert_allclose(got, _reference_shake(old, new), rtol=0, atol=1e-12)
     assert _bond_error(got) < 1e-12
 
     # m * dx must be a combination of the three OLD bond vectors (net zero momentum).
     impulse = (got - new) * MASSES[:, None]
-    np.testing.assert_allclose(impulse.sum(axis=1), 0.0, atol=1e-12)
+    np.testing.assert_allclose(impulse.sum(axis=1), 0.0, rtol=0, atol=1e-12)
     normal = np.cross(old[:, 1] - old[:, 0], old[:, 2] - old[:, 0])
     normal /= np.linalg.norm(normal, axis=-1, keepdims=True)
     assert np.max(np.abs(np.einsum("nai,ni->na", impulse, normal))) < 1e-11
@@ -154,7 +154,7 @@ def test_default_is_horn():
 def test_rigid_rotation_is_not_damped():
     """A pure rigid rotation already satisfies the constraints and is returned unchanged."""
     old, new = _waters(angle=0.3, noise=0.0)
-    np.testing.assert_allclose(_settle(old, new, water_position_solver=SHAKE), new, atol=1e-12)
+    np.testing.assert_allclose(_settle(old, new, water_position_solver=SHAKE), new, rtol=0, atol=1e-12)
 
 
 def test_non_rigid_reference_still_reaches_target_lengths():
@@ -201,8 +201,8 @@ def test_face_straddling_waters_match_unwrapped(box, path):
         got = _unlanes([[ff_to_float64(v) for v in atom] for atom in atoms])
 
     atol = 1e-6 if path == "fltflt" else 1e-10
-    np.testing.assert_allclose(_min_image_np(got - want, box), 0.0, atol=atol)
-    np.testing.assert_allclose(got - got[:, :1], want - want[:, :1], atol=atol)
+    np.testing.assert_allclose(_min_image_np(got - want, box), 0.0, rtol=0, atol=atol)
+    np.testing.assert_allclose(got - got[:, :1], want - want[:, :1], rtol=0, atol=atol)
 
 
 @pytest.mark.parametrize(
@@ -217,7 +217,7 @@ def test_vec3_precision_modes(dtype, use_f32_math, atol):
         use_f32_math=use_f32_math, water_position_solver=SHAKE,
     )
     got = _unlanes(atoms).astype(np.float64)
-    np.testing.assert_allclose(got, _reference_shake(old, new), atol=atol)
+    np.testing.assert_allclose(got, _reference_shake(old, new), rtol=0, atol=atol)
 
 
 def test_padded_row_is_inert_with_finite_gradient():
@@ -236,7 +236,7 @@ def test_padded_row_is_inert_with_finite_gradient():
     out = settle.settle_positions(
         _flat(new), _flat(old), wi, water_mask=mask, water_position_solver=SHAKE
     )
-    np.testing.assert_allclose(np.asarray(out), _reference_shake(old, new)[0], atol=1e-12)
+    np.testing.assert_allclose(np.asarray(out), _reference_shake(old, new)[0], rtol=0, atol=1e-12)
     assert np.all(np.isfinite(np.asarray(jax.grad(loss)(_flat(new)))))
 
 
@@ -284,8 +284,8 @@ def test_kernel_matches_helper_composition_at_gamma_zero():
             )
         )
         q = con
-    np.testing.assert_allclose(got_x, origin + q, atol=1e-10)
-    np.testing.assert_allclose(got_p, p, atol=1e-10)
+    np.testing.assert_allclose(got_x, origin + q, rtol=0, atol=1e-10)
+    np.testing.assert_allclose(got_p, p, rtol=0, atol=1e-10)
 
     horn_x, _ = _kernel_pre_force(_flat(x0), _flat(p0), dt, "horn")
     assert np.max(np.abs(horn_x - got_x)) > 1e-7
@@ -299,7 +299,7 @@ def test_fltflt_kernel_path_receives_option():
     horn_x, _ = _kernel_pre_force(_flat(x0), _flat(p0), 0.04, "horn", accumulator_mode="fltflt")
     ref_x, _ = _kernel_pre_force(_flat(x0), _flat(p0), 0.04, SHAKE)
     assert _bond_error(shake_x) < 1e-6
-    np.testing.assert_allclose(shake_x, ref_x, atol=1e-6)
+    np.testing.assert_allclose(shake_x, ref_x, rtol=0, atol=1e-6)
     assert np.max(np.abs(horn_x - shake_x)) > 1e-7
 
 
@@ -336,7 +336,7 @@ def test_constraint_factory_config_and_validation():
     algo = make_constraint(water_indices=_indices(64), water_position_solver=SHAKE)
     mass = jnp.asarray(np.tile(MASSES, 64)[:, None])
     got = np.asarray(algo.apply_positions(_flat(old), _flat(new), mass)).reshape(64, 3, 3)
-    np.testing.assert_allclose(got, _reference_shake(old, new), atol=1e-12)
+    np.testing.assert_allclose(got, _reference_shake(old, new), rtol=0, atol=1e-12)
 
     with pytest.raises(ValueError, match="water_position_solver"):
         ProlixOpenMMConfig(water_position_solver="shake")
@@ -344,3 +344,17 @@ def test_constraint_factory_config_and_validation():
         _settle(old, new, water_position_solver="shake")
     with pytest.raises(ValueError, match="water_position_solver"):
         make_constraint(water_indices=_indices(64), water_position_solver="nope")
+
+
+@pytest.mark.parametrize(
+    ("dtype", "use_f32_math", "bond_tol"),
+    [(jnp.float64, False, 1e-12), (jnp.float64, True, 1e-12), (jnp.float32, False, 2e-6)],
+)
+def test_stated_convergence_bound(dtype, use_f32_math, bond_tol):
+    """The docstring bound: 0.5 rad rotation plus 0.05 A noise converges in the fixed iterations."""
+    old, new = _waters(n=2048, angle=0.5, noise=0.05, seed=11)
+    atoms = settle._settle_water_vec3(
+        *_lanes(old, dtype), *_lanes(new, dtype), ROH, RHH, MO, MH, None, False,
+        use_f32_math=use_f32_math, water_position_solver=SHAKE,
+    )
+    assert _bond_error(_unlanes(atoms).astype(np.float64)) < bond_tol
