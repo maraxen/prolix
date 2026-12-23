@@ -31,7 +31,7 @@ A person comparing Prolix with OpenMM gets, from the start, static and distribut
 - FR-3: The ladder produces the frame set as its own artifact, under a written protocol.
   It builds the full 1vii system with bonds from `data/pdb/1VII.pdb` by the recipe in `_emit_1vii_gold`, minimises the energy, then runs OpenMM CUDA (context checked by `openmm_cuda_guard.py`) with a Langevin middle integrator at 300 K, friction 1 per ps, seed 261223, 2 fs, constrained bonds to hydrogen and rigid water, PME with the gold's alpha, cutoff and switch on a 64^3 grid, no dispersion correction, in the fixed Modeller box. It discards 100 ps and saves 20 frames 10 ps apart (all judgement values). It stores positions, particle parameters and exceptions with a sha256. It need not equal the gold system. Exceptions read back from OpenMM have returned garbage before (backlog 5055), so a system rebuilt from the stored arrays must reproduce the source system's nonbonded energy within 0.01 kcal/mol on every frame, both on OpenMM Reference (double).
 - FR-4: The ladder lists every metric it did not measure, with the reason, and never counts it as a pass.
-  This covers the rows of "Metrics that wait" and any failed measurement. If the frame set cannot be produced, the run outcome is `incomplete`.
+  This covers the rows of "Metrics that wait" and any failed measurement. A gated row (one with a numeric limit) that was not measured makes the run outcome `fail`, including every frame row when the frame set cannot be produced. Rows that wait and report-only rows do not affect the outcome.
 - FR-5: The ladder judges both engines against a reference that imports neither engine.
   The reference is NumPy only: exact Ewald (converged direct and reciprocal sums, energy and forces), switched LJ, exclusion and 1-4 terms by minimum image, and smooth PME at orders 4 and 5 on any grid. Controls are the k cutoff ladder, alpha invariance, finite differences, the rocksalt Madelung constant, and two-body hand-computed values for the switch, an excluded pair and a scaled 1-4 pair.
 - FR-6: The ladder judges implementation correctness and discretisation accuracy as separate gates.
@@ -94,7 +94,7 @@ These limits live in the cited specs, as amended by decision D-04, and are not r
 
 ### Localisation
 
-Each failed row gets its own verdict, and every term is scored for each engine separately, so no dominant term is needed. The run reports the list of (row, verdict). Its outcome is `pass` if no gated row fails, `diagnosed` if every failed row has a verdict other than `measurement_invalid`, `reference_suspect` or `unresolved`, and `fail` otherwise. Run the steps in order.
+Each failed row gets its own verdict, and every term is scored for each engine separately, so no dominant term is needed. The run reports the list of (row, verdict). Its outcome is `pass` if every gated row was measured and none fails, `diagnosed` if every gated row was measured and every failed row has a verdict other than `measurement_invalid`, `reference_suspect` or `unresolved`, and `fail` otherwise. Run the steps in order.
 
 A term misses its comparison when its energy exceeds the static limit for that term (the direct-term limits apply to O - M as well as P - M) or when RMS(dF_term) divided by the RMS of the total reference force exceeds the implementation force limit, float64 1e-6 (judgement). The "SD of dE against the reference" row misses when an implementation SD exceeds 0.02 kcal/mol (judgement).
 
@@ -173,7 +173,7 @@ Commands run on titanix, Engaging or CI, not on the local machine.
 - [FR-8] `uv run pytest tests/validation/test_parity_ladder.py -k gold_g64 -q`
 - [FR-9] `uv run pytest tests/physics/test_1vii_nl_nonbonded_parity.py -q`
 
-The sidecar registers three outcomes, `pass`, `diagnosed` and a residual `fail`, as defined under "Localisation"; an incomplete run is `fail`. It has one result field per gated row. Its controls run on the real 1vii arrays, each judged on one named row: at 32^3 the total energy P - O row must return `discretisation`, and with one solute charge scaled by 1.01 in a copy of the Prolix input the float64 total energy P - M(4) row must return `prolix_defect`. Verdicts on other rows of a control do not affect it. A run whose control row returns anything else is `fail`.
+The sidecar registers three outcomes, `pass`, `diagnosed` and a residual `fail`, as defined under "Localisation"; any gated row without a measured value is `fail`. It has one result field per gated row. Its controls run on the real 1vii arrays, each judged on one named row: at 32^3 the total energy P - O row, with term misses judged on energy only, must return `discretisation` (only energies have a known answer there; the force verdicts at 32^3 are reported as results), and with one solute charge scaled by 1.01 in a copy of the Prolix input the float64 total energy P - M(4) row must return `prolix_defect`. Verdicts on other rows of a control do not affect it. A run whose control row returns anything else is `fail`.
 
 ## Assumptions
 
@@ -370,3 +370,4 @@ flowchart TD
 | m6 precision of P rows, step 6, box claim | fixed: precision stated, step 6 and pressure text removed | Static metrics, Localisation |
 | Missing metrics | added except per-axis derivative and pressure against X, which wait | both metric tables, Metrics that wait |
 | Cuts | taken, except p50 and p90 (the task asked for quantiles and they cost nothing) and isotropic pressure (the task asked for a virial) | Static metrics |
+- r3: Re-check of r2. N1: `pass` and `diagnosed` require every gated row to be measured. N2: the 32^3 control is judged on energies only. Linted after this revision.
