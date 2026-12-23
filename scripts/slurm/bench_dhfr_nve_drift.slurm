@@ -62,11 +62,12 @@ source "scripts/slurm/_bth_env.sh"
 unset PROLIX_BAOAB_ACCUMULATOR PROLIX_BAOAB_F64_INTERNAL PROLIX_FFI_NONBONDED PROLIX_FFI_SPME
 
 SCRIPT=scripts/benchmarks/bench_dhfr_nve_drift.py
-# The registered acceptance commands read outputs/dhfr_drift/result.json.
-if [[ "${JOB}" == "smoke" ]]; then
-    OUT="outputs/dhfr_drift/smoke/result.json"
-else
+# Each job has its own output directory, so no run replaces files another run's record claims.
+# The registered acceptance commands read the aggregate's outputs/dhfr_drift/result.json.
+if [[ "${JOB}" == "aggregate" ]]; then
     OUT="outputs/dhfr_drift/result.json"
+else
+    OUT="outputs/dhfr_drift/${JOB}/result.json"
 fi
 SERIES="$(dirname "${OUT}")/series.npz"
 mkdir -p "$(dirname "${OUT}")" outputs/logs
@@ -83,7 +84,7 @@ if [[ "${JOB}" == "smoke" ]]; then
     bth run --tags dhfr-drift-smoke --output-paths "${OUT}" -- \
         uv run --no-sync python "${SCRIPT}" --smoke --job-limit-s 86400 "${ARGS[@]}"
 else
-    bth run --tags dhfr-drift-prereg --campaign-id "${CAMPAIGN}" --output-paths "${OUT}" --output-paths "${SERIES}" -- \
+    bth run --tags dhfr-drift-prereg --campaign-id "${CAMPAIGN}" --output-paths "[\"${OUT}\",\"${SERIES}\"]" -- \
         uv run --no-sync python "${SCRIPT}" --stage "${JOB}" \
         --water-dir "${WATER_DIR}" --water-result "${WATER_RESULT}" "${ARGS[@]}"
 fi
