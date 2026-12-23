@@ -2030,6 +2030,23 @@ def _decorrelated_comparison(
     return dict(zip(keys, values, strict=True))
 
 
+def _pearson_or_reason(a: np.ndarray, b: np.ndarray) -> tuple[float | None, str | None]:
+    """Pearson r of two profiles, or `(None, why)` when it is undefined."""
+    if not (np.isfinite(a).all() and np.isfinite(b).all()):
+        return None, "nonfinite"
+    if a.size < 2:
+        return None, "fewer_than_2_points"
+    if np.std(a) <= 1e-12 or np.std(b) <= 1e-12:
+        return None, "constant"
+    return float(np.corrcoef(a, b)[0, 1]), None
+
+
+def format_pearson_r(cmp: dict[str, Any], key: str) -> str:
+    """`cmp[key]` for a log line; an undefined correlation shows its reason."""
+    value = cmp[key]
+    return f"n/a ({cmp[f'{key}_undefined']})" if value is None else f"{value:.3f}"
+
+
 def compare_protein_ensembles(obs_a: dict[str, Any], obs_b: dict[str, Any]) -> dict[str, Any]:
     """Quantify statistical agreement between two `B`-replica ensembles (e.g. Prolix vs OpenMM-A or OpenMM-A vs B)."""
     ks_rmsd = stats.ks_2samp(obs_a["_ca_rmsd_pooled"], obs_b["_ca_rmsd_pooled"])
@@ -2037,20 +2054,23 @@ def compare_protein_ensembles(obs_a: dict[str, Any], obs_b: dict[str, Any]) -> d
 
     prof_a = np.asarray(obs_a["ca_rmsf_mean_profile_A"], dtype=np.float64)
     prof_b = np.asarray(obs_b["ca_rmsf_mean_profile_A"], dtype=np.float64)
-    if prof_a.size >= 2 and np.std(prof_a) > 1e-12 and np.std(prof_b) > 1e-12:
-        rmsf_r = float(np.corrcoef(prof_a, prof_b)[0, 1])
-    else:
-        rmsf_r = 1.0
+    rmsf_r, rmsf_why = _pearson_or_reason(prof_a, prof_b)
     rmsf_rmse = float(np.sqrt(np.mean((prof_a - prof_b) ** 2)))
 
     hb_a = obs_a["_hbond_persistence_vec"]
     hb_b = obs_b["_hbond_persistence_vec"]
-    active_hb = (hb_a > 0.05) | (hb_b > 0.05)
-    if np.sum(active_hb) >= 2 and np.std(hb_a[active_hb]) > 1e-12 and np.std(hb_b[active_hb]) > 1e-12:
-        hb_r = float(np.corrcoef(hb_a[active_hb], hb_b[active_hb])[0, 1])
+    # Test the whole vectors: NaN > 0.05 is False, so the mask would drop non-finite bonds.
+    hb_mae, hb_mae_why = None, None
+    if not (np.isfinite(hb_a).all() and np.isfinite(hb_b).all()):
+        hb_r, hb_why = None, "nonfinite"
+        hb_mae_why = "nonfinite"
     else:
-        hb_r = 1.0
-    hb_mae = float(np.mean(np.abs(hb_a[active_hb] - hb_b[active_hb]))) if np.any(active_hb) else 0.0
+        active_hb = (hb_a > 0.05) | (hb_b > 0.05)
+        hb_r, hb_why = _pearson_or_reason(hb_a[active_hb], hb_b[active_hb])
+        if np.any(active_hb):
+            hb_mae = float(np.mean(np.abs(hb_a[active_hb] - hb_b[active_hb])))
+        else:
+            hb_mae_why = "no_active_bond"
 
     rama_a = obs_a.get("ramachandran", {})
     rama_b = obs_b.get("ramachandran", {})
@@ -2077,6 +2097,13 @@ def compare_protein_ensembles(obs_a: dict[str, Any], obs_b: dict[str, Any]) -> d
         "hbond_persistence_pearson_r": hb_r,
         "hbond_persistence_mae": hb_mae,
     }
+    for key, why in (
+        ("ca_rmsf_pearson_r", rmsf_why),
+        ("hbond_persistence_pearson_r", hb_why),
+        ("hbond_persistence_mae", hb_mae_why),
+    ):
+        if why is not None:
+            res[f"{key}_undefined"] = why
     res |= _decorrelated_comparison("ca_rmsd", obs_a, obs_b)
     res |= _decorrelated_comparison("rg", obs_a, obs_b)
 

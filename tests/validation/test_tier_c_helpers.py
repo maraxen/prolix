@@ -20,6 +20,7 @@ from scripts.validation._md_statistics import (
 from scripts.validation._release_observables_helpers import (
     compare_protein_ensembles,
     compute_water_static_dielectric,
+    format_pearson_r,
 )
 
 N_WATERS = 20
@@ -179,3 +180,58 @@ def test_protein_comparison_non_finite_is_flagged_not_raised(name: str, bad: flo
     for other in {"ca_rmsd", "rg", "lig_rmsd"} - {name}:
         assert res[f"{other}_g"] > 1.0
         assert f"{other}_nonfinite" not in res
+
+
+_R_KEY = {
+    "ca_rmsf_mean_profile_A": "ca_rmsf_pearson_r",
+    "_hbond_persistence_vec": "hbond_persistence_pearson_r",
+}
+
+
+def _compare_with(field: str, a: list[float], b: list[float]) -> dict:
+    obs_a, obs_b = _obs(71, ligand=False), _obs(81, ligand=False)
+    obs_a[field], obs_b[field] = np.array(a), np.array(b)
+    return compare_protein_ensembles(obs_a, obs_b)
+
+
+@pytest.mark.parametrize("field", list(_R_KEY))
+@pytest.mark.parametrize(
+    ("a", "b", "why"),
+    [
+        ([0.2, np.nan, 0.9], [0.2, 0.5, 0.9], "nonfinite"),
+        ([0.2, 0.5, 0.9], [0.2, np.inf, 0.9], "nonfinite"),
+        ([0.5, 0.5, 0.5], [0.2, 0.5, 0.9], "constant"),
+        ([0.5], [0.7], "fewer_than_2_points"),
+    ],
+)
+def test_protein_comparison_undefined_pearson(field: str, a: list, b: list, why: str) -> None:
+    key = _R_KEY[field]
+    res = _compare_with(field, a, b)
+    assert res[key] is None
+    assert res[f"{key}_undefined"] == why
+    assert format_pearson_r(res, key) == f"n/a ({why})"
+
+
+@pytest.mark.parametrize(
+    ("a", "b", "why"),
+    [
+        ([0.0, 0.01], [0.02, 0.0], "no_active_bond"),
+        ([], [], "no_active_bond"),
+        # NaN fails the > 0.05 mask, so it must be caught before masking.
+        ([np.nan, 0.5, 0.9], [0.0, 0.5, 0.9], "nonfinite"),
+    ],
+)
+def test_protein_comparison_undefined_hbond_mae(a: list, b: list, why: str) -> None:
+    res = _compare_with("_hbond_persistence_vec", a, b)
+    assert res["hbond_persistence_mae"] is None
+    assert res["hbond_persistence_mae_undefined"] == why
+    assert res["hbond_persistence_pearson_r"] is None
+
+
+def test_protein_comparison_defined_pearson_has_no_flags() -> None:
+    res = _compare_with("_hbond_persistence_vec", [0.2, 0.5, 0.9], [0.9, 0.5, 0.2])
+    assert res["hbond_persistence_pearson_r"] < 0.0
+    assert res["hbond_persistence_mae"] == pytest.approx(1.4 / 3.0)
+    assert res["ca_rmsf_pearson_r"] == pytest.approx(1.0)
+    assert format_pearson_r(res, "ca_rmsf_pearson_r") == "1.000"
+    assert not [k for k in res if k.endswith("_undefined")]
