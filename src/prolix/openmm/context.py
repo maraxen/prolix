@@ -89,6 +89,7 @@ from prolix.physics.lj_pme import (
     lj_pme_self_energy,
     resolve_ljpme_parameters,
 )
+from prolix.physics.molecule_unwrap import build_unwrap_tree, unwrap_along_tree
 from prolix.physics.neighbor_list import (
     get_neighbor_exclusion_scales,
     make_neighbor_list_fn,
@@ -2268,16 +2269,15 @@ def _is_same_openmm_force(f1: Any, f2: Any) -> bool:
 def _unwrap_molecules_and_com_jax(
     pos: jnp.ndarray,
     box: jnp.ndarray | None,
-    anchor_of_atom: jnp.ndarray,
+    unwrap_parent: jnp.ndarray,
+    n_doublings: int,
     mol_of_atom: jnp.ndarray,
     inv_mol_size: jnp.ndarray,
     has_pbc: bool,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """O(N) GPU-resident molecular PBC unwrap and per-atom molecular COM computation."""
-    anchors = pos[anchor_of_atom]
     if has_pbc and box is not None:
-        dr_intra = _minimum_image_dr(pos - anchors, box, True)
-        pos_unwrapped = anchors + dr_intra
+        pos_unwrapped = unwrap_along_tree(pos, box, unwrap_parent, n_doublings)
     else:
         pos_unwrapped = pos
     n_mols = int(inv_mol_size.shape[0])
@@ -2470,7 +2470,8 @@ def _build_context_morton_runner(  # noqa: PLR0913
     r_hh_akma: float,
     m_o_akma: float,
     m_h_akma: float,
-    anchor_jnp: jnp.ndarray,
+    unwrap_parent_jnp: jnp.ndarray,
+    unwrap_n_doublings: int,
     mol_jnp: jnp.ndarray,
     inv_mol_size_jnp: jnp.ndarray,
     host_box0_np: np.ndarray,
@@ -2772,9 +2773,9 @@ def _build_context_morton_runner(  # noqa: PLR0913
     def _unwrap_whole_and_reconstruct_vs(
         pos_any: jax.Array, box_d0: jax.Array
     ) -> jax.Array:
-        anc = pos_any[anchor_jnp]
-        intra = _mic_dr(pos_any - anc, box_d0)
-        whole = anc + intra
+        whole = unwrap_along_tree(
+            pos_any, box_d0, unwrap_parent_jnp, unwrap_n_doublings
+        )
         if has_vs and virtual_sites is not None:
             whole = virtual_sites.reconstruct_positions(whole)
         return whole
@@ -6547,7 +6548,8 @@ class ProlixContext:
                     r_hh_akma=r_hh,
                     m_o_akma=self._water_m_O,
                     m_h_akma=self._water_m_H,
-                    anchor_jnp=self._anchor_of_atom_jnp,
+                    unwrap_parent_jnp=self._unwrap_parent_jnp,
+                    unwrap_n_doublings=self._unwrap_n_doublings,
                     mol_jnp=self._mol_of_atom_jnp,
                     inv_mol_size_jnp=self._inv_mol_size_jnp,
                     host_box0_np=bv0_np,
@@ -7077,7 +7079,8 @@ class ProlixContext:
         pos_u_jnp, com_jnp = _unwrap_molecules_and_com_jax(
             pos_jnp,
             box_jnp,
-            self._anchor_of_atom_jnp,
+            self._unwrap_parent_jnp,
+            self._unwrap_n_doublings,
             self._mol_of_atom_jnp,
             self._inv_mol_size_jnp,
             bool(self._converted_system.has_pbc),
@@ -7186,18 +7189,18 @@ class ProlixContext:
         vol_new = vol_current * scale
         delta_v_val = vol_new - vol_current
 
-        _, com_per_atom_jnp = _unwrap_molecules_and_com_jax(
+        pos_whole_jnp, com_per_atom_jnp = _unwrap_molecules_and_com_jax(
             self._positions[: self._n_particles],
             self._box_vectors,
-            self._anchor_of_atom_jnp,
+            self._unwrap_parent_jnp,
+            self._unwrap_n_doublings,
             self._mol_of_atom_jnp,
             self._inv_mol_size_jnp,
             bool(self._converted_system.has_pbc),
         )
         axis_scales_jnp = jnp.asarray(axis_scales, dtype=self._positions.dtype)
         new_pos_jnp = (
-            self._positions[: self._n_particles]
-            + (axis_scales_jnp[None, :] - 1.0) * com_per_atom_jnp
+            pos_whole_jnp + (axis_scales_jnp[None, :] - 1.0) * com_per_atom_jnp
         ).astype(self._positions.dtype)
         if self._converted_system.virtual_sites is not None:
             new_pos_jnp = self._converted_system.compute_virtual_sites(new_pos_jnp)
@@ -7364,7 +7367,8 @@ class ProlixContext:
             pos_u, com_u = _unwrap_molecules_and_com_jax(
                 self._positions[: self._n_particles],
                 self._box_vectors,
-                self._anchor_of_atom_jnp,
+                self._unwrap_parent_jnp,
+                self._unwrap_n_doublings,
                 self._mol_of_atom_jnp,
                 self._inv_mol_size_jnp,
                 bool(self._converted_system.has_pbc),
@@ -7493,11 +7497,15 @@ class ProlixContext:
             forces_arr = jnp.asarray(forces)
 
         if self._converted_system.has_pbc and self._box_vectors is not None:
-            rel_anchor = _minimum_image_dr(
-                self._positions - self._positions[0],
+            whole = unwrap_along_tree(
+                self._positions,
                 self._box_vectors,
-                self._converted_system.has_pbc,
+                self._unwrap_parent_jnp,
+                self._unwrap_n_doublings,
             )
+            from_ref = whole[self._unwrap_root_jnp] - whole[self._unwrap_root_jnp[0]]
+            mol_shift = _minimum_image_dr(from_ref, self._box_vectors, True) - from_ref
+            rel_anchor = whole + mol_shift - whole[self._unwrap_root_jnp[0]]
             com = jnp.mean(rel_anchor, axis=0)
             rel_pos = rel_anchor - com
             return float(jnp.sum(rel_pos * forces_arr))
@@ -7539,10 +7547,11 @@ class ProlixContext:
         depsilon = depsilon_det + depsilon_stoch
         mu = float(np.clip(np.exp(depsilon / 3.0), 0.99, 1.01))
 
-        _, com_jnp = _unwrap_molecules_and_com_jax(
+        pos_whole_jnp, com_jnp = _unwrap_molecules_and_com_jax(
             self._positions[: self._n_particles],
             self._box_vectors,
-            self._anchor_of_atom_jnp,
+            self._unwrap_parent_jnp,
+            self._unwrap_n_doublings,
             self._mol_of_atom_jnp,
             self._inv_mol_size_jnp,
             bool(self._converted_system.has_pbc),
@@ -7556,7 +7565,7 @@ class ProlixContext:
         )
         self._refresh_box_caches_from_vectors()
         self._positions = (
-            self._positions[: self._n_particles] + (mu - 1.0) * com_jnp
+            pos_whole_jnp + (mu - 1.0) * com_jnp
         ).astype(self._positions.dtype)
         self._velocities = self._velocities / mu
         self._morton_nl_dirty = True
@@ -8967,42 +8976,30 @@ class ProlixContext:
                                     adj[v_i].append(p_k)
                                     adj[p_k].append(v_i)
 
-        visited: set[int] = set()
-        molecules: list[tuple[int, ...]] = []
-        for i in range(n_p):
-            if i not in visited:
-                comp = []
-                stack = [i]
-                visited.add(i)
-                while stack:
-                    curr = stack.pop()
-                    comp.append(curr)
-                    for nbr in adj[curr]:
-                        if nbr not in visited:
-                            visited.add(nbr)
-                            stack.append(nbr)
-                molecules.append(tuple(sorted(comp)))
+        vs_parents: dict[int, list[int]] = {v_i: [] for v_i in vs_set}
+        edges: list[tuple[int, int]] = []
+        for i, nbrs in adj.items():
+            for j in nbrs:
+                if i in vs_set:
+                    vs_parents[i].append(j)
+                elif j not in vs_set:
+                    edges.append((i, j))
+        tree = build_unwrap_tree(n_p, edges, vs_parents)
 
-        n_mols = len(molecules)
-        mol_of_atom = np.zeros((n_p,), dtype=np.int32)
-        anchor_of_atom = np.zeros((n_p,), dtype=np.int32)
-        inv_mol_size = np.ones((max(n_mols, 1),), dtype=np.float64)
-        for m_idx, mol in enumerate(molecules):
-            if not mol:
-                continue
-            anchor = next((int(a) for a in mol if int(a) not in vs_set), int(mol[0]))
-            idx_arr = np.asarray(mol, dtype=np.int32)
-            mol_of_atom[idx_arr] = m_idx
-            anchor_of_atom[idx_arr] = anchor
-            inv_mol_size[m_idx] = 1.0 / float(len(mol))
-        if n_mols == 0:
-            inv_mol_size = np.zeros((0,), dtype=np.float64)
+        n_mols = tree.n_molecules
+        members: list[list[int]] = [[] for _ in range(n_mols)]
+        for i, m_idx in enumerate(tree.molecule.tolist()):
+            members[m_idx].append(i)
+        molecules = [tuple(mol) for mol in members]
+        mol_of_atom = tree.molecule
+        inv_mol_size = np.asarray([1.0 / len(mol) for mol in molecules], dtype=np.float64)
 
         self._mol_of_atom_np = mol_of_atom
-        self._anchor_of_atom_np = anchor_of_atom
         self._inv_mol_size_np = inv_mol_size
         self._mol_of_atom_jnp = jnp.asarray(mol_of_atom, dtype=jnp.int32)
-        self._anchor_of_atom_jnp = jnp.asarray(anchor_of_atom, dtype=jnp.int32)
+        self._unwrap_parent_jnp = jnp.asarray(tree.parent, dtype=jnp.int32)
+        self._unwrap_root_jnp = jnp.asarray(tree.root, dtype=jnp.int32)
+        self._unwrap_n_doublings = tree.n_doublings
         self._inv_mol_size_jnp = jnp.asarray(inv_mol_size, dtype=jnp.float32)
 
         masses_np = (
