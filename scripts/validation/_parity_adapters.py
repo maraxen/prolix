@@ -342,6 +342,25 @@ def _prolix_setup(inputs: dict):
     return bundle, s, nbr, clean, live
 
 
+def nl_missing_pairs(positions, box, neighbors, cutoff: float) -> int:
+    """Pairs within the cutoff (brute force, same positions) that the neighbor list lacks."""
+    x = np.asarray(positions, dtype=np.float64)
+    box = np.asarray(box, dtype=np.float64)
+    box = np.diag(box) if box.ndim == 2 else box
+    n = len(x)
+    idx = np.asarray(neighbors)
+    rows = np.repeat(np.arange(n), idx.shape[1])
+    cols = idx.ravel()
+    keep = cols < n
+    listed = np.unique(
+        np.minimum(rows[keep], cols[keep]) * n + np.maximum(rows[keep], cols[keep])
+    )
+    brute = np.concatenate(
+        [i * n + j for i, j, _, _ in ref.neighbor_pairs(x, box, cutoff - 1e-4)]
+    )
+    return int(np.setdiff1d(brute, listed).size)
+
+
 def _term_functions(sys_, displacement, neighbors, grid: int, switch_width: float) -> dict:
     """The four Prolix term energies as functions of position."""
     import jax.numpy as jnp
@@ -411,7 +430,6 @@ def run_prolix32(inputs: dict) -> dict:
 
     bundle, s, nbr, clean, _ = _prolix_setup(inputs)
     r = bundle.positions
-    n = len(inputs["positions"])
     switch_width = float(inputs["cutoff"]) - float(inputs["switch"])
     energy_fn = energy_fn_from_bundle(
         bundle,
@@ -435,25 +453,12 @@ def run_prolix32(inputs: dict) -> dict:
     functions = _term_functions(s, disp, clean, int(inputs["grid"]), switch_width)
     terms = _term_values(functions, s.positions)
 
-    # Neighbor list against brute force, on the positions the list was built from.
-    x32 = np.asarray(r, dtype=np.float64)
-    box32 = np.diag(np.asarray(bundle.box, dtype=np.float64))
-    idx = np.asarray(clean)
-    rows = np.repeat(np.arange(n), idx.shape[1])
-    cols = idx.ravel()
-    keep = cols < n
-    listed = np.unique(
-        np.minimum(rows[keep], cols[keep]) * n + np.maximum(rows[keep], cols[keep])
-    )
-    cutoff = float(inputs["cutoff"])
-    brute = np.concatenate(
-        [i * n + j for i, j, _, _ in ref.neighbor_pairs(x32, box32, cutoff - 1e-4)]
-    )
+    missing = nl_missing_pairs(r, bundle.box, clean, float(inputs["cutoff"]))
     return {
         "E32_total": float(e32),
         "F32_total": -np.asarray(g32, dtype=np.float64),
         **_pack(terms, "32"),
-        "nl_missing_pairs": int(np.setdiff1d(brute, listed).size),
+        "nl_missing_pairs": missing,
         "production_dtype": dtype,
     }
 
@@ -481,7 +486,7 @@ def run_prolix(inputs: dict, *, finite_difference: bool = False) -> dict:
 
     from prolix.physics.pbc import create_periodic_space
 
-    _, s, _, clean, live = _prolix_setup(inputs)
+    bundle, s, _, clean, live = _prolix_setup(inputs)
     scales_vdw, scales_elec = s.excl_scales_vdw, s.excl_scales_elec
     if scales_vdw is None or scales_elec is None:
         raise RuntimeError("bundle carries no exclusion tables")
@@ -517,6 +522,10 @@ def run_prolix(inputs: dict, *, finite_difference: bool = False) -> dict:
     terms64 = _term_values(f64, s64.positions)
 
     out = {**float32, **_pack(terms64, "64")}
+    # The float64 terms use their own list (built under x64), so it is checked as well.
+    out["nl_missing_pairs"] = int(float32["nl_missing_pairs"]) + nl_missing_pairs(
+        bundle.positions, bundle.box, clean, float(inputs["cutoff"])
+    )
     if finite_difference:
 
         @jax.jit

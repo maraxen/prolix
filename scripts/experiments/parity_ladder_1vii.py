@@ -425,6 +425,8 @@ def write_json_atomic(path: Path, row: dict) -> None:
 
 def incomplete_row(reason: str) -> dict:
     return {"run_complete": 0, "outcome": "fail", "controls_ok": 0, "measurement_ok": 0,
+            "reference_ok": 0, "protocol_ok": 0, "n_frames": 0, "production_dtype": "",
+            "control_g32_verdict": "not_measured", "control_charge_verdict": "not_measured",
             "n_gated_not_measured": len(ladder.GATED_ROWS), "n_failed": 0, "n_undiagnosed": 0,
             "error": reason, **{f"row_{n}": MISSING for n in ladder.GATED_ROWS}}  # fmt: skip
 
@@ -567,6 +569,9 @@ def self_test() -> int:
     json.dumps([framed, framed_detail], allow_nan=False, default=lambda o: o.item())
     if not (framed["n_frames"] == 2 and framed["n_gated_not_measured"] == 0):
         bad.append("frames with another atom count not assembled")
+    schema = tomllib.loads(SIDECAR.read_text())["result_schema"]
+    for label, row in (("incomplete", incomplete_row("x")), ("assembled", framed)):
+        bad += [f"{label} row lacks {key}" for key in schema if key not in row]
     bad += [f"sidecar limit: {n}" for n in sidecar_matches_rows()]
     for item in bad:
         log.error("FAIL %s", item)
