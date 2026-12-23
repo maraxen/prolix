@@ -63,8 +63,9 @@ RESUME_FORCE_NOISE_MULTIPLE = 3.0
 RESUME_NOISE_REPEATS = 5  # per kind: same tile list, and tile list rebuilt
 RESUME_FORCE_REL_CEILING = 1e-6  # D-20: the limit never exceeds this fraction of the RMS force
 # D-19: a host-path pass counts only for checks with no fast-path form (CMAP and restraint group
-# queries, dU/dlambda). Main energy and force parity must come from the fast path.
-HOST_ONLY_SUFFIXES = ("_group_query", "_rel_err_vs_f64_fd")
+# queries, dU/dlambda). D-22 adds the custom_vjp gradient check. Main energy and force parity must
+# come from the fast path.
+HOST_ONLY_SUFFIXES = ("_group_query", "_rel_err_vs_f64_fd", "_grad_rel_err")
 MAIN_PARITY_SUFFIXES = ("energy_rel_err", "force_rel_l2")
 # Paths whose changes make a live checkout dirty. Run outputs and .bth/log are not code.
 CODE_PATHS = ("src", "scripts", "data", "pyproject.toml", "uv.lock")
@@ -747,18 +748,15 @@ def sidecar_reachability_controls() -> dict[str, bool]:
     good = {"n_jit_step_calls": 3, "jax_backend": "gpu", "interpret": False}
 
     def doc(
-        change: dict[str, Any] | None = None, credit_vjp: bool = True, **meta_change: Any
+        change: dict[str, Any] | None = None, **meta_change: Any
     ) -> dict[str, Any]:
         rows = {}
-        # credit_vjp drops the host label of the gradient check, to reach the other conditions; with
-        # the real label D-19 does not credit its pass.
         for regime, specific in _FIXTURE_CHECKS.items():
             checks = []
             for name, kind, path in (*_COMMON_CHECKS, *specific):
                 value = (change or {}).get(name, 0.0)
-                credited = credit_vjp and name == "custom_vjp_grad_rel_err"
                 checks.append(
-                    {"name": name, "kind": kind, "path": None if credited else path, "value": value, "op": "<=",
+                    {"name": name, "kind": kind, "path": path, "value": value, "op": "<=",
                      "threshold": None if name in REPORT_ONLY_CHECKS else 1.0}  # fmt: skip
                 )
             rows[regime] = build_row(regime, {**good, "checks": checks})
@@ -777,11 +775,9 @@ def sidecar_reachability_controls() -> dict[str, bool]:
         "fixture_names_match_regimes_file": bool(emitted)
         and all(any(f.endswith(tail) for f in fixture) for tail in emitted)
         and all(any(f.endswith(tail) for tail in emitted) for f in fixture),
-        "outcome_pass_reachable_if_vjp_pass_is_credited": outcome_of(sidecar, doc()) == "pass",
-        "outcome_host_vjp_pass_is_not_credited": outcome_of(sidecar, doc(credit_vjp=False))
-        == "invalid_or_incomplete",
+        "outcome_pass_reachable": outcome_of(sidecar, doc()) == "pass",
         "outcome_host_vjp_failure_counts": outcome_of(
-            sidecar, doc({"custom_vjp_grad_rel_err": 2.0}, credit_vjp=False)
+            sidecar, doc({"custom_vjp_grad_rel_err": 2.0})
         )
         == "fail",
         "outcome_unmeasured_vjp_cannot_pass": outcome_of(

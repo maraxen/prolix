@@ -48,11 +48,11 @@ tile-pair custom_vjp is on the path or the measurement raises. Report-only, in t
 double context's autodiff error and the change of the difference at step 1e-5 nm. Not covered: PME
 reciprocal space has no custom_vjp on this path, parameter gradients, and Panel 4's limits.
 
-The gradient is a host-path result and D-19 does not list it, so a passing value is not credited and
-outcome "pass" cannot be reached until the owner decides otherwise. A failing value counts.
+The gradient is a host-path result; D-22 lists it as host-only, so its pass counts and it appears in
+host_only_checks. The 1e-5 limit is gating (D-21).
 
 D-19: host-path passes count only for checks with no fast-path form (CMAP group query, restraint
-group queries, softcore dU/dlambda); they say nothing about the fast kernels and are listed in
+group queries, softcore dU/dlambda, and by D-22 the custom_vjp gradient); they say nothing about the fast kernels and are listed in
 host_only_checks. Main energy and force parity must be on the fast path, else it is unmeasured; a
 failure counts on either path.
 
