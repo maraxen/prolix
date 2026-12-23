@@ -26,6 +26,9 @@ def _enable_x64():
     finally:
         jax.config.update("jax_enable_x64", prev)
 
+# OpenMM runs NoCutoff; make_energy_fn truncates at 9 A by default even without PBC.
+NO_CUTOFF = 1.0e4
+
 # Paths
 DATA_DIR = Path(__file__).parent.parent.parent / "data" / "pdb"
 FF_PATH = proxide_asset("protein.ff19SB.xml")
@@ -99,9 +102,11 @@ class TestGBSAParity:
         # CustomGBForce
         for i in range(n_atoms):
             p = gbsa_force.getParticleParameters(i)
+            # OpenMM OBC2 CustomGBForce parameters are [charge, or, sr]: the offset radius
+            # (radius - 0.009 nm) and the scaled offset radius (scale * or), both in nm.
             charges[i] = p[0]
-            radii[i] = p[1] * 10.0
-            scales[i] = p[2]
+            radii[i] = (p[1] + 0.009) * 10.0
+            scales[i] = p[2] / p[1]
 
     # Get OpenMM Reference energy
     state = context.getState(getEnergy=True, getForces=True)
@@ -117,7 +122,7 @@ class TestGBSAParity:
         "sigmas": sigmas,
         "epsilons": epsilons,
         "radii": radii,
-        "scales": scales,
+        "scaled_radii": scales * (radii - 0.09),
         "omm_energy": omm_energy,
         "omm_forces": omm_forces,
         "omm_pol": e_pol,
@@ -139,7 +144,7 @@ class TestGBSAParity:
         sigmas=jnp.array(data["sigmas"]),
         epsilons=jnp.array(data["epsilons"]),
         radii=jnp.array(data["radii"]),
-        scaled_radii=jnp.array(data["radii"] * data["scales"])
+        scaled_radii=jnp.array(data["scaled_radii"])
     )
     
     exclusion_spec = nl.ExclusionSpec.from_protein(protein)
@@ -151,6 +156,7 @@ class TestGBSAParity:
         exclusion_spec=exclusion_spec,
         implicit_solvent=True,
         use_pbc=False,
+        cutoff_distance=NO_CUTOFF,
         strict_parameterization=False,
         return_decomposed=True
     )
@@ -167,11 +173,11 @@ class TestGBSAParity:
     print(f"  Coulomb   | {data['omm_coul']:8.2f} | {float(e_coul):8.2f} | {float(e_coul)-data['omm_coul']:8.2f}")
     print(f"  GB Polar  | {data['omm_pol']:8.2f} | {float(e_gb):8.2f} | {float(e_gb)-data['omm_pol']:8.2f}")
     
-    # Adjust thresholds: GBSA energy is sensitive to coordinate precision and implementation
-    # 5.0 kcal/mol is acceptable for a full protein GBSA energy comparison.
-    assert np.isclose(data['omm_pol'], float(e_gb), rtol=0.6) # Allow rtol because of self-energy reporting
-    # Coulomb should be closer
-    assert np.isclose(data['omm_coul'], float(e_coul), atol=60.0)
+    # OpenMM's NonbondedForce group is Coulomb + LJ + 1-4 exceptions; its GB group is
+    # polar + ACE nonpolar. Compare like with like.
+    e_nb = float(e_coul) + float(energy_fns["lj"](r)) + float(energy_fns["exception"](r))
+    assert np.isclose(data['omm_coul'], e_nb, rtol=0.0, atol=0.05)
+    assert np.isclose(data['omm_pol'], float(e_gb) + float(e_np), rtol=0.0, atol=0.05)
 
   def test_gbsa_force_parity(self, solvated_system_omm):
     """Verify GBSA force vectors (Analytical Gradients)."""
@@ -185,7 +191,7 @@ class TestGBSAParity:
         sigmas=jnp.array(data["sigmas"]),
         epsilons=jnp.array(data["epsilons"]),
         radii=jnp.array(data["radii"]),
-        scaled_radii=jnp.array(data["radii"] * data["scales"])
+        scaled_radii=jnp.array(data["scaled_radii"])
     )
     
     exclusion_spec = nl.ExclusionSpec.from_protein(protein)
@@ -197,6 +203,7 @@ class TestGBSAParity:
         exclusion_spec=exclusion_spec,
         implicit_solvent=True,
         use_pbc=False,
+        cutoff_distance=NO_CUTOFF,
         strict_parameterization=False
     )
     
