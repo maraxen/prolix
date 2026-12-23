@@ -149,7 +149,10 @@ def _chunked_lj_bwd(excl_indices, displacement_fn, cutoff, tile_size, res, g):
 
         s_ij = 0.5 * (sig_i[:, None] + sig_j[None, :])
         s_ij_safe = jnp.where(m & (s_ij > 0.0), s_ij, 1.0)
-        e_ij = jnp.sqrt(jnp.maximum(eps_i[:, None] * eps_j[None, :], 0.0) + jnp.asarray(1e-30, dtype=dtype))
+        # No floor under the sqrt: the forward pass has none, and a floor here turns an eps=0
+        # pair into a large force (with zero energy) when the two atoms nearly coincide.
+        e_ij = jnp.sqrt(jnp.maximum(eps_i[:, None] * eps_j[None, :], 0.0))
+        inv_e_ij = jnp.where(e_ij > 0.0, 1.0 / jnp.where(e_ij > 0.0, e_ij, 1.0), 0.0)
 
         inv_d = jnp.where(m, 1.0 / d, 0.0)
         u = jnp.where(m, (s_ij * inv_d) ** 6, 0.0)
@@ -171,7 +174,7 @@ def _chunked_lj_bwd(excl_indices, displacement_fn, cutoff, tile_size, res, g):
 
         # Epsilon gradient: dE/d(eps_i) = sum_j scale * 2*(u^2 - u) * eps_j / e_ij
         grad_eps_tile = jnp.sum(
-            jnp.where(m, pair_scale * 2.0 * (u * u - u) * eps_j[None, :] / e_ij, 0.0),
+            jnp.where(m, pair_scale * 2.0 * (u * u - u) * eps_j[None, :] * inv_e_ij, 0.0),
             axis=1,
         )
 
@@ -334,7 +337,10 @@ def _chunked_lj_nl_bwd(displacement_fn, cutoff, tile_size, switch_width, res, g)
 
         s_ij = 0.5 * (sig_i[:, None] + sig_j)
         s_ij_safe = jnp.where(m & (s_ij > 0.0), s_ij, 1.0)
-        e_ij = jnp.sqrt(jnp.maximum(eps_i[:, None] * eps_j, 0.0) + jnp.asarray(1e-30, dtype=dtype))
+        # No floor under the sqrt: the forward pass has none, and a floor here turns an eps=0
+        # pair into a large force (with zero energy) when the two atoms nearly coincide.
+        e_ij = jnp.sqrt(jnp.maximum(eps_i[:, None] * eps_j, 0.0))
+        inv_e_ij = jnp.where(e_ij > 0.0, 1.0 / jnp.where(e_ij > 0.0, e_ij, 1.0), 0.0)
 
         inv_d = jnp.where(m, 1.0 / d, 0.0)
         u = jnp.where(m, (s_ij * inv_d) ** 6, 0.0)
@@ -356,7 +362,7 @@ def _chunked_lj_nl_bwd(displacement_fn, cutoff, tile_size, switch_width, res, g)
 
         # Epsilon gradient
         grad_eps_tile = jnp.sum(
-            jnp.where(m, pair_scale * s_w * 2.0 * (u * u - u) * eps_j / e_ij, 0.0),
+            jnp.where(m, pair_scale * s_w * 2.0 * (u * u - u) * eps_j * inv_e_ij, 0.0),
             axis=1,
         )
 
