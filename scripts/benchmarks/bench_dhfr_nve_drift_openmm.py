@@ -18,8 +18,10 @@ import json
 import logging
 import math
 import os
+import re
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -91,6 +93,24 @@ def check_system(system: Any) -> Any:
     return nb
 
 
+def integrate(sample: Callable[[int], bool], n_samples: int, error_type: type[Exception]) -> bool:
+    """Call ``sample(0..n_samples)``; False once the series is non-finite.
+
+    Only a NaN error of ``error_type`` is a result. Any other one (device, driver) is re-raised, so
+    no stamp is written and the unit runs again on resume (FR-9).
+    """
+    for k in range(n_samples + 1):
+        try:
+            if not sample(k):
+                return False
+        except error_type as exc:
+            if not re.search(r"\bnan\b", str(exc), re.IGNORECASE):  # not "nanometer"
+                raise
+            logger.warning("non-finite at sample %d: %s", k, exc)
+            return False
+    return True
+
+
 def run(job: dict[str, Any]) -> None:
     import openmm as mm
     from openmm import unit
@@ -135,29 +155,24 @@ def run(job: dict[str, Any]) -> None:
     scale = float(job["velocity_scale"])  # 1.0 for arm O; applied once per sample interval
     epot, ekin = [], []
 
-    def sample() -> bool:
-        state = ctx.getState(getEnergy=True)
-        epot.append(state.getPotentialEnergy().value_in_unit(unit.kilocalories_per_mole))
-        ekin.append(state.getKineticEnergy().value_in_unit(unit.kilocalories_per_mole))
-        return math.isfinite(epot[-1]) and math.isfinite(ekin[-1])
-
-    ok = sample()
     per_step = math.nan
-    for k in range(1, n_samples + 1):
-        if not ok:
-            break
+
+    def sample(k: int) -> bool:
+        nonlocal per_step
         t0 = time.perf_counter()
-        try:
+        if k:
             integrator.step(every)
             if scale != 1.0:
                 v = ctx.getState(getVelocities=True).getVelocities(asNumpy=True)
                 ctx.setVelocities(v * scale)
-            ok = sample()
-        except mm.OpenMMException:  # OpenMM raises on NaN coordinates: a non-finite series
-            logger.exception("integration failed at sample %d", k)
-            ok = False
+        state = ctx.getState(getEnergy=True)
+        epot.append(state.getPotentialEnergy().value_in_unit(unit.kilocalories_per_mole))
+        ekin.append(state.getKineticEnergy().value_in_unit(unit.kilocalories_per_mole))
         if k == 2:
             per_step = (time.perf_counter() - t0) / every
+        return math.isfinite(epot[-1]) and math.isfinite(ekin[-1])
+
+    ok = integrate(sample, n_samples, mm.OpenMMException)
     meta.update(s_per_step_total=per_step, truncated=not ok)
     e_pot, e_kin = np.asarray(epot)[:, None], np.asarray(ekin)[:, None]
     _save(out_dir, name, job["input_sha"], {

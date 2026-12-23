@@ -15,7 +15,7 @@
 #   JOB=smoke|stage1|stage2|aggregate
 #   UNIT_DIR=<dir>      this spec's Prolix units, required, no default
 #   OMM_UNIT_DIR=<dir>  system export and OpenMM units, required, no default
-#   WATER_DIR=<dir>     the water run's unit directory (read only); not for smoke
+#   WATER_DIR=<dir>     the water run's unit directory (read only); for smoke, optional overlap check
 #   WATER_RESULT=<json> the water run's aggregate result; not for smoke
 #   CAMPAIGN=<id>       bth campaign id; not for smoke
 #   OMM_PYTHON=<path>   optional interpreter for the OpenMM worker only
@@ -80,6 +80,9 @@ fi
 nvidia-smi --query-gpu=name --format=csv,noheader
 
 if [[ "${JOB}" == "smoke" ]]; then
+    if [[ -n "${WATER_DIR:-}" ]]; then
+        ARGS+=(--water-dir "${WATER_DIR}")
+    fi
     # Smoke is a gate, not a finding: its own scratch directories, smoke=true in the output.
     bth run --tags dhfr-drift-smoke --output-paths "${OUT}" -- \
         uv run --no-sync python "${SCRIPT}" --smoke --job-limit-s 86400 "${ARGS[@]}"

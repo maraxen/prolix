@@ -17,7 +17,8 @@ Directories have no defaults: ``--water-dir`` is read only, ``--unit-dir`` holds
 units, ``--omm-unit-dir`` the system export and the OpenMM units.
 
 The parent process never imports jax. ``--self-test`` uses numpy and fake unit runners. ``--smoke``
-is standalone (no water directory): every unit kind briefly, timings and pass or fail, no drift.
+is standalone (it reads no water directory; ``--water-dir``, if
+given, only guards against writing into it): every unit kind briefly, timings and pass or fail, no drift.
 """
 
 from __future__ import annotations
@@ -74,6 +75,7 @@ DTS = {"1": 1.0, "05": 0.5}
 FORCE_SEEDS = (0, 1, 2, 3)
 BOOTSTRAP_N, BOOTSTRAP_SEED = 10000, 20261223
 OMM_TIMEOUT_S = 1800.0
+SMOKE_MARKER = ".dhfr_nve_drift_smoke"
 CHILD_TIMEOUT_S = 1800.0
 CONTROL_KEYS = ("active_s", "active_h", "misroute_tripped")
 # The repository files in the harness's code_digests; used for the "no diff since" check.
@@ -852,7 +854,6 @@ def stage_rule(r: dict[str, Any]) -> list[str]:
                or r[f"D_O_dt{t}_lo95"] > BAND or r[f"D_O_dt{t}_hi95"] < -BAND]  # fmt: skip
     if ref_out:
         bad.append(f"ref_out or unmeasured at dt {', '.join(ref_out)}")
-    bad += [f"damp_{d}_ok is not true" for d in ("omm_dt1", "omm_dt05") if r[f"damp_{d}_ok"] is not True]
     if not r["water_controls_ok"]:
         bad.append("water controls")
     return bad
@@ -974,8 +975,26 @@ def projected_jobs(unit_s: dict[str, float], ctl_s: float) -> dict[str, float]:
     return {"stage1": stage1, "stage2": stage2}
 
 
-def run_smoke(unit_dir: Path, omm_dir: Path, out: Path, rt: Runtime, job_limit_s: float) -> int:
+def check_smoke_dirs(*directories: Path) -> None:
+    """Refuse a directory holding units this driver did not make, such as the water run's."""
+    for d in directories:
+        ours = (d / "water_units.json").is_file()
+        foreign = not ours and any(not p.name.startswith(("omm_", "export", "force_")) for p in d.glob("*.npz"))
+        scratch = d / "smoke"
+        taken = scratch.is_dir() and any(scratch.iterdir()) and not (scratch / SMOKE_MARKER).is_file()
+        if foreign or taken:
+            raise Refuse(f"{d} holds units this driver did not create; give --smoke its own directory")
+
+
+def run_smoke(
+    unit_dir: Path, omm_dir: Path, out: Path, rt: Runtime, job_limit_s: float, water_dir: Path | None = None
+) -> int:
     check_environment(rt.env)
+    if water_dir is not None:  # the overlap check only; smoke reads nothing from it
+        check_paths(water_dir, unit_dir, omm_dir, out)
+    check_smoke_dirs(unit_dir, omm_dir)
+    for d in (unit_dir, omm_dir):
+        w4071._atomic_write(d / "smoke" / SMOKE_MARKER, b"")
     unit_dir, omm_dir = unit_dir / "smoke", omm_dir / "smoke"
     units = prolix_units(8, smoke=True)
     full = prolix_units(8)
@@ -1328,7 +1347,9 @@ def _check_outcomes(root: Path) -> None:
     h.check("drain not tripped", r["system_ok"] and not r["controls_ok"] and r["damp_prolix_dt1_ok"] is False)
     run("no_drain_gross", "shake_residual_drift", drain_prolix=0.0, truth=truth(S_1=(5e-3, 2e-4)))
     _, r = run("no_omm_drain", "inconclusive_or_invalid", drain_omm=0.0)
-    h.check("OpenMM drain gates stage 2", r["stage_reached"] == 1)
+    h.check("a failed OpenMM drain blocks a match, not stage 2", r["stage_reached"] == 2
+            and r["damp_omm_dt1_ok"] is False and r["system_ok"] and not r["controls_ok"])  # fmt: skip
+    _, r = run("no_omm_drain_gross", "shake_residual_drift", drain_omm=0.0, truth=truth(S_1=(5e-3, 2e-4)))
     _, r = run("nonfinite", "inconclusive_or_invalid", nonfinite={"traj_s3b_hybrid_g0_dt0.5_S_s2"})
     h.check("non-finite series", r["D_S_dt05_mean"] is None and not r["system_ok"])
     case, r = run("more_seeds", "shake_matches_openmm", pilot_sd=5e-4)
@@ -1384,6 +1405,45 @@ def _check_smoke(root: Path) -> None:
     rc, r, _ = smoke("nonfinite", nonfinite={"omm_O_dt05_s0"})
     h.check("smoke fails on a non-finite unit", rc == 1 and not r["smoke_pass"])
 
+    case = _Case(root / "guard", _World())  # case.water stands for the water unit directory
+    for label, unit_dir, water_dir in (("water dir as unit dir", case.water, None),
+                                       ("unit dir inside water dir", case.water / "sub", case.water)):  # fmt: skip
+        before = sorted(case.root.rglob("*"))
+        try:
+            run_smoke(unit_dir, case.omm, case.out, case.rt, 86400.0, water_dir)
+        except Refuse:
+            pass
+        else:
+            h.check(f"smoke {label}: not refused", False)
+        h.check(f"smoke {label}: something was written", sorted(case.root.rglob("*")) == before)
+
+
+def _check_worker_errors() -> None:
+    from scripts.benchmarks import bench_dhfr_nve_drift_openmm as worker
+
+    class FakeError(Exception):
+        pass
+
+    def raising(message: str) -> Callable[[int], bool]:
+        def sample(k: int) -> bool:
+            if k == 2:
+                raise FakeError(message)
+            return True
+
+        return sample
+
+    h.check("finite run", worker.integrate(lambda k: True, 3, FakeError))
+    for message in ("Particle coordinate is NaN.  For more information, see ...", "Energy is nan"):
+        h.check(f"NaN is a non-finite unit: {message}", not worker.integrate(raising(message), 3, FakeError))
+    for message in ("Error invoking kernel: CUDA_ERROR_ILLEGAL_ADDRESS (700)",
+                    "Cutoff is larger than half the box of 2.4 nanometers"):  # fmt: skip
+        try:
+            worker.integrate(raising(message), 3, FakeError)
+        except FakeError:
+            pass
+        else:
+            h.check(f"not re-raised: {message}", False)
+
 
 def self_test() -> None:
     saved = os.environ.pop("BTH_RESULTS_PATH", None)
@@ -1392,6 +1452,7 @@ def self_test() -> None:
     try:
         _check_statistics()
         _check_plan()
+        _check_worker_errors()
         h.check("null comparison", not condition_holds("x > 1", {"x": None}))
         h.check("NOT null", not condition_holds("NOT (x > 1)", {"x": None}))
         h.check("null OR true", condition_holds("x > 1 OR y = true", {"x": None, "y": True}))
@@ -1443,15 +1504,16 @@ def main(argv: list[str] | None = None) -> int:
     need = ["out", "unit_dir", "omm_unit_dir"]
     if not args.smoke:
         need += ["stage", "water_dir", "water_result"]
-    elif args.water_dir or args.water_result or args.stage:
-        parser.error("--smoke is standalone: no --stage, --water-dir or --water-result")
+    elif args.water_result or args.stage:
+        parser.error("--smoke is standalone: no --stage or --water-result")
     missing = [f"--{n.replace('_', '-')}" for n in need if getattr(args, n) is None]
     if missing:
         parser.error(f"required: {', '.join(missing)}")
     rt = Runtime(env=dict(os.environ), gpu=h.gpu_model(), omm_python=args.omm_python)
     try:
         if args.smoke:
-            return run_smoke(args.unit_dir.resolve(), args.omm_unit_dir.resolve(), args.out, rt, args.job_limit_s)
+            return run_smoke(args.unit_dir.resolve(), args.omm_unit_dir.resolve(), args.out, rt,
+                             args.job_limit_s, args.water_dir)  # fmt: skip
         return run_stage(
             args.stage, water_dir=args.water_dir.resolve(), water_result=args.water_result,
             unit_dir=args.unit_dir.resolve(), omm_dir=args.omm_unit_dir.resolve(), out=args.out, rt=rt,
