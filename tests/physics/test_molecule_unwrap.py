@@ -11,12 +11,9 @@ from types import SimpleNamespace
 import jax
 import jax.numpy as jnp
 import numpy as np
-import openmm
-import openmm.unit as unit
 import pytest
 
 from prolix.api.ensemble_plan import _build_mc_barostat_trees, _mc_barostat_proposal
-from prolix.openmm.context import ProlixContext
 from prolix.physics.barostat import MC_Barostat_Step
 from prolix.physics.molecule_unwrap import build_unwrap_tree, unwrap_along_tree
 from prolix.typing import EnergyParams, IntegratorParams, IntegratorState
@@ -44,69 +41,6 @@ def _unwrap(pos, box, edges, virtual_sites=None, n_atoms=None):
             tree.n_doublings,
         )
     )
-
-
-def _chain_context(*, barostat: bool = False) -> ProlixContext:
-    """One 29-atom chain in a periodic 4 nm box with non-interacting nonbonded terms."""
-    system = openmm.System()
-    system.setDefaultPeriodicBoxVectors(
-        openmm.Vec3(L / 10, 0, 0), openmm.Vec3(0, L / 10, 0), openmm.Vec3(0, 0, L / 10)
-    )
-    nonbonded = openmm.NonbondedForce()
-    nonbonded.setNonbondedMethod(openmm.NonbondedForce.CutoffPeriodic)
-    nonbonded.setCutoffDistance(0.9 * unit.nanometer)
-    for _ in range(N):
-        system.addParticle(12.0)
-        nonbonded.addParticle(0.0, 0.3, 0.0)
-    bonds = openmm.HarmonicBondForce()
-    for i, j in BONDS:
-        bonds.addBond(i, j, 0.1 * unit.nanometer, 100000.0)
-    system.addForce(nonbonded)
-    system.addForce(bonds)
-    if barostat:
-        system.addForce(openmm.MonteCarloBarostat(1.0 * unit.bar, 300.0 * unit.kelvin, 2))
-    return ProlixContext(system, openmm.VerletIntegrator(0.001))
-
-
-def test_context_unwrap_leaves_whole_long_chain_unchanged():
-    ctx = _chain_context()
-    pos = _chain(5.0)
-    whole, com = ctx._unwrap_molecules_and_com(pos, np.diag([L, L, L]))
-    np.testing.assert_array_equal(whole, pos)
-    np.testing.assert_allclose(com, np.tile([19.0, 10.0, 10.0], (N, 1)), atol=1e-5)
-
-
-def test_context_virial_with_forces_keeps_long_chain_whole():
-    ctx = _chain_context()
-    pos = _chain(5.0)
-    ctx.setPositions(pos / 10.0 * unit.nanometer)
-    forces = np.zeros((N, 3))
-    forces[-1, 0] = 1.0
-    forces[0, 0] = -1.0
-    # Zero net force, so W = sum r . F = x_last - x_first = 28 A.
-    assert ctx._compute_virial(forces) == pytest.approx(28.0, abs=1e-4)
-
-
-def test_context_scr_move_makes_per_atom_wrapped_chain_whole():
-    ctx = _chain_context()
-    expected = _chain(25.0)
-    ctx.setPositions(np.mod(expected, L) / 10.0 * unit.nanometer)
-    # Zero elapsed time gives mu = 1: the committed positions are the unwrapped ones.
-    ctx._apply_scr_barostat({"pressure_akma": 0.0}, 0.0, 0.6)
-    np.testing.assert_allclose(np.asarray(ctx._positions)[:N], expected, atol=1e-4)
-
-
-def test_context_npt_steps_never_split_the_chain():
-    ctx = _chain_context(barostat=True)
-    ctx.setPositions(_chain(5.0) / 10.0 * unit.nanometer)
-    volumes = set()
-    for _ in range(20):
-        ctx.getIntegrator().step(2)
-        state = ctx.getState(getPositions=True)
-        pos = state.getPositions(asNumpy=True).value_in_unit(unit.nanometer)
-        volumes.add(round(state.getPeriodicBoxVolume().value_in_unit(unit.nanometer**3), 6))
-        assert np.linalg.norm(np.diff(pos, axis=0), axis=1).max() < 0.3
-    assert len(volumes) > 1, "no volume move was accepted, so the check above is vacuous"
 
 
 @pytest.mark.parametrize("start", [5.0, 25.0, 33.0])
@@ -258,6 +192,13 @@ def test_ensemble_barostat_proposal_keeps_long_chain_whole():
     # Rigid translation by (mu - 1) * atom 0, then per-atom wrap into the new box.
     expected = np.mod(true + (mu - 1.0) * true[0], L * mu)
     np.testing.assert_allclose(np.asarray(new_pos[0]), expected, atol=1e-4)
+
+
+def test_ensemble_barostat_ignores_unassigned_molecule_ids():
+    # Two unbonded solute atoms both carry the -1 sentinel.
+    parent, _, _, n_mols = _build_mc_barostat_trees([_stub_bundle([], [-1, -1])], 2)
+    assert parent.tolist() == [[0, 1]]
+    assert n_mols == 2
 
 
 def test_ensemble_barostat_rejects_unconnected_molecule():

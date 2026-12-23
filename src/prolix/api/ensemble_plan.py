@@ -929,6 +929,8 @@ def _build_mc_barostat_trees(
         real = np.flatnonzero(np.asarray(bundle.atom_mask[:n_atoms]).astype(bool))
         ids = np.asarray(mol_id)
         real = real[real < ids.shape[0]]
+        # Negative ids mean "no molecule assigned" (``cosolvent_mol_id`` marks solute -1).
+        real = real[ids[real] >= 0]
         pairs = np.unique(np.stack([ids[real], tree.molecule[real]], axis=1), axis=0)
         if len(np.unique(pairs[:, 0])) != len(pairs):
             msg = (
@@ -969,9 +971,8 @@ def _mc_barostat_proposal(
     Returns:
         ``(positions, boxes)``; positions are wrapped per atom into the new boxes.
     """
-    whole = jax.vmap(unwrap_along_tree, in_axes=(0, 0, 0, None))(
-        pos, box_b, parent_b, n_doublings
-    )
+    # ``n_doublings`` is closed over: it must stay a static Python int.
+    whole = jax.vmap(lambda p, b, t: unwrap_along_tree(p, b, t, n_doublings))(pos, box_b, parent_b)
     anc = jnp.take_along_axis(pos, root_b[:, :, None], axis=1)
     intra = whole - anc
     if is_triclinic:
