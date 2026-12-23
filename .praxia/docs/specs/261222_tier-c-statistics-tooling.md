@@ -193,7 +193,7 @@ Order is Task 1, then Task 2, then Task 3.
 Depends on Tasks 1 and 2.
 
 1. Add `compute_water_static_dielectric` (FR-6). It returns `eps`, `per_build_eps`, `n_builds`, `n_eff`, `g`, `mean_m_sq_ratio` and `descriptive_only`, and accepts positions `(B, T, N, 3)` in Å. Slice water indices to `spec.n_waters` and charges to `spec.n_real_atoms`, after the FR-6 atom-count check.
-2. Extend `compare_protein_ensembles` (FR-7); leave existing keys untouched.
+2. Extend `compare_protein_ensembles` (FR-7); leave existing keys untouched, except that the two Pearson r keys and the H-bond MAE are None with a reason when undefined, instead of 1.0 or 0.0 (D-07).
 3. Test the wrapper with a stub `spec` built from `types.SimpleNamespace` (including one extra atom), and the comparison with synthetic AR(1) pooled arrays. Use `pytest.importorskip("openmm")`.
 
 ## Diagram
