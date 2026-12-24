@@ -19,7 +19,7 @@ def test_mc_barostat_basic():
         momentum=jnp.zeros_like(pos),
         force=jnp.zeros_like(pos),
         mass=jnp.ones(2),
-        rng=rng,
+        rng=key,
         box=box,
         step_count=0
     )
