@@ -5,8 +5,10 @@ from collections.abc import Callable
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from prolix.physics import explicit_corrections, pbc
+from prolix.physics.molecule_unwrap import build_unwrap_tree, unwrap_along_tree
 from prolix.physics.step_base import Step
 from prolix.physics.units import AKMA_PRESSURE_PER_BAR, BAR_PER_AKMA_PRESSURE
 from prolix.typing import IntegratorParams, IntegratorState
@@ -40,6 +42,7 @@ class MC_Barostat_Step(Step):
     atom_mask: tuple[bool, ...] | None = eqx.field(default=None, static=True, converter=_mask_converter)
     anisotropic: bool = eqx.field(static=True, default=False)
     barostat_mode: str = eqx.field(static=True, default="isotropic")
+    bonds: tuple[tuple[int, int], ...] | None = eqx.field(static=True, default=None)
 
     def __init__(
         self,
@@ -51,7 +54,23 @@ class MC_Barostat_Step(Step):
         atom_mask: jnp.ndarray | tuple[bool, ...] | None = None,
         anisotropic: bool = False,
         barostat_mode: str = "isotropic",
+        bonds: jnp.ndarray | tuple[tuple[int, int], ...] | None = None,
     ):
+        """Build the step.
+
+        Args:
+            barostat_interval: Steps between volume moves.
+            pressure: Target pressure.
+            energy_fn: ``(positions, box) -> energy``.
+            n_molecules: Molecule count for the ideal-gas term.
+            volume_scale_factor: Maximum fractional volume change.
+            atom_mask: True for real atoms.
+            anisotropic: Unsupported.
+            barostat_mode: Only ``"isotropic"``.
+            bonds: ``(M, 2)`` bonded and constrained atom pairs, needed to keep molecules
+                whole under PBC. Required to apply the step; pass an empty ``(0, 2)``
+                array for a monatomic system.
+        """
         if anisotropic or str(barostat_mode).lower() != "isotropic":
             raise NotImplementedError(
                 "Anisotropic / semi-isotropic barostat scaling is not supported; use barostat_mode='isotropic'."
@@ -62,6 +81,11 @@ class MC_Barostat_Step(Step):
         self.n_molecules = n_molecules
         self.volume_scale_factor = volume_scale_factor
         self.atom_mask = _mask_converter(atom_mask)
+        self.bonds = (
+            None
+            if bonds is None
+            else tuple((int(i), int(j)) for i, j in np.asarray(bonds).reshape(-1, 2).tolist())
+        )
         self.anisotropic = False
         self.barostat_mode = "isotropic"
 
@@ -86,6 +110,18 @@ class MC_Barostat_Step(Step):
         n_atoms = int(current_pos.shape[0])
         num_segments = max(int(self.n_molecules), n_atoms)
 
+        if self.bonds is None:
+            raise ValueError(
+                "MC Barostat requires `bonds` (bonded and constrained atom pairs) to keep "
+                "molecules whole under PBC; pass an empty (0, 2) array if there are none."
+            )
+        if any(not 0 <= i < n_atoms for pair in self.bonds for i in pair):
+            raise ValueError(f"MC Barostat `bonds` index outside 0..{n_atoms - 1}.")
+        real = self.atom_mask if self.atom_mask is not None else (True,) * n_atoms
+        tree = build_unwrap_tree(
+            n_atoms, [(i, j) for i, j in self.bonds if real[i] and real[j]]
+        )
+
         def attempt_barostat(state_tuple):
             current_pos, current_box, key = state_tuple
             
@@ -106,17 +142,10 @@ class MC_Barostat_Step(Step):
                 mask_bool = jnp.ones((n_atoms,), dtype=jnp.bool_)
             mask_col = mask_bool[:, None].astype(current_pos.dtype)
 
-            # Anchor atom index per molecule (smallest real atom index in each molecule)
-            atom_ids = jnp.where(mask_bool, jnp.arange(n_atoms, dtype=jnp.int32), n_atoms - 1)
-            anchor_per_mol = jax.ops.segment_min(
-                atom_ids, molecule_indices_flat, num_segments=num_segments
+            # Make molecules whole along the bond graph (never against a single anchor)
+            unwrapped_pos = unwrap_along_tree(
+                current_pos, current_box, jnp.asarray(tree.parent), tree.n_doublings
             )
-            anchor_per_mol = jnp.clip(anchor_per_mol, 0, max(n_atoms - 1, 0))
-            anchor_pos = current_pos[anchor_per_mol[molecule_indices_flat]]
-
-            # Unwrap each atom relative to its molecule's anchor atom via minimum image
-            rel_disp = pbc.minimum_image_displacement(current_pos, anchor_pos, current_box)
-            unwrapped_pos = anchor_pos + rel_disp
 
             # Sum unwrapped positions and count real atoms for each molecule
             molecule_sums = jax.ops.segment_sum(

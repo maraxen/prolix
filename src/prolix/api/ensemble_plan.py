@@ -94,6 +94,7 @@ from prolix.physics.lj_pme import (
     lj_pme_self_energy,
     resolve_ljpme_parameters,
 )
+from prolix.physics.molecule_unwrap import build_unwrap_tree, bundle_edges, unwrap_along_tree
 from prolix.physics.nonbonded_config import (
     NonbondedEngine,
     engine_flags,
@@ -898,6 +899,87 @@ def _wrap_triclinic_ep(pts: jax.Array, box_mat_b: jax.Array) -> jax.Array:
     s = jnp.matmul(pts, b_inv, precision=jax.lax.Precision.HIGHEST)
     s_w = s - jnp.floor(s)
     return jnp.matmul(s_w, box_mat_b, precision=jax.lax.Precision.HIGHEST)
+
+
+def _build_mc_barostat_trees(
+    bundles: Sequence[Any], n_atoms: int
+) -> tuple[jax.Array, jax.Array, int, int]:
+    """Per-replica bond-graph unwrap trees for the batched MC barostat (host only).
+
+    Replicas may differ in topology, so each gets its own tree. Padding atoms are
+    their own root and therefore never move relative to themselves.
+
+    Args:
+        bundles: One ``MolecularBundle`` per replica.
+        n_atoms: Padded atom count ``N`` of the integration prefix.
+
+    Returns:
+        ``(parent, root, n_doublings, n_molecules)`` with ``parent`` and ``root`` of
+        shape ``(B, N)``; ``n_molecules`` counts the first replica's real molecules.
+
+    Raises:
+        ValueError: If a ``molecule_id`` group is not connected by bonds, constraints
+            or rigid water, so it could not be moved as one whole molecule.
+    """
+    trees = [build_unwrap_tree(n_atoms, bundle_edges(b, n_atoms)) for b in bundles]
+    for rep, (bundle, tree) in enumerate(zip(bundles, trees, strict=True)):
+        mol_id = getattr(bundle, "molecule_id", None)
+        if mol_id is None:
+            continue
+        real = np.flatnonzero(np.asarray(bundle.atom_mask[:n_atoms]).astype(bool))
+        ids = np.asarray(mol_id)
+        real = real[real < ids.shape[0]]
+        # Negative ids mean "no molecule assigned" (``cosolvent_mol_id`` marks solute -1).
+        real = real[ids[real] >= 0]
+        pairs = np.unique(np.stack([ids[real], tree.molecule[real]], axis=1), axis=0)
+        if len(np.unique(pairs[:, 0])) != len(pairs):
+            msg = (
+                f"MC barostat: replica {rep} has a molecule_id group that bonds, constraints "
+                "and water_indices do not connect, so it cannot be kept whole."
+            )
+            raise ValueError(msg)
+    real0 = np.flatnonzero(np.asarray(bundles[0].atom_mask[:n_atoms]).astype(bool))
+    n_molecules = max(1, len(np.unique(trees[0].root[real0])))
+    return (
+        jnp.asarray(np.stack([t.parent for t in trees]), dtype=jnp.int32),
+        jnp.asarray(np.stack([t.root for t in trees]), dtype=jnp.int32),
+        max(t.n_doublings for t in trees),
+        n_molecules,
+    )
+
+
+def _mc_barostat_proposal(
+    pos: jax.Array,
+    box_b: jax.Array,
+    mu: jax.Array,
+    parent_b: jax.Array,
+    root_b: jax.Array,
+    n_doublings: int,
+    is_triclinic: bool,
+) -> tuple[jax.Array, jax.Array]:
+    """Scale the box by ``mu`` and translate each whole molecule with its root atom.
+
+    Args:
+        pos: ``(B, N, 3)`` positions, possibly wrapped per atom.
+        box_b: ``(B, 3)`` or ``(B, 3, 3)`` boxes.
+        mu: ``(B,)`` linear scale factors.
+        parent_b: ``(B, N)`` unwrap-tree parents.
+        root_b: ``(B, N)`` unwrap-tree roots.
+        n_doublings: Static pointer-doubling count.
+        is_triclinic: Whether ``box_b`` holds matrices.
+
+    Returns:
+        ``(positions, boxes)``; positions are wrapped per atom into the new boxes.
+    """
+    # ``n_doublings`` is closed over: it must stay a static Python int.
+    whole = jax.vmap(lambda p, b, t: unwrap_along_tree(p, b, t, n_doublings))(pos, box_b, parent_b)
+    anc = jnp.take_along_axis(pos, root_b[:, :, None], axis=1)
+    intra = whole - anc
+    if is_triclinic:
+        bx_prop = box_b * mu[:, None, None]
+        return _wrap_triclinic_ep(anc * mu[:, None, None] + intra, bx_prop), bx_prop
+    bx_prop = box_b * mu[:, None]
+    return jnp.mod(anc * mu[:, None, None] + intra, bx_prop[:, None, :]), bx_prop
 
 
 def _spread_and_gather_ljpme_order5_soa(
@@ -2091,30 +2173,9 @@ class EnsemblePlan(Generic[_TrajT_co]):
         lam_flat = jnp.ones((1,), dtype=jnp.float32)
         in_b_pre = (True,) * (12 + (3 if has_cons else 0))
 
-        # Molecular anchor map for rigid-safe isotropic MC barostat (MK-74)
-        mol_id_0 = getattr(bundles[0], "molecule_id", None)
-        if mol_id_0 is not None and int(mol_id_0.shape[0]) >= N:
-            mid_np = np.asarray(mol_id_0[:N], dtype=np.int32)
-            first_atom_by_mol: dict[int, int] = {}
-            anchor_np = np.arange(N, dtype=np.int32)
-            for ai in range(n_act):
-                m_val = int(mid_np[ai])
-                if m_val not in first_atom_by_mol:
-                    first_atom_by_mol[m_val] = ai
-                anchor_np[ai] = first_atom_by_mol[m_val]
-            n_mols_baro = max(1, len(first_atom_by_mol))
-        else:
-            anchor_np = np.arange(N, dtype=np.int32)
-            if wi_b.shape[1] > 0:
-                w0_np = np.asarray(wi_b[0])
-                wm0_np = np.asarray(wm_b[0])
-                for wi_k in range(w0_np.shape[0]):
-                    if wm0_np[wi_k] > 0:
-                        o_i, h1_i, h2_i = int(w0_np[wi_k, 0]), int(w0_np[wi_k, 1]), int(w0_np[wi_k, 2])
-                        anchor_np[h1_i] = o_i
-                        anchor_np[h2_i] = o_i
-            n_mols_baro = max(1, len(set(anchor_np[:n_act].tolist())))
-        anchor_idx_j = jnp.asarray(anchor_np, dtype=jnp.int32)
+        # Bond-graph trees so the isotropic MC barostat moves molecules whole (MK-74)
+        if press_atm is not None:
+            parent_b, root_b, baro_n_doublings, n_mols_baro = _build_mc_barostat_trees(bundles, N)
         box_flat_elems = 9 if is_triclinic else 3
 
         def _inv_for_n(inv_pad: Any) -> Any:
@@ -2751,18 +2812,13 @@ class EnsemblePlan(Generic[_TrajT_co]):
                         dlnv = (u_pair[:, 0] - 0.5) * 0.004
                         dlnv_st = dlnv.astype(state_dtype)
                         mu = jnp.exp(dlnv_st / 3.0)
-                        anc = pos_cur[:, anchor_idx_j, :]
-                        intra = pos_cur - anc
+                        pos_wrapped, bx_prop = _mc_barostat_proposal(
+                            pos_cur, bx_b, mu, parent_b, root_b, baro_n_doublings, is_triclinic
+                        )
                         if is_triclinic:
-                            bx_prop = bx_b * mu[:, None, None]
-                            intra = _seq_mic_triclinic_ep(intra, bx_b)
-                            pos_wrapped = _wrap_triclinic_ep(anc * mu[:, None, None] + intra, bx_prop)
                             v_old = bx_b[:, 0, 0] * bx_b[:, 1, 1] * bx_b[:, 2, 2]
                             v_new = bx_prop[:, 0, 0] * bx_prop[:, 1, 1] * bx_prop[:, 2, 2]
                         else:
-                            bx_prop = bx_b * mu[:, None]
-                            intra = intra - bx_b[:, None, :] * jnp.round(intra / bx_b[:, None, :])
-                            pos_wrapped = jnp.mod(anc * mu[:, None, None] + intra, bx_prop[:, None, :])
                             v_old = jnp.prod(bx_b, axis=-1)
                             v_new = jnp.prod(bx_prop, axis=-1)
                         pos_prop = jnp.where(am_b[:, :, None], pos_wrapped, pos_cur)

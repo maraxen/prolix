@@ -282,6 +282,7 @@ def test_mc_barostat_step_pad_safe_and_straddling_molecule_unwrap():
         n_molecules=2,
         volume_scale_factor=0.15,
         atom_mask=atom_mask,
+        bonds=[(0, 1), (2, 3)],
     )
     state = IntegratorState(
         positions=pos,

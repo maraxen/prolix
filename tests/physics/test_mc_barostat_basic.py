@@ -37,7 +37,7 @@ def test_mc_barostat_basic():
     )
     
     # Barostat step: attempt every 2 steps
-    barostat = MC_Barostat_Step(barostat_interval=2, pressure=1.0, energy_fn=energy_fn, n_molecules=2)
+    barostat = MC_Barostat_Step(barostat_interval=2, pressure=1.0, energy_fn=energy_fn, n_molecules=2, bonds=[])
     
     # Step 1: Count should increment, but no barostat move
     state1 = barostat.apply(state, params)
