@@ -1,4 +1,8 @@
-"""Batched simulation core for Prolix.
+"""Batched simulation core for Prolix (deprecated, removal in v2.0).
+
+Use :class:`prolix.api.EnsemblePlan` or :class:`prolix.openmm.ProlixBatchSimulation`
+for new code. The entry points here emit ``DeprecationWarning`` and are otherwise
+unchanged.
 
 Neighbor-list Langevin steps (:func:`make_langevin_step_nl`,
 :func:`make_langevin_step_nl_dynamic`) evaluate potential energy and its
@@ -12,8 +16,11 @@ fills ``potential_energy`` from the fused kernel.
 from __future__ import annotations
 
 import dataclasses
+import functools
+import inspect
+import warnings
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import jax
 import jax.numpy as jnp
@@ -30,8 +37,6 @@ from prolix.padding import precompute_dense_exclusions
 from prolix.physics import pbc
 from prolix.physics.constraints import project_momenta, project_positions
 from prolix.physics.md_potential_bundle import value_energy_and_grad_energy
-from prolix.physics.settle import settle_positions, settle_velocities
-from prolix.physics.solvation import fix_water_geometry_padded
 from prolix.simulate import AKMA_TIME_UNIT_FS, BOLTZMANN_KCAL
 from prolix.typing import IntegratorState as _LangevinState
 from prolix.typing import PaddedSystem
@@ -39,13 +44,35 @@ from prolix.typing import PaddedSystem
 if TYPE_CHECKING:
     from jax_md.util import Array
 
+_REPLACEMENT = (
+    "Use prolix.api.EnsemblePlan.from_bundles(...).run(...) or "
+    "prolix.openmm.ProlixBatchSimulation instead."
+)
+
 T = TypeVar("T")
+
+
+def _deprecated[F: Callable[..., Any]](fn: F) -> F:
+    """Warn on use of a legacy entry point; in-module callers use ``inspect.unwrap``."""
+
+    name = fn.__name__  # ty: ignore[unresolved-attribute]
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        warnings.warn(
+            f"prolix.batched_simulate.{name} is deprecated and will be removed in v2.0. "
+            f"{_REPLACEMENT}",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return fn(*args, **kwargs)
+
+    return cast("F", wrapper)
 
 
 def __getattr__(name: str):
     """Emit deprecation warning for legacy LangevinState import path."""
     if name == "LangevinState":
-        import warnings
         warnings.warn(
             "Importing LangevinState from prolix.batched_simulate is deprecated as of v1.1. "
             "Import from prolix.types.integrators instead.",
@@ -66,6 +93,7 @@ def __getattr__(name: str):
 DEFAULT_RECENTER_EVERY: int = 100  # steps between COM re-centering
 
 
+@_deprecated
 def recenter_com(
     positions: Array,
     masses: Array,
@@ -95,6 +123,10 @@ def recenter_com(
     return positions - com
 
 
+_recenter_com = inspect.unwrap(recenter_com)
+
+
+@_deprecated
 def remove_rotation_kabsch(
     positions: Array,
     reference: Array,
@@ -136,6 +168,10 @@ def remove_rotation_kabsch(
     return positions @ R_opt.T
 
 
+_remove_rotation_kabsch = inspect.unwrap(remove_rotation_kabsch)
+
+
+@_deprecated
 def apply_com_correction(
     positions: Array,
     masses: Array,
@@ -163,9 +199,9 @@ def apply_com_correction(
         (N, 3) corrected positions (unchanged if not at a correction step).
     """
     def _do_correction(r):
-        r_centered = recenter_com(r, masses, mask)
+        r_centered = _recenter_com(r, masses, mask)
         if remove_rotation:
-            r_centered = remove_rotation_kabsch(
+            r_centered = _remove_rotation_kabsch(
                 r_centered, reference, masses, mask,
             )
         return r_centered
@@ -184,64 +220,7 @@ def apply_com_correction(
     )
 
 
-def check_position_sanity(
-    positions: Array,
-    atom_mask: Array,
-    max_magnitude: float,
-    stage: str,
-    system_names: list[str] | None = None,
-) -> None:
-    """Assert no real atom exceeds max_magnitude. Hard error if violated.
-
-    This runs on the host (Python side) using concrete arrays.
-    Reports per-system diagnostics before raising so the user knows
-    which system(s) exploded.
-
-    Args:
-        positions: (B, N, 3) or (N, 3) atom coordinates.
-        atom_mask: (B, N) or (N,) boolean mask for real atoms (padding_atoms=0).
-        max_magnitude: Maximum allowed coordinate magnitude (Å).
-        stage: Description of the simulation stage (for logging).
-        system_names: Optional list of system names for diagnostics.
-
-    Raises:
-        RuntimeError: If any real atom coordinate exceeds max_magnitude Å.
-    """
-    import logging as _logging
-    _log = _logging.getLogger("check_position_sanity")
-
-    # positions: (B, N, 3) or (N, 3); atom_mask: (B, N) or (N,)
-    if positions.ndim == 2:
-        positions = positions[None, ...]
-        atom_mask = atom_mask[None, ...]
-    B = positions.shape[0]
-
-    failed_systems = []
-    for i in range(B):
-        real_mask = atom_mask[i] > 0  # (N,)
-        real_pos_i = positions[i][real_mask]  # (n_real, 3)
-        if real_pos_i.size == 0:
-            continue
-        max_abs_i = float(jnp.max(jnp.abs(real_pos_i)))
-        name = system_names[i] if system_names and i < len(system_names) else f"sys_{i}"
-        if max_abs_i > max_magnitude:
-            _log.error(
-                "  [%s] %s: max|coord|=%.1f Å  EXCEEDED %.0f Å threshold",
-                stage, name, max_abs_i, max_magnitude,
-            )
-            failed_systems.append((name, max_abs_i))
-        else:
-            _log.info(
-                "  [%s] %s: max|coord|=%.1f Å  OK",
-                stage, name, max_abs_i,
-            )
-
-    if failed_systems:
-        details = ", ".join(f"{n}={v:.1f}Å" for n, v in failed_systems)
-        raise RuntimeError(
-            f"MD Explosion detected at {stage} stage! "
-            f"{len(failed_systems)}/{B} systems exceeded {max_magnitude} Å: {details}"
-        )
+_apply_com_correction = inspect.unwrap(apply_com_correction)
 
 
 def _temperature_schedule(start: float, end: float, n_steps: int) -> Array:
@@ -272,6 +251,7 @@ def _restraint_schedule(k_start: float, k_end: float, n_steps: int) -> Array:
     return jnp.linspace(k_start, k_end, n_steps)
 
 
+@_deprecated
 def make_langevin_step(
     dt: float,
     kT: float,
@@ -451,6 +431,10 @@ def make_langevin_step(
     return step_fn
 
 
+_make_langevin_step = inspect.unwrap(make_langevin_step)
+
+
+@_deprecated
 def make_langevin_step_nl(
     dt: float, kT: float, gamma: float,
     energy_fn: Callable | None = None,
@@ -570,6 +554,10 @@ def make_langevin_step_nl(
 
     return step_fn
 
+
+_make_langevin_step_nl = inspect.unwrap(make_langevin_step_nl)
+
+@_deprecated
 def make_langevin_step_nl_fused(
     dt: float, kT: float, gamma: float,
 ) -> Callable:
@@ -675,6 +663,7 @@ def make_langevin_step_nl_fused(
 
     return step_fn
 
+@_deprecated
 def safe_map(fn: Callable[[T], Any], batch: T, chunk_size: int | None = 1) -> Any:
     """Safely map a function over a batch, falling back to sequential execution for memory.
 
@@ -757,6 +746,9 @@ def safe_map(fn: Callable[[T], Any], batch: T, chunk_size: int | None = 1) -> An
 
     return jax.tree_util.tree_map(unchunk, results)
 
+
+_safe_map = inspect.unwrap(safe_map)
+
 def _selective_restraint_energy(r, r_ref, k, atom_mask, selection_mask):
     """Harmonic position restraint on a specific subset of atoms.
 
@@ -774,6 +766,7 @@ def _selective_restraint_energy(r, r_ref, k, atom_mask, selection_mask):
     dr = (r - r_ref) * atom_mask[:, None] * selection_mask[:, None]
     return 0.5 * k * jnp.sum(dr ** 2)
 
+@_deprecated
 def batched_minimize(
     batch: PaddedSystem,
     max_steps: int = 5000,
@@ -1060,7 +1053,7 @@ def batched_minimize(
 
     # L-BFGS is vmap-compatible (jaxopt uses lax.while_loop internally).
     # Previous chunk_size=1 restriction was removed after verifying vmap works.
-    results = safe_map(minimize_single, batch, chunk_size=chunk_size)
+    results = _safe_map(minimize_single, batch, chunk_size=chunk_size)
     return results[0], results[1], results[2]
 
 def batched_equilibrate(
@@ -1075,12 +1068,12 @@ def batched_equilibrate(
     """Equilibrate a batch of systems using a staged ramp protocol.
 
     .. deprecated:: 0.0.1
-       Use :func:`make_langevin_step` or higher-level simulation APIs instead.
+       Use :class:`prolix.api.EnsemblePlan` or
+       :class:`prolix.openmm.ProlixBatchSimulation` instead.
     """
-    import warnings
     warnings.warn(
-        "batched_equilibrate is deprecated and will be removed in a future version. "
-        "Use make_langevin_step or other production-ready APIs.",
+        "batched_equilibrate is deprecated and will be removed in v2.0. "
+        f"{_REPLACEMENT}",
         DeprecationWarning,
         stacklevel=2,
     )
@@ -1218,7 +1211,7 @@ def batched_equilibrate(
     B = positions.shape[0]
     keys = jax.random.split(rng, B)
     
-    results = safe_map(equilibrate_single, (system_index, positions, keys), chunk_size=chunk_size)  # ty: ignore[invalid-argument-type]  # Debt #4137
+    results = _safe_map(equilibrate_single, (system_index, positions, keys), chunk_size=chunk_size)  # ty: ignore[invalid-argument-type]  # Debt #4137
     return results
 
 def batched_produce(
@@ -1230,7 +1223,6 @@ def batched_produce(
     chunk_size: int | None = None
 ) -> tuple[_LangevinState, Array]:
     """Produces trajectory for a batch of padded systems."""
-    import warnings
     warnings.warn(
         "batched_produce is deprecated as of v1.1 and will be removed in v2.0. "
         "Use EnsemblePlan.from_bundles(...).run(...) instead. "
@@ -1243,7 +1235,7 @@ def batched_produce(
     kT = temperature_k * BOLTZMANN_KCAL
     gamma = 1.0 * AKMA_TIME_UNIT_FS * 1e-3
     
-    step_fn = make_langevin_step(dt, kT, gamma)
+    step_fn = _make_langevin_step(dt, kT, gamma)
     
     def produce_single(args: tuple[PaddedSystem, _LangevinState]) -> tuple[_LangevinState, Array]:
         sys, s = args
@@ -1258,9 +1250,10 @@ def batched_produce(
         final_s, traj = lax.scan(save_step, s, None, length=n_saves)
         return final_s, traj
         
-    return safe_map(produce_single, (batch, state), chunk_size=chunk_size)
+    return _safe_map(produce_single, (batch, state), chunk_size=chunk_size)
 
 
+@_deprecated
 def safe_map_no_output(
     fn: Callable[[T], Any], batch: T, chunk_size: int | None = 1
 ) -> Any:
@@ -1321,6 +1314,10 @@ def safe_map_no_output(
     return jax.tree_util.tree_map(unchunk, results)
 
 
+_safe_map_no_output = inspect.unwrap(safe_map_no_output)
+
+
+@_deprecated
 def batched_produce_streaming(
     unique_batch: PaddedSystem,
     system_index: jax.Array,
@@ -1378,7 +1375,7 @@ def batched_produce_streaming(
     kT = temperature_k * BOLTZMANN_KCAL
     gamma = 1.0 * AKMA_TIME_UNIT_FS * 1e-3
 
-    step_fn = make_langevin_step(dt, kT, gamma)
+    step_fn = _make_langevin_step(dt, kT, gamma)
 
     # Get batch size for index computation
     B = state.positions.shape[0]
@@ -1395,7 +1392,7 @@ def batched_produce_streaming(
         # FlashMD uses sparse exclusions — no dense precomputation needed
 
         # Reference frame for rotation removal: COM-centered initial positions
-        ref_positions = recenter_com(s.positions, sys.masses, mask=sys.atom_mask)
+        ref_positions = _recenter_com(s.positions, sys.masses, mask=sys.atom_mask)
 
         # Adjust for resumed production
         remaining_saves = n_saves - start_frame
@@ -1420,7 +1417,7 @@ def batched_produce_streaming(
                         s_md, step_i = step_carry
                         s_next = step_fn(sys, s_md)
                         # COM re-centering (positions only, no velocity touch)
-                        r_corrected = apply_com_correction(
+                        r_corrected = _apply_com_correction(
                             s_next.positions, sys.masses, ref_positions,
                             step_i, recenter_every, remove_rotation,
                             mask=sys.atom_mask,
@@ -1470,7 +1467,7 @@ def batched_produce_streaming(
                 def single_step(step_carry, _):
                     s_inner, step_i = step_carry
                     s_next = step_fn(sys, s_inner)
-                    r_corrected = apply_com_correction(
+                    r_corrected = _apply_com_correction(
                         s_next.positions, sys.masses, ref_positions,
                         step_i, recenter_every, remove_rotation,
                         mask=sys.atom_mask,
@@ -1512,7 +1509,7 @@ def batched_produce_streaming(
     # Build batch indices for the callback
     batch_indices = jnp.arange(B)
 
-    return safe_map_no_output(
+    return _safe_map_no_output(
         produce_single_streaming,
         (system_index, state, batch_indices),
         chunk_size=chunk_size,
@@ -1523,6 +1520,7 @@ def batched_produce_streaming(
 # Neighbor-list aware variants
 # ---------------------------------------------------------------------------
 
+@_deprecated
 def build_neighbor_list_jaxmd(
     positions: Array,
     cutoff: float = 20.0,
@@ -1561,6 +1559,7 @@ def build_neighbor_list_jaxmd(
     return nbrs, neighbor_fn
 
 
+@_deprecated
 def build_batched_neighbor_list_jaxmd(
     batch_positions: Array,
     cutoff: float = 20.0,
@@ -1618,6 +1617,7 @@ def build_batched_neighbor_list_jaxmd(
     return batched_nbrs, neighbor_fn
 
 
+@_deprecated
 def make_langevin_step_nl_dynamic(
     dt: float, kT: float, gamma: float,
     energy_fn: Callable | None = None,
@@ -1704,7 +1704,9 @@ def make_langevin_step_nl_dynamic(
         
         def _perform_update(args):
             r_val, nbrs_val = args
-            return nbrs_val.update(r_val.astype(jnp.float32))
+            # Match the allocation dtype: jax_md's update() lax.cond rejects a
+            # float32 position against a float64 reference_position (x64).
+            return nbrs_val.update(r_val.astype(nbrs_val.reference_position.dtype))
             
         def _skip_update(args):
             _, nbrs_val = args
@@ -1716,7 +1718,8 @@ def make_langevin_step_nl_dynamic(
         new_last_update_positions = jnp.where(should_update, r, last_upd)
 
         # Accumulate overflow flag
-        did_overflow = state.did_overflow | new_nbrs.did_buffer_overflow
+        # did_buffer_overflow is a uint8 error bitmask; keep the carry boolean.
+        did_overflow = state.did_overflow | new_nbrs.did_buffer_overflow.astype(bool)
 
         new_state = _LangevinState(
             positions=r,
@@ -1735,6 +1738,10 @@ def make_langevin_step_nl_dynamic(
     return step_fn
 
 
+_make_langevin_step_nl_dynamic = inspect.unwrap(make_langevin_step_nl_dynamic)
+
+
+@_deprecated
 def build_neighbor_list(
     positions,
     n_real: int,
@@ -1776,6 +1783,7 @@ def build_neighbor_list(
     return jnp.array(neighbor_idx), max_k
 
 
+@_deprecated
 def batched_equilibrate_nl(
     batch: PaddedSystem,
     neighbor_idx: Array,
@@ -1807,7 +1815,7 @@ def batched_equilibrate_nl(
     kT = temperature_k * BOLTZMANN_KCAL
     gamma = 1.0 * AKMA_TIME_UNIT_FS * 1e-3
 
-    step_fn = make_langevin_step_nl(dt, kT, gamma, energy_fn=energy_fn)
+    step_fn = _make_langevin_step_nl(dt, kT, gamma, energy_fn=energy_fn)
 
     leaves, _ = jax.tree_util.tree_flatten(batch)
     B = leaves[0].shape[0]
@@ -1842,79 +1850,8 @@ def batched_equilibrate_nl(
         final_s, _ = lax.scan(scan_step, state, None, length=n_steps)
         return final_s
 
-    return safe_map(
+    return _safe_map(
         equilibrate_single, (batch, neighbor_idx, keys),
-        chunk_size=chunk_size,
-    )
-
-
-def batched_produce_streaming_nl(
-    batch: PaddedSystem,
-    neighbor_idx: Array,
-    state: _LangevinState,
-    n_saves: int,
-    steps_per_save: int,
-    write_fn: Callable,
-    temperature_k: float = 310.15,
-    chunk_size: int | None = None,
-    energy_fn: Callable | None = None,
-) -> _LangevinState:
-    """Produce trajectory with streaming IO using neighbor-list energy.
-
-    Same as batched_produce_streaming but uses O(N*K) energy via NL.
-    Defaults to single_padded_energy_nl_cvjp for best gradient performance.
-
-    Args:
-        batch: Batched padded systems (B, N, 3).
-        neighbor_idx: Batched neighbor lists (B, N, K) int32.
-        state: Initial Langevin state from equilibration.
-        n_saves: Number of trajectory frames to save.
-        steps_per_save: MD steps between saves.
-        write_fn: Host callback (positions, batch_idx, save_idx) -> None.
-        temperature_k: Temperature in Kelvin.
-        chunk_size: Chunk size for safe_map.
-        energy_fn: Custom energy function (default: cvjp variant).
-
-    Returns:
-        Final _LangevinState (trajectory streamed to disk).
-    """
-    from jax.experimental import io_callback
-
-    if energy_fn is None:
-        energy_fn = single_padded_energy_nl_cvjp
-
-    dt = 2.0 / AKMA_TIME_UNIT_FS
-    kT = temperature_k * BOLTZMANN_KCAL
-    gamma = 1.0 * AKMA_TIME_UNIT_FS * 1e-3
-
-    step_fn = make_langevin_step_nl(dt, kT, gamma, energy_fn=energy_fn)
-
-    leaves, _ = jax.tree_util.tree_flatten(batch)
-    B = leaves[0].shape[0]
-
-    def produce_single_streaming_nl(
-        args: tuple[PaddedSystem, Array, _LangevinState, Any],
-    ) -> _LangevinState:
-        sys, nbr, s, batch_idx = args
-
-        def save_step(s, save_idx):
-            def single_step(s_inner, _):
-                return step_fn(sys, s_inner, nbr), None
-
-            s_next, _ = lax.scan(single_step, s, None, length=steps_per_save)
-
-            io_callback(write_fn, None, s_next.positions, batch_idx, save_idx)
-
-            return s_next, None
-
-        final_s, _ = lax.scan(save_step, s, jnp.arange(n_saves))
-        return final_s
-
-    batch_indices = jnp.arange(B)
-
-    return safe_map_no_output(
-        produce_single_streaming_nl,
-        (batch, neighbor_idx, state, batch_indices),
         chunk_size=chunk_size,
     )
 
@@ -1923,6 +1860,7 @@ def batched_produce_streaming_nl(
 # Dynamic (JAX-MD native) neighbor list variants
 # ---------------------------------------------------------------------------
 
+@_deprecated
 def batched_equilibrate_nl_dynamic(
     batch: PaddedSystem,
     batched_nbrs: Any,
@@ -1958,7 +1896,7 @@ def batched_equilibrate_nl_dynamic(
     kT = temperature_k * BOLTZMANN_KCAL
     gamma = 1.0 * AKMA_TIME_UNIT_FS * 1e-3
 
-    step_fn = make_langevin_step_nl_dynamic(dt, kT, gamma, energy_fn=energy_fn)
+    step_fn = _make_langevin_step_nl_dynamic(dt, kT, gamma, energy_fn=energy_fn)
 
     leaves, _ = jax.tree_util.tree_flatten(batch)
     B = leaves[0].shape[0]
@@ -1999,247 +1937,10 @@ def batched_equilibrate_nl_dynamic(
         )
         return final_s, final_nbrs
 
-    results = safe_map(
+    results = _safe_map(
         equilibrate_single, (batch, batched_nbrs, keys),
         chunk_size=chunk_size,
     )
     return results  # (batched _LangevinState, batched NeighborList)
 
-
-def batched_produce_streaming_nl_dynamic(
-    batch: PaddedSystem,
-    batched_nbrs: Any,
-    state: _LangevinState,
-    n_saves: int,
-    steps_per_save: int,
-    write_fn: Callable,
-    temperature_k: float = 310.15,
-    chunk_size: int | None = None,
-    energy_fn: Callable | None = None,
-) -> tuple[_LangevinState, Any]:
-    """Produce trajectory with streaming IO using dynamic JAX-MD neighbor lists.
-
-    Same as batched_produce_streaming_nl but uses native GPU-updated neighbor
-    lists via nbrs.update() inside lax.scan.
-
-    Args:
-        batch: Batched padded systems (B, N, 3).
-        batched_nbrs: Batched JAX-MD NeighborList PyTree (B, N, K).
-        state: Initial Langevin state from equilibration.
-        n_saves: Number of trajectory frames to save.
-        steps_per_save: MD steps between saves.
-        write_fn: Host callback (positions, batch_idx, save_idx) -> None.
-        temperature_k: Temperature in Kelvin.
-        chunk_size: Chunk size for safe_map.
-        energy_fn: Custom energy function (default: cvjp variant).
-
-    Returns:
-        Tuple of (final _LangevinState, updated NeighborList).
-    """
-    from jax.experimental import io_callback
-
-    if energy_fn is None:
-        energy_fn = single_padded_energy_nl_cvjp
-
-    dt = 2.0 / AKMA_TIME_UNIT_FS
-    kT = temperature_k * BOLTZMANN_KCAL
-    gamma = 1.0 * AKMA_TIME_UNIT_FS * 1e-3
-
-    step_fn = make_langevin_step_nl_dynamic(dt, kT, gamma, energy_fn=energy_fn)
-
-    leaves, _ = jax.tree_util.tree_flatten(batch)
-    B = leaves[0].shape[0]
-
-    def produce_single_streaming_nl_dynamic(
-        args: tuple[PaddedSystem, Any, _LangevinState, Any],
-    ) -> tuple[_LangevinState, Any]:
-        sys, nbrs, s, batch_idx = args
-
-        def save_step(carry, save_idx):
-            s, nbrs = carry
-
-            def single_step(carry_inner, _):
-                s_inner, nbrs_inner = carry_inner
-                new_s, new_nbrs = step_fn(sys, s_inner, nbrs_inner)
-                return (new_s, new_nbrs), None
-
-            (s_next, nbrs_next), _ = lax.scan(
-                single_step, (s, nbrs), None, length=steps_per_save,
-            )
-
-            io_callback(write_fn, None, s_next.positions, batch_idx, save_idx)
-
-            # Check for overflow and signal if needed
-            # (In a real implementation we might want to stop,
-            # but for now we just propagate the flag)
-            return (s_next, nbrs_next), None
-
-        (final_s, final_nbrs), _ = lax.scan(
-            save_step, (s, nbrs), jnp.arange(n_saves),
-        )
-        return final_s, final_nbrs
-
-    batch_indices = jnp.arange(B)
-
-    return safe_map_no_output(
-        produce_single_streaming_nl_dynamic,
-        (batch, batched_nbrs, state, batch_indices),
-        chunk_size=chunk_size,
-    )
-
-
-def make_langevin_step_explicit(
-    dt: float,
-    kT: float,
-    gamma: float,
-) -> Callable[[PaddedSystem, _LangevinState], _LangevinState]:
-    """Create a BAOAB Langevin step function for explicit solvent (SETTLE + rigid water).
-    
-    Includes:
-    - BAOAB integration (O-step Langevin thermostat)
-    - Protein X-H RATTLE constraints
-    - Water SETTLE rigid geometry
-    - PBC box wrapping for whole water molecules
-    - Force dispatch to flash_explicit_forces (dense LJ/Coulomb, no GB)
-    """
-    
-    c1 = jnp.exp(-gamma * dt)
-    c2 = jnp.sqrt(1.0 - jnp.exp(-2.0 * gamma * dt))
-    
-    displacement_fn, shift_fn = space.free()
-    
-    def step_fn(padded_sys: PaddedSystem, state: _LangevinState) -> _LangevinState:
-        def force_fn(r):
-            sys_with_r = dataclasses.replace(padded_sys, positions=r)
-            return single_padded_force(
-                sys_with_r,
-                displacement_fn,
-                explicit_solvent=True,
-                soft_core_lambda=jnp.float32(1.0),
-            )
-        
-        r, p, f, m, key, cap_count = (
-            state.positions, state.momentum, state.force,
-            state.mass, state.key, state.cap_count
-        )
-        
-        box = padded_sys.box_size
-        water_indices = padded_sys.water_indices
-        constr_pairs = padded_sys.constraint_pairs
-        constr_lengths = padded_sys.constraint_lengths
-        constr_mask = padded_sys.constraint_mask
-        has_constraints = jnp.any(constr_mask) if constr_mask is not None else jnp.bool_(False) if constr_mask is not None else False
-        mass_2d = m[:, None]
-        mask = padded_sys.atom_mask[:, None]
-
-        # B: p = p + 0.5 * dt * f
-        p = p + 0.5 * dt * f
-
-        # Velocity limit
-        VLIMIT = jnp.float32(20.0)
-        v_per_atom = jnp.sqrt(jnp.sum((p / mass_2d) ** 2, axis=-1) + 1e-30)
-        v_exceeded = jnp.any((v_per_atom > VLIMIT) & padded_sys.atom_mask)
-        p = jnp.where((v_per_atom[:, None] > VLIMIT) & padded_sys.atom_mask[:, None], p * (VLIMIT / (v_per_atom[:, None] + 1e-30)), p)
-
-        # A: r_old = r; r = r + 0.5 * dt * p / m
-        r_old = r
-        r = r + 0.5 * dt * p / mass_2d
-
-        # O: p = c1*p + sqrt(m*kT)*c2*noise
-        key, subkey = jax.random.split(key)
-        noise = jax.random.normal(subkey, p.shape, dtype=jnp.float32).astype(p.dtype)
-        p = c1 * p + jnp.sqrt(mass_2d * kT) * c2 * noise
-
-        # A: r = r + 0.5 * dt * p / m
-        r = r + 0.5 * dt * p / mass_2d
-
-        # Displacement cap
-        MAX_DX_PROD = jnp.float32(0.5)
-        dr = r - r_old
-        dr_mag = jnp.sqrt(jnp.sum(dr ** 2, axis=-1, keepdims=True) + 1e-30)
-        dx_capped = jnp.any(dr_mag > MAX_DX_PROD)
-        dx_scale = jnp.minimum(1.0, MAX_DX_PROD / dr_mag)
-        r = r_old + dr * dx_scale
-        p = jnp.where(dr_mag > MAX_DX_PROD, p * dx_scale, p)
-
-        # --- Constraints & PBC ---
-        r_pre_shake = r
-        
-        # 1. Protein X-H (SHAKE)
-        r = jax.lax.cond(
-            has_constraints,
-            lambda r_: project_positions(
-                r_, constr_pairs, constr_lengths, mass_2d, shift_fn,
-                constraint_mask=constr_mask,
-            ),
-            lambda r_: r_,
-            r,
-        )
-
-        box_arr = jnp.asarray(box) if box is not None else None
-
-        # 2. Water (SETTLE)
-        if water_indices is not None:
-            r = settle_positions(r, r_old, water_indices, box=box_arr)
-
-        # 3. PBC wrap (keep molecules whole)
-        if box_arr is not None and water_indices is not None:
-            r = fix_water_geometry_padded(r, water_indices, box_arr)
-
-        # --- Momentum correction for SHAKE/Settling ---
-        p = p + mass_2d * (r - r_pre_shake) / dt
-
-        # B: f = force_fn(r)
-        f = force_fn(r)
-        f = jnp.where(jnp.isfinite(f), f, 0.0)
-        f = f * mask
-        f_mag = jnp.sqrt(jnp.sum(f ** 2, axis=-1, keepdims=True) + 1e-12)
-        force_capped = jnp.any(f_mag > 10000.0)
-        f = f * jnp.minimum(1.0, 10000.0 / f_mag)
-        p = p + 0.5 * dt * f
-
-        # --- Velocity Constraints ---
-        # 4. Protein RATTLE
-        p = jax.lax.cond(
-            has_constraints,
-            lambda p_: project_momenta(
-                p_, r, constr_pairs, mass_2d, shift_fn,
-                constraint_mask=constr_mask,
-            ),
-            lambda p_: p_,
-            p,
-        )
-
-        # 5. Water SETTLE (Velocities)
-        if water_indices is not None:
-            v = p / mass_2d
-            v = settle_velocities(v, r_old, r, water_indices, dt)
-            p = v * mass_2d
-
-        # Quality gates
-        constr_violated = jnp.any(jnp.sqrt(jnp.sum((r - r_pre_shake)**2, axis=-1) + 1e-30) > 1e-4)
-        
-        # Ghost pinning
-        r = jnp.where(mask, r, padded_sys.positions)
-        p = jnp.where(mask, p, jnp.float32(0.0))
-
-        # --- Quality gate accumulation ---
-        wc = state.warn_counts if state.warn_counts is not None else jnp.zeros(_LangevinState.NUM_WARN_TYPES, dtype=jnp.int32)
-        wc = wc.at[_LangevinState.WARN_VLIMIT].add(v_exceeded.astype(jnp.int32))
-        wc = wc.at[_LangevinState.WARN_FORCE_CAP].add(force_capped.astype(jnp.int32))
-        wc = wc.at[_LangevinState.WARN_CONSTR_VIOL].add(constr_violated.astype(jnp.int32))
-        wc = wc.at[_LangevinState.WARN_DX_CAP].add(dx_capped.astype(jnp.int32))
-
-        return _LangevinState(
-            positions=r.astype(state.positions.dtype),
-            momentum=p.astype(state.momentum.dtype),
-            force=f.astype(state.force.dtype),
-            mass=m,
-            rng=key,
-            cap_count=cap_count,
-            warn_counts=wc,
-            potential_energy=state.potential_energy,
-        )
-
-    return step_fn
 

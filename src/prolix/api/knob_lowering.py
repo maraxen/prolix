@@ -171,6 +171,7 @@ def lower_knob_surface(
         "rattle_tolerance": float(getattr(constraints, "rattle_tolerance", 1e-5)),
         "max_shake_iterations": int(getattr(constraints, "max_shake_iterations", 50)),
         "virtual_site_mode": str(getattr(constraints, "virtual_site_mode", "auto")),
+        "water_position_solver": str(getattr(constraints, "water_position_solver", "horn")),
         # CosolventControls
         "cosolvent_entries": tuple(getattr(cosolvent, "cosolvent_entries", ())),
         "protein_radius_angstrom": float(getattr(cosolvent, "protein_radius_angstrom", 5.5)),

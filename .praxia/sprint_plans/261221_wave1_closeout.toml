@@ -1,0 +1,84 @@
+# Scope approved by the owner 2026-12-22. Not started, not checked with toml-check.
+# Sources: handoff 45e8e8d3 (next_steps) and roadmap
+# .praxia/docs/specs/261211_prolix-master-backlog-dag-and-publication-roadmap.md
+# IDs marked debt_id are TECH-DEBT ids. Sprint 229 (planning) holds their backlog items:
+# A=7346, B=7347, C=7348.
+
+[sprint]
+sprint_id = "261221_wave1_closeout"
+name = "Close Wave 1 and verify the merged Wave 2 GPU code"
+description = "Root-cause the NVE drain, verify PR 64 and PR 67 on GPU, run the Pallas ablation."
+context = "origin/main 58cc48f. PRs 62-67 merged, CI green, CUDA paths in 64 and 67 unbuilt on GPU."
+
+# Shared constraints: one Engaging GPU at a time, --nice=5000; no local JAX or pytest.
+
+[[tracks]]
+id = "a"
+is_research = true
+
+[[tracks.items]]
+debt_id = 4071
+phase_name = "Track A - NVE drain root cause and fix"
+depends_on = []
+where = "Engaging L40S"
+steps = [
+  "Commit scripts/explore/nve_bisect_4071_arms_de.py: it exists only untracked in ~/worktrees/prolix/w1-nve-bisect-de.",
+  "Slurm 33964484 FAILED on an ImportError before either arm ran: the script imports energy_fn_from_bundle from prolix.batched_energy. Fix the import and resubmit.",
+  "Pull arm_d_dt_sweep.json and arm_e_f64_grad.json; read them against the table below.",
+  "Fix the cause, then run a confirmatory NVE check with a .bth.toml committed before the run.",
+]
+# Decision table, written before any arm D/E result existed (diagnostic only; sidecar scripts/explore/nve_bisect_4071_arms_de.bth.toml).
+# r = |drift(dt=0.5)| / |drift(dt=1.0)|
+#   r <= 0.35           discretization: compare SETTLE/RATTLE/BAOAB against OpenMM at equal dt.
+#   r >= 0.70           dt-independent: read arm E.
+#   otherwise           inconclusive (one seed, 5 ps): rerun longer with more seeds.
+# Arm E, relative RMS force error of f32 Morton forces against f64 -grad(E):
+#   >  1e-3             force kernel or non-conservative term: isolate per term.
+#   <= 1e-3             forces agree: examine f32 accumulators and neighbor rebuild continuity.
+gates = [
+  "abs(dE/dt) <= 0.001 kcal/(mol*ns*dof), including 9a_ewald_60",
+  "norm(P_COM) < 1e-6 every step",
+]
+
+[[tracks]]
+id = "b"
+is_research = false
+
+[[tracks.items]]
+debt_id = 4018
+phase_name = "Track B - GPU build and parity for PR 64 (spme_cuda.cu) and PR 67 (warp_nonbonded.cu)"
+depends_on = []
+where = "Engaging L40S"
+steps = [
+  "Build with scripts/build_ffi_cuda.py and record the ptxas spill report.",
+  "Run on GPU: tests/physics/test_applied_force_sin2_parity.py, tests/physics/test_ffi_spme.py, tests/test_ffi_cache_hygiene.py, tests/physics/test_lever4_soa_wiring.py.",
+  "Confirm the FFI tests ran and did not skip.",
+]
+gates = [
+  "nvcc build succeeds",
+  "listed tests pass at their existing tolerances with no FFI skips",
+  "0 missed neighbor pairs in the 12-step sin^2 test",
+]
+
+[[tracks]]
+id = "c"
+is_research = true
+
+[[tracks.items]]
+debt_id = 4076
+phase_name = "Track C - Pallas 2x2x2 ablation"
+depends_on = ["a"]
+where = "Engaging L40S"
+steps = [
+  "Pre-register under campaign lever4-pallas-ablation.",
+  "7a_ord3_54, B in {1,16,32}; solute_constraints {0,1221} x PROLIX_TILE_SORT_ORDER x git_sha {064ba54d, 3538cb0}.",
+  "Check first that both shas still build: main has moved since the roadmap was written.",
+]
+gates = [
+  "n_trials >= 5 with 95% CIs",
+  "regression attributed, or remediated to <= 0.160 ms/rep at B=32",
+]
+
+# Excluded: debt 4021 and backlog 7241 (downstream of A and B), Waves 3-4,
+# proxide 0.2.0 bump (not while a campaign is running).
+# Optional, not included: backlog 6182 (six tests; not rechecked on current main).

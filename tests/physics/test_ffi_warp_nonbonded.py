@@ -502,7 +502,8 @@ def test_setup_py_clean_skip_without_cuda(tmp_path, monkeypatch):
         monkeypatch.setattr(_real_setuptools, "setup", lambda **_kw: None)
     else:
         fake_setuptools = types.ModuleType("setuptools")
-        fake_setuptools.__dict__["Extension"] = lambda _name, _sources: None
+        # setup.py passes ``sources=`` by keyword when it finds nvcc.
+        fake_setuptools.__dict__["Extension"] = lambda name, sources: None
         fake_setuptools.__dict__["setup"] = lambda **_kw: None
         fake_cmd = types.ModuleType("setuptools.command")
         fake_build_ext = types.ModuleType("setuptools.command.build_ext")

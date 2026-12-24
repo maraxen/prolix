@@ -37,7 +37,7 @@ class TestStepRegistry:
   """Tests for step_registry dict and make_step factory."""
 
   def test_registry_contains_all_steps(self):
-    """All expected step names are in registry (v1.0 scope)."""
+    """The registry holds exactly the expected step names."""
     expected_names = {
         "o_step",
         "v_step",
@@ -45,8 +45,14 @@ class TestStepRegistry:
         "settle_velocity_step",
         "csvr_step",
         "nhc_step",
+        "o_step_half",
+        "force_step",
+        "mc_barostat_step",
+        "scr_barostat_step",
+        "settle_position_step",
+        "virtual_site_reconstruction_step",
     }
-    assert expected_names == set(step_registry.rngs())
+    assert expected_names == set(step_registry.keys())
 
   def test_registry_maps_to_step_classes(self):
     """All registry entries map to Step subclasses."""
@@ -207,7 +213,7 @@ class TestStepCompositions:
                               water_indices=jnp.zeros((0, 3), dtype=jnp.int32),
                               constraint_dofs=jnp.zeros((0,), dtype=jnp.int32),
                               box=jnp.zeros((3,)),
-                              position_old=jnp.zeros((0, 3)),
+                              positions_old=jnp.zeros((0, 3)),
                               n_dof=0.0)
     # V-A-V cycle
     state = v_step.apply(state, params)
@@ -234,7 +240,7 @@ class TestStepCompositions:
                               water_indices=jnp.zeros((0, 3), dtype=jnp.int32),
                               constraint_dofs=jnp.zeros((0,), dtype=jnp.int32),
                               box=jnp.zeros((3,)),
-                              position_old=jnp.zeros((0, 3)),
+                              positions_old=jnp.zeros((0, 3)),
                               n_dof=0.0)
     # V-O-A cycle
     state = v_step.apply(state, params)
@@ -261,7 +267,7 @@ class TestStepCompositions:
                               water_indices=jnp.zeros((0, 3), dtype=jnp.int32),
                               constraint_dofs=jnp.zeros((0,), dtype=jnp.int32),
                               box=jnp.zeros((3,)),
-                              position_old=jnp.zeros((0, 3)))
+                              positions_old=jnp.zeros((0, 3)))
     # V-A-CSVR sequence
     state = v_step.apply(state, params)
     state = a_step.apply(state, params)
@@ -280,12 +286,13 @@ class TestStepSequences:
     assert len(step_sequences) > 0
 
   def test_step_sequences_contains_required_sequences(self):
-    """step_sequences contains the v1.0 integrator variants."""
+    """step_sequences holds exactly the expected integrator variants."""
     expected_names = {
         "baoab_langevin",
         "baoab_csvr_npt",
+        "lfmiddle_langevin",
     }
-    assert expected_names == set(step_sequences.rngs())
+    assert expected_names == set(step_sequences.keys())
 
   def test_step_sequence_frozen_dataclass(self):
     """StepSequence is immutable (frozen dataclass)."""
@@ -307,11 +314,26 @@ class TestStepSequences:
     """BAOAB_CSVR_NPT sequence has expected structure."""
     seq = step_sequences["baoab_csvr_npt"]
     assert seq.name == "baoab_csvr_npt"
-    assert seq.steps == ["v_step", "a_step", "csvr_step", "a_step", "v_step"]
+    # NPT: SCR barostat between two SETTLE position projections, then velocity
+    # constraints before the CSVR rescale.
+    assert seq.steps == [
+        "v_step",
+        "a_step",
+        "settle_position_step",
+        "scr_barostat_step",
+        "settle_position_step",
+        "a_step",
+        "v_step",
+        "settle_velocity_step",
+        "csvr_step",
+    ]
     assert "dt" in seq.parameters
     assert "kT" in seq.parameters
     assert "n_dof" in seq.parameters
     assert "tau" in seq.parameters
+    assert "target_pressure_bar" in seq.parameters
+    assert "compressibility" in seq.parameters
+    assert "tau_barostat" in seq.parameters
 
   def test_all_sequence_step_names_valid(self):
     """All step names in all sequences are in step_registry."""
@@ -403,7 +425,7 @@ class TestStepSequenceCompositions:
         water_indices=jnp.zeros((0, 3), dtype=jnp.int32),
         constraint_dofs=jnp.zeros((0,), dtype=jnp.int32),
         box=jnp.zeros((3,)),
-        position_old=jnp.zeros((0, 3)),
+        positions_old=jnp.zeros((0, 3)),
         n_dof=0.0
     )
     # Manually compose steps
@@ -444,7 +466,7 @@ class TestStepSequenceCompositions:
         water_indices=jnp.zeros((0, 3), dtype=jnp.int32),
         constraint_dofs=jnp.zeros((0,), dtype=jnp.int32),
         box=jnp.zeros((3,)),
-        position_old=jnp.zeros((0, 3))
+        positions_old=jnp.zeros((0, 3))
     )
 
     v_step = make_step("v_step", fraction=0.5)
@@ -480,7 +502,7 @@ class TestStepSequenceCompositions:
         water_indices=jnp.zeros((0, 3), dtype=jnp.int32),
         constraint_dofs=jnp.zeros((0,), dtype=jnp.int32),
         box=jnp.zeros((3,)),
-        position_old=jnp.zeros((0, 3)),
+        positions_old=jnp.zeros((0, 3)),
         n_dof=0.0
     )
     # Each step should receive these parameters

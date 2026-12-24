@@ -1,0 +1,88 @@
+[experiment]
+hypothesis = """
+The Pure-Pallas increase from 0.1639 to 0.1902 ms/step/replica (L40S, DHFR_24k, 7a_ord3_54,
+B=32) reproduces between the historical 064ba54d benchmark configuration and 3538cb0 with 1221
+solute constraints, and splits into three parts: the benchmark knob cmm_frequency 1 -> 100
+(dispersion_correction True -> False also changed, but has no per-step effect in NVT), solute constraints (0 -> 1221), and the source range
+064ba54d..3538cb0 (commits 9d40356 and 3538cb0; not one commit). Expectation, not a gate:
+constraints carry most of it. All historical cells use tile order "auto", which computes both
+serpentine and Hilbert keys when the box is traced; forced serpentine_grid2d and hilbert3d are
+remediation candidates only.
+"""
+stage_name = "ablation"
+novel = true
+
+# Decision rules use B = 32 only. Every delta has a 95% hierarchical bootstrap CI (3 processes
+# per cell, 5 trials per process; 3 processes likely under-covers). Shares are of the positive
+# components only. The thresholds 0.5 (reproduction) and 0.7 (share) and the interaction bound 0.5 were
+# chosen before any run; they are judgement calls, not derived from a measured noise floor.
+# head_within_budget (best 3538cb0, 1221 cell, CI upper <= 0.160 ms) is reported alongside every
+# outcome: the sprint gate is "attributed OR <= 0.160 ms/rep".
+#
+# Resume: each (cell, B, process) runs in its own process with a 900 s timeout and writes a
+# stamped JSON; it is reused only when the input sha256 (cell, batch, steps, tree digest, driver
+# sha256) and payload sha256 both match. Outcomes are unchanged by resuming.
+#
+# Not covered: the roadmap spec's per-kernel "Pass B" breakdown (not a sprint gate).
+# Wall time is UNMEASURED: 63 processes; 1-3 h is a guess, to be replaced using
+# median_warmup_plus_compile_s from the smoke pass.
+
+[breakdown]
+waive = "max_sig_share is the largest of three named component shares of one delta, not a maximum over sampled units; all three deltas, their CIs and every cell median are in the result JSON"
+
+[outcomes.attributed_single]
+condition = "schema_version = 'ablation_4076_v1' AND smoke = false AND valid = true AND reproduced = true AND interaction_dominant = false AND max_sig_share >= 0.7"
+decision = "One component (top_component) explains at least 70% of the summed positive components; remediate that component."
+reasoning = "Its 95% CI excludes zero and its share of the summed positive components is at least 0.7."
+
+[outcomes.attributed_multiple]
+condition = "schema_version = 'ablation_4076_v1' AND smoke = false AND valid = true AND reproduced = true AND interaction_dominant = false AND max_sig_share < 0.7 AND sum_sig_share >= 0.7"
+decision = "Attributed across several components; report each delta and remediate the largest first."
+reasoning = "Components whose CI excludes zero together hold at least 70% of the summed positive components, none alone does."
+
+[outcomes.reproduced_unattributed]
+condition = "schema_version = 'ablation_4076_v1' AND smoke = false AND valid = true AND reproduced = true AND interaction_dominant = false AND max_sig_share < 0.7 AND sum_sig_share < 0.7"
+decision = "Not attributed; the gate then depends on head_within_budget. Profile per kernel."
+reasoning = "The components with CIs excluding zero hold less than 70% of the summed positive components."
+
+[outcomes.interaction_dominant]
+condition = "schema_version = 'ablation_4076_v1' AND smoke = false AND valid = true AND reproduced = true AND interaction_dominant = true"
+decision = "Constraints and source range cannot be credited separately; report the four factorial cells."
+reasoning = "The interaction CI excludes zero and its size is at least half of the total delta."
+
+[outcomes.not_reproduced]
+condition = "schema_version = 'ablation_4076_v1' AND smoke = false AND valid = true AND reproduced = false"
+decision = "The historical delta did not reproduce; do not attribute it. Read head_within_budget."
+reasoning = "Total delta CI includes zero or the estimate is under half of 0.0263 ms."
+
+[outcomes.invalid_or_incomplete]
+condition = "schema_version != 'ablation_4076_v1' OR smoke = true OR valid = false OR valid IS NULL OR reproduced IS NULL"
+decision = "No finding. Inspect the per-unit logs, then resume with the same cells directory."
+reasoning = "A unit failed or timed out, devices differed, or this was a smoke pass."
+is_residual = true
+
+[result_schema]
+schema_version = "str"
+smoke = "bool"
+valid = "bool"
+n_failed_units = "int"
+sha_old = "str"
+sha_new = "str"
+reproduced = "bool"
+max_sig_share = "float"
+sum_sig_share = "float"
+top_component = "str"
+delta_total_ms = "float"
+delta_total_ci_lo = "float"
+delta_total_ci_hi = "float"
+delta_knobs_ms = "float"
+delta_constraints_ms = "float"
+delta_source_ms = "float"
+delta_interaction_ms = "float"
+delta_order_hilbert_ms = "float"
+delta_order_serpentine_ms = "float"
+interaction_dominant = "bool"
+head_best_ms = "float"
+head_best_ci_hi = "float"
+head_within_budget = "bool"
+anchor_old_ms = "float"

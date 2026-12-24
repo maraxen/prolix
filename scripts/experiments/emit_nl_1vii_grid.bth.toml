@@ -1,0 +1,30 @@
+[experiment]
+hypothesis = """
+An OpenMM 8.3.1 Reference system rebuilt from the arrays of the 32^3 1vii gold reproduces that gold
+(energy within 0.01 kcal/mol, every force component within 0.01 kcal/(mol A)) and keeps a requested
+64^3 PME grid unchanged, so nl_1vii_g64.json differs from the 32^3 gold only in grid, energy and
+forces (spec 261223 FR-8, assumption A10).
+"""
+claim_discriminates = ["H_rebuild_exact", "H_rebuild_drift"]
+claim_isolates = ["C_pme_grid"]
+
+# Written before any run. No resume: one unit of two Reference evaluations, rerun from scratch.
+# Wall time unmeasured; job limit 1 h.
+
+[outcomes.pass]
+condition = "COALESCE(run_complete = 1 AND abs(rebuild_delta_e_kcal) <= 0.01 AND rebuild_max_force_diff <= 0.01 AND context_grid = 64, FALSE)"
+decision = "Commit nl_1vii_g64.json with its MANIFEST line."
+reasoning = "Rebuild reproduces the old gold and the context kept the grid."
+is_residual = false
+
+[outcomes.fail]
+condition = "NOT COALESCE(run_complete = 1 AND abs(rebuild_delta_e_kcal) <= 0.01 AND rebuild_max_force_diff <= 0.01 AND context_grid = 64, FALSE)"
+decision = "No gold is used. The ladder and the 64^3 tests stay blocked."
+reasoning = "Residual: failed rebuild, wrong grid or OpenMM version, or a partial run."
+is_residual = true
+
+[result_schema]
+run_complete = "int"
+rebuild_delta_e_kcal = "float"
+rebuild_max_force_diff = "float"
+context_grid = "int"

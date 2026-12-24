@@ -127,6 +127,7 @@ from scripts.validation._release_observables_helpers import (
     compute_protein_replica_observables,
     compute_unwrapped_water_diffusion,
     compute_water_rdf_goo,
+    format_pearson_r,
     strip_private_arrays,
 )
 
@@ -3187,7 +3188,8 @@ def run_tier4_multi_replica_observables(
             f"  [Tier 4 {p_name:9s}] Ca-RMSD: P={obs_p['ca_rmsd_mean_A']:.2f}±{obs_p['ca_rmsd_se_A']:.2f}A, "
             f"OMM-A={obs_a['ca_rmsd_mean_A']:.2f}±{obs_a['ca_rmsd_se_A']:.2f}A, "
             f"OMM-B={obs_b['ca_rmsd_mean_A']:.2f}±{obs_b['ca_rmsd_se_A']:.2f}A | "
-            f"RMSF r: P/A={cmp_p_vs_a['ca_rmsf_pearson_r']:.3f} (ctrl A/B={cmp_a_vs_b['ca_rmsf_pearson_r']:.3f})"
+            f"RMSF r: P/A={format_pearson_r(cmp_p_vs_a, 'ca_rmsf_pearson_r')} "
+            f"(ctrl A/B={format_pearson_r(cmp_a_vs_b, 'ca_rmsf_pearson_r')})"
             f"{holo_str} ({p_rec['elapsed_s']:.1f}s)"
         )
 

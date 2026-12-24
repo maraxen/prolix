@@ -1,0 +1,98 @@
+[experiment]
+hypothesis = """
+On the solvated 1vii system (7507 atoms, PME, nonbonded only) every gated row of spec 261223 holds
+for Prolix against OpenMM 8.3.1 Reference and a NumPy reference at 64^3 and over 20 frames, or each
+failed row has a named cause.
+"""
+claim_discriminates = ["H_parity_64", "H_named_cause", "H_unresolved"]
+claim_isolates = ["C_pme_discretisation"]
+
+# Written before any run of this script. Task 261222_trustworthy_gates.
+#
+# The energy limit changed from 0.1 (nl_omm_parity.bth.toml, unchanged) to kT at 300 K = 0.596 on
+# the total nonbonded energy at 64^3: decisions D-12 and D-14. It was chosen after the 64^3
+# reciprocal errors were seen (runs 29d1497c, 27bdb3eb), so a 64^3 energy pass is a regression
+# check, not a confirmation.
+# D-15: limits with no measured basis are report-only on this run and do not gate: SD of dE
+# (0.298), all-atom maximum component (0.30), implementation force (1e-4, 1e-6), float64 direct
+# terms (1e-4). Pressure is reported with no limit. Solute maximum component (0.15, Tier A0) stays
+# gated. Static rows at 32^3 are recorded and drive the first control only.
+# Seen before registration: the NumPy order-5 reference against the 32^3 OpenMM gold (energy 2e-9
+# kcal/mol, force relative L2 3e-14). No Prolix force, 64^3 force or frame number was computed.
+#
+# controls_ok: at 32^3 the row E_total_P_O, term misses judged on energy only, returns
+# discretisation; with the charge of atom 409 (solute atom of largest |q|) scaled by 1.01 in the
+# Prolix input, the row E_total_P64_M4 returns prolix_defect. Anything else is fail.
+#
+# Step 2 finite difference: 30 atoms (seed 261223) with no pair within 1e-4 A of the cutoff, step
+# 1e-5 A; direct Coulomb is truncated, so a pair crossing the cutoff is a jump, not a force error.
+#
+# Precision: every P32 number is computed in a process with x64 off (float32 positions, parameters,
+# energy and gradient, asserted; measurement check production_float32). The closure tolerance 0.05
+# was observed only on float64 arithmetic and is not changed here; a float32 miss reads
+# measurement_invalid.
+#
+# Resume: each engine x configuration x grid unit has its own process, timeout and stamp (input,
+# code, artifact sha256). Reused units are listed in the detail JSON. Resume never changes outcomes.
+# Twenty frames from one run are treated as independent for the SD bound, which is report-only.
+# Wall time UNMEASURED (about 250 units on CPU); job limit 12 h, requeue on preemption.
+
+[outcomes.pass]
+condition = "COALESCE(run_complete = 1 AND controls_ok = 1 AND measurement_ok = 1 AND reference_ok = 1 AND protocol_ok = 1 AND n_frames = 20 AND n_gated_not_measured = 0 AND abs(row_E_total_P_O) <= 0.596 AND abs(row_E_total_P_X) <= 0.596 AND abs(row_E_total_O_X) <= 0.596 AND abs(row_E_total_P32_M4) <= 0.2 AND abs(row_E_total_P64_M4) <= 0.02 AND abs(row_E_total_O_M5) <= 0.02 AND abs(row_E_reciprocal_P32_M4) <= 0.2 AND abs(row_E_reciprocal_P64_M4) <= 0.02 AND abs(row_E_reciprocal_O_M5) <= 0.02 AND abs(row_E_lj_direct_P32_M4) <= 0.1 AND abs(row_E_coulomb_direct_P32_M4) <= 0.1 AND abs(row_E_exceptions_P32_M4) <= 0.01 AND abs(row_E_exceptions_O_M5) <= 0.01 AND abs(row_Frel_P_O) <= 0.0005 AND abs(row_Frel_P_X) <= 0.0005 AND abs(row_Frel_O_X) <= 0.0005 AND abs(row_Frel_solute_P_O) <= 0.0005 AND abs(row_Frel_solute_P_X) <= 0.0005 AND abs(row_Fmax_solute_P_O) <= 0.15 AND abs(row_Fmax_solute_P_X) <= 0.15 AND abs(row_frame_Frel_worst_P_O) <= 0.0005 AND abs(row_frame_Frel_worst_P_X) <= 0.0005 AND abs(row_frame_Frel_worst_O_X) <= 0.0005 AND outcome = 'pass', FALSE)"
+decision = "Parity on the gated rows. Then update the 1vii regression test per FR-9."
+reasoning = "Both controls held, every gated row was measured and is within its limit."
+is_residual = false
+
+[outcomes.diagnosed]
+condition = "COALESCE(run_complete = 1 AND controls_ok = 1 AND measurement_ok = 1 AND reference_ok = 1 AND n_gated_not_measured = 0 AND n_failed > 0 AND n_undiagnosed = 0 AND outcome = 'diagnosed', FALSE)"
+decision = "Not parity. Apply the fix of each verdict; limits are not widened."
+reasoning = "Every gated row was measured and every failed row has a named cause."
+is_residual = false
+
+[outcomes.fail]
+condition = "NOT COALESCE((run_complete = 1 AND controls_ok = 1 AND measurement_ok = 1 AND reference_ok = 1 AND protocol_ok = 1 AND n_frames = 20 AND n_gated_not_measured = 0 AND abs(row_E_total_P_O) <= 0.596 AND abs(row_E_total_P_X) <= 0.596 AND abs(row_E_total_O_X) <= 0.596 AND abs(row_E_total_P32_M4) <= 0.2 AND abs(row_E_total_P64_M4) <= 0.02 AND abs(row_E_total_O_M5) <= 0.02 AND abs(row_E_reciprocal_P32_M4) <= 0.2 AND abs(row_E_reciprocal_P64_M4) <= 0.02 AND abs(row_E_reciprocal_O_M5) <= 0.02 AND abs(row_E_lj_direct_P32_M4) <= 0.1 AND abs(row_E_coulomb_direct_P32_M4) <= 0.1 AND abs(row_E_exceptions_P32_M4) <= 0.01 AND abs(row_E_exceptions_O_M5) <= 0.01 AND abs(row_Frel_P_O) <= 0.0005 AND abs(row_Frel_P_X) <= 0.0005 AND abs(row_Frel_O_X) <= 0.0005 AND abs(row_Frel_solute_P_O) <= 0.0005 AND abs(row_Frel_solute_P_X) <= 0.0005 AND abs(row_Fmax_solute_P_O) <= 0.15 AND abs(row_Fmax_solute_P_X) <= 0.15 AND abs(row_frame_Frel_worst_P_O) <= 0.0005 AND abs(row_frame_Frel_worst_P_X) <= 0.0005 AND abs(row_frame_Frel_worst_O_X) <= 0.0005 AND outcome = 'pass') OR (run_complete = 1 AND controls_ok = 1 AND measurement_ok = 1 AND reference_ok = 1 AND n_gated_not_measured = 0 AND n_failed > 0 AND n_undiagnosed = 0 AND outcome = 'diagnosed'), FALSE)"
+decision = "No parity claim. If a control or measurement check failed no number is cited."
+reasoning = "Residual: partial run, unmeasured gated row, failed control, or a row without a cause."
+is_residual = true
+
+[result_schema]
+run_complete = "int"
+outcome = "str"
+controls_ok = "int"
+measurement_ok = "int"
+reference_ok = "int"
+protocol_ok = "int"
+n_frames = "int"
+production_dtype = "str"
+control_g32_verdict = "str"
+control_charge_verdict = "str"
+n_gated_not_measured = "int"
+n_failed = "int"
+n_undiagnosed = "int"
+row_E_total_P_O = "float"
+row_E_total_P_X = "float"
+row_E_total_O_X = "float"
+row_E_total_P32_M4 = "float"
+row_E_total_P64_M4 = "float"
+row_E_total_O_M5 = "float"
+row_E_reciprocal_P32_M4 = "float"
+row_E_reciprocal_P64_M4 = "float"
+row_E_reciprocal_O_M5 = "float"
+row_E_lj_direct_P32_M4 = "float"
+row_E_coulomb_direct_P32_M4 = "float"
+row_E_exceptions_P32_M4 = "float"
+row_E_exceptions_O_M5 = "float"
+row_Frel_P_O = "float"
+row_Frel_P_X = "float"
+row_Frel_O_X = "float"
+row_Frel_solute_P_O = "float"
+row_Frel_solute_P_X = "float"
+row_Fmax_solute_P_O = "float"
+row_Fmax_solute_P_X = "float"
+row_frame_Frel_worst_P_O = "float"
+row_frame_Frel_worst_P_X = "float"
+row_frame_Frel_worst_O_X = "float"
+
+[metadata]
+campaign_slug = "parity-ladder-1vii"
+tags = ["parity-ladder", "confirmation", "nl", "1vii"]

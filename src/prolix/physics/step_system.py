@@ -744,7 +744,7 @@ def _initialize_step_sequences() -> None:
               "kT": 2.479,
           },
           description=(
-              "LFMiddle Langevin: O-step split around mid-step force. "
+              "LFMiddle integrator with Langevin thermostat: O-step split around mid-step force. "
               "V(0.5)→A(0.5)→O(0.5)→A(0.5)→Force→O(0.5)→V(0.5). "
               "For SETTLE water use settle_lfmiddle_langevin monolithic path."
           ),

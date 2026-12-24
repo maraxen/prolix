@@ -101,7 +101,7 @@ def test_nl_overflow_detection():
         momentum=jnp.zeros_like(pos),
         force=jnp.zeros_like(pos),
         mass=jnp.ones(N),
-        key=jax.random.key(0),
+        rng=jax.random.key(0),
         cap_count=jnp.array(0)
     )
     

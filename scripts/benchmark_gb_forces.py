@@ -75,7 +75,8 @@ def load_real_system(pdb_name: str = "1KEF_pdz"):
         protein = dataclasses.replace(
             protein,
             radii=jnp.asarray(_radii),
-            scaled_radii=jnp.asarray(_scaled),
+            # factor * offset radius (Angstrom), not the unitless factor.
+            scaled_radii=jnp.asarray(_scaled) * (jnp.asarray(_radii) - 0.09),
         )
 
     n_atoms = np.asarray(protein.coordinates).reshape(-1, 3).shape[0]

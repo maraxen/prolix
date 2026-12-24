@@ -499,7 +499,10 @@ def run_simulation(
       _radii = assign_mbondi2_radii(list(_atom_names), _bonds)
       _scaled = assign_obc2_scaling_factors(list(_atom_names))
       protein_system = dataclasses.replace(
-        protein_system, radii=jnp.asarray(_radii), scaled_radii=jnp.asarray(_scaled)
+        protein_system,
+        radii=jnp.asarray(_radii),
+        # _scaled holds unitless screening factors; store factor * offset radius (Angstrom).
+        scaled_radii=jnp.asarray(_scaled) * (jnp.asarray(_radii) - 0.09),
       )
       logger.info(
         "Assigned mbondi2 radii to %d atoms (implicit solvent fallback)", len(_radii)

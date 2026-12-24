@@ -88,13 +88,13 @@ This finalized specification locks cross-spec contracts across Spec 1, Spec 2, a
 
 Every release candidate MUST execute the 8-regime OOD suite and emit `fast_path_activation_manifest` (`engine_selected`, `backend_selected`, `fast_path_active: bool`, `fallback_reason`, `step0_parity_pass`, `traj_continuity_pass`):
 1. **NPT Barostat** (`pressure_atm=1.0`, `DHFR_24k`): Stays on `morton_tile_pairs` + GPU CSR barostat (`fast_path_active=true`); step-0 virial/pressure parity + 500-step `<P>`/`<rho>` finite.
-2. **Triclinic / Octahedral Box**: Explicit declared fallback (`fallback_reason="triclinic_box"` via `reduce_triclinic_box_vectors`), step-0 E/F `< 1e-4` rel vs `OMM double`.
+2. **Triclinic / Octahedral Box**: Fast tile path expected (box reduced by `reduce_triclinic_box_vectors`; decision D-18 replaces the declared fallback), step-0 E/F `< 5e-4` rel vs `OMM double` (decision D-08).
 3. **4-Site TIP4P-Ew Water** (`virtual_site_mode="auto"`): Virtual-site force redistribution, step-0 E/F + `@jax.custom_vjp` + 1,000-step NVE/NVT parity, explicitly asserting **zero NaN in COM removal** for massless M-sites (`m_M == 0`, `PB-08`).
 4. **CHARMM36 / ff19SB CMAP** (`first_is_psi=False`): Active in `morton_bonded_groups` / `pallas_cmap_torsions`, $\Delta E_{\text{CMAP}} < 10^{-4}\text{ kcal/mol}$.
 5. **Positional / Flat-Bottom Restraints** (`restraint_k_kcal_mol_a2=10.0`): Fast paths remain active (`fast_path_active=true`), restraint E/F `< 1e-6` rel.
 6. **Large Box `> 113 Å`** (`> 120 Å` solvated / `Cellulose_408k`): 30-bit spatial sort + Morton tile-pairs active (`fast_path_active=true`), zero spatial-hash overflow, E/F `< 1e-4` rel.
 7. **Alchemical Softcore ($\lambda \neq 1$)** (`ParticleParameterOffset`): Multi-$\lambda$ execution, analytical `dU/dlambda` vs `f64` FD `< 1e-5` rel.
-8. **Checkpoint & State Resume**: `ProlixContext.step(100)` -> `setPositions` / `setVelocities` / `getState` -> `step(100)`, asserting `state_resume_force_rmse == 0.0`, zero post-warmup recompilations, **and 100-step post-resume $(E, T, V)$ trajectory continuity** (`PB-08`).
+8. **Checkpoint & State Resume**: `ProlixContext.step(100)` -> `setPositions` / `setVelocities` / `getState` -> `step(100)`, asserting `state_resume_force_rmse` within the measured noise floor capped at `1e-6` of RMS force (decisions D-16, D-20), zero post-warmup recompilations, **and 100-step post-resume $(E, T, V)$ trajectory continuity** (`PB-08`).
 
 ---
 

@@ -156,6 +156,20 @@ def make_energy_fn(
 
   system = sys_obj
 
+  # A Protein carries bonds but no exclusion table. Without this, every bonded (1-2/1-3/1-4)
+  # pair was evaluated as a full nonbonded interaction, with no error.
+  if exclusion_spec is None:
+      from proxide.core.containers import Protein
+
+      if (
+          isinstance(sys_obj, Protein)
+          and getattr(sys_obj, "excl_indices", None) is None
+          and sys_obj.bonds is not None
+          and len(sys_obj.bonds) > 0
+          and sys_obj.charges is not None
+      ):
+          exclusion_spec = neighbor_list.ExclusionSpec.from_protein(sys_obj)
+
   box, use_pbc = kwargs.get("box"), kwargs.get("use_pbc", False)
   pallas_box = jnp.asarray(box) if (use_pbc and box is not None) else None
 
@@ -293,7 +307,10 @@ def make_energy_fn(
       atom_names = getattr(sys_obj, "atom_names", None)
       if atom_names is not None:
            radii_raw = jnp.array(assign_mbondi2_radii(list(atom_names), sys_obj.bonds))
-           scaled_radii_raw = jnp.array(assign_obc2_scaling_factors(list(atom_names)))
+           # proxide returns unitless screening factors; the descreening integral takes
+           # the scaled offset radius, factor * (radius - offset), in Angstrom.
+           screen = jnp.array(assign_obc2_scaling_factors(list(atom_names)))
+           scaled_radii_raw = screen * (radii_raw - 0.09)
 
   radii: Array = jnp.asarray(radii_raw) if radii_raw is not None else jnp.ones_like(charges)
   scaled_radii: Array | None = jnp.asarray(scaled_radii_raw) if scaled_radii_raw is not None else None

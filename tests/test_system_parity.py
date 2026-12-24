@@ -13,10 +13,12 @@ import pytest
 # XA-CI: API drift / heavy compile — deselect from GitHub-faithful suite; tracked under XA-DRIFT.
 pytestmark = pytest.mark.slow
 import jax.numpy as jnp
+import numpy as np
 from pathlib import Path
 from proxide import OutputSpec, parse_structure, CoordFormat
 from prolix.physics import system as physics_system
 from prolix.physics import neighbor_list as nl
+from prolix.utils.topology import find_bonded_exclusions
 from jax_md import space
 from tests._proxide_assets import proxide_asset
 
@@ -55,7 +57,19 @@ class TestOutputSpecProteinPipeline:
 
         excl = nl.ExclusionSpec.from_protein(protein)
         assert excl.idx_12_13.shape[0] > 0
-        assert excl.idx_14.shape[0] > 0
+
+        # proxide supplies per-pair 1-4 parameters, so 1-4 pairs are fully excluded from the
+        # main kernels and evaluated as exceptions; idx_14 is empty by design.
+        topo_14 = find_bonded_exclusions(protein.bonds, protein.charges.shape[0]).idx_14
+
+        def _pairs(a):
+            return {tuple(sorted((int(i), int(j)))) for i, j in np.asarray(a)}
+
+        assert len(_pairs(topo_14)) > 0
+        assert _pairs(excl.exception_pairs) == _pairs(topo_14)
+        assert excl.exception_pairs.shape[0] == len(_pairs(topo_14))  # no double counting
+        assert _pairs(topo_14) <= _pairs(excl.idx_12_13)
+        assert excl.idx_14.shape[0] == 0
         assert excl.n_atoms == protein.charges.shape[0]
 
     def test_energy_computation_finite(self, crambin_protein):
@@ -87,7 +101,9 @@ class TestOutputSpecProteinPipeline:
             radii = assign_mbondi2_radii(list(protein.atom_names), protein.bonds)
             scaled = assign_obc2_scaling_factors(list(protein.atom_names))
             protein = dataclasses.replace(
-                protein, radii=jnp.asarray(radii), scaled_radii=jnp.asarray(scaled)
+                protein,
+                radii=jnp.asarray(radii),
+                scaled_radii=jnp.asarray(scaled) * (jnp.asarray(radii) - 0.09),
             )
 
         displacement_fn, _ = space.free()

@@ -1,0 +1,45 @@
+[experiment]
+hypothesis = """
+H1 (PR 64 spme_cuda.cu, PR 67 warp_nonbonded.cu): the CUDA XLA FFI code, never built
+or run on GPU before merge, compiles with nvcc on Engaging (L40S, CUDA 12.9.1), loads
+through the FFI path (no silent Pallas fallback), and passes the FFI-touching physics
+tests at their existing tolerances with zero FFI-related skips.
+
+H0: the build fails, the FFI libraries fail to load (so tests exercise only the
+fallback), any test fails, or any FFI-related test is skipped.
+"""
+
+[outcomes.pass]
+condition = "build_ok = true AND ffi_loaded = true AND pytest_rc = 0 AND pytest_rc_flags_off = 0 AND n_failed = 0 AND ffi_skips = 0 AND n_passed > 0 AND sin2_12step_passed = true AND gate_pass = true"
+decision = "Gate passes: PR 64 and PR 67 CUDA FFI code builds, loads, and passes the six FFI test files (plus the two flags-off tests) on L40S. Record the job id and spill report in the PR thread."
+reasoning = "All gates in verify_ffi_pr64_67.py hold. ffi_loaded guards against the silent Pallas fallback, ffi_skips guards against FFI-gated skipif, and sin2_12step_passed records that the 12-step sin^2 neighbor-list test ran and passed."
+
+[outcomes.fail]
+condition = "build_ok = false OR ffi_loaded = false OR pytest_rc <> 0 OR pytest_rc_flags_off <> 0 OR n_failed > 0 OR ffi_skips > 0 OR n_passed = 0 OR sin2_12step_passed = false"
+decision = "Do not merge further FFI work. Read build.log (ptxas spill and nvcc errors), probe.log (FFI load), and junit.xml for the failing or skipped ids."
+reasoning = "Any gate failure means the CUDA FFI code is unverified on GPU."
+is_residual = true
+
+[result_schema]
+build_ok = "bool"
+build_rc = "int"
+ptxas_report_lines = "int"
+spill_entries = "int"
+spill_bytes_total = "int"
+spill_bytes_max = "int"
+ffi_loaded = "bool"
+pytest_rc = "int"
+pytest_rc_flags_off = "int"
+n_tests = "int"
+n_passed = "int"
+n_failed = "int"
+n_skipped = "int"
+ffi_skips = "int"
+sin2_12step_present = "bool"
+sin2_12step_passed = "bool"
+gate_pass = "bool"
+
+[metadata]
+campaign_id = "ffi-pr64-67-verify"
+campaign_mode = "confirmation"
+tags = ["cluster", "ffi-verify", "pr64", "pr67", "gpu", "l40s"]
