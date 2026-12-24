@@ -5,6 +5,11 @@
 # Submit through myxcel, which provides the venv that `uv run --no-sync` relies on:
 #   myxcel submit engaging prolix scripts/slurm/validate_tier_d_ood.slurm --respect-directives   (--dry-run first)
 #
+# The driver refuses a GPU run without a git SHA. It comes from, in order: a live git checkout,
+# PROLIX_GIT_SHA, or a .git_sha file at the repository root (gitignored; append -dirty if the tree
+# had uncommitted changes). Nothing in this repository writes .git_sha on deployment: if the remote
+# copy has no .git, write it there before submitting.
+#
 # GPU mode (default) takes an optional CAMPAIGN_ID (a bathos campaign known to the cluster catalog).
 # CPU harness check (no GPU, not under bth, not a finding): set TIER_D_MODE=cpu. It can run on a
 # CPU partition, e.g. sbatch overrides --partition=mit_preemptable --gpus=0.
@@ -31,6 +36,17 @@ fi
 # Provenance, single-GPU visibility and XLA_FLAGS.
 # shellcheck source=/dev/null
 source "scripts/slurm/_bth_env.sh"
+
+if [[ -z "${PROLIX_GIT_SHA:-}" && -f .git_sha ]]; then
+    PROLIX_GIT_SHA="$(head -1 .git_sha | tr -d '[:space:]')"
+    export PROLIX_GIT_SHA
+fi
+if [[ "${TIER_D_MODE:-gpu}" != "cpu" && -z "${PROLIX_GIT_SHA:-}" ]] &&
+    ! git rev-parse HEAD >/dev/null 2>&1; then
+    echo "no git SHA: set PROLIX_GIT_SHA or write .git_sha (see header)" >&2
+    exit 2
+fi
+echo "PROLIX_GIT_SHA=${PROLIX_GIT_SHA:-from git}"
 
 export PYTHONPATH="src:."
 export XLA_PYTHON_CLIENT_PREALLOCATE=false

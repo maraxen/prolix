@@ -28,10 +28,21 @@ import jax  # noqa: E402
 from validate_tier_d_ood import (  # noqa: E402
     CUSTOM_VJP_REL_LIMIT,
     RESUME_ENERGY_ABS_LIMIT_KJ,
+    RESUME_NOISE_REPEATS,
     RESUME_TEMPERATURE_ABS_LIMIT_K,
     RESUME_VOLUME_ABS_LIMIT_NM3,
     STEP0_EF_REL_LIMIT,
     VIRIAL_PRESSURE_ABS_LIMIT_BAR,
+    VJP_CUTOFF_MARGIN_NM,
+    VJP_FD_STEP_CHECK_NM,
+    VJP_FD_STEP_NM,
+    VJP_N_WATERS,
+    central_difference_forces,
+    drop_vsite_share,
+    pick_molecules,
+    rel_l2,
+    resume_force_limit,
+    vjp_check_value,
 )
 
 jax.config.update("jax_enable_x64", True)
@@ -60,14 +71,19 @@ def check(
     op: str = "<",
     threshold: float | None = None,
     path: str | None = None,
+    scope: str | None = None,
 ) -> dict[str, Any]:
-    """One measured quantity. ``threshold=None`` means none is registered (pass stays null)."""
+    """One measured quantity. ``threshold=None`` means none is registered (pass stays null).
+
+    ``scope`` labels a check that says less than its name suggests: ``blowup_only`` (finite or not)
+    and ``sanity_guard`` (restored verbatim unless restore is broken). Both still gate.
+    """
     if isinstance(value, (np.floating, np.integer, np.bool_)):
         value = value.item()
     non_finite = isinstance(value, float) and not np.isfinite(value)
     return {
         "name": name, "kind": kind, "value": value, "op": op, "threshold": threshold,
-        "path": path, "non_finite": non_finite,
+        "path": path, "non_finite": non_finite, "scope": scope,
     }  # fmt: skip
 
 
@@ -83,7 +99,7 @@ class Probe:
         self.messages: list[str] = []
         self._ctx: Any = None
 
-    def attach(self, ctx: Any) -> Any:
+    def attach(self, ctx: Any, patch_ffi: bool = True) -> Any:
         self._ctx = ctx
         original = ctx._ensure_morton_runner
 
@@ -100,6 +116,8 @@ class Probe:
             return {**runner, **{k: counted(k, runner[k]) for k in self.calls}}
 
         ctx._ensure_morton_runner = ensure
+        if not patch_ffi:  # this probe installs no FFI counter of its own
+            return ctx
         ffi = pallas_tile_pairs.ffi_nonbonded_tile_pairs_fwd
 
         def ffi_counted(*args: Any, **kwargs: Any) -> Any:
@@ -259,7 +277,7 @@ def finite_after_stepping(ctx: Any, name: str) -> dict[str, Any]:
     pos = np.asarray(st.getPositions(asNumpy=True).value_in_unit(unit.nanometer))
     vel = np.asarray(st.getVelocities(asNumpy=True).value_in_unit(unit.nanometer / unit.picosecond))
     ok = bool(np.all(np.isfinite(pos)) and np.all(np.isfinite(vel)))
-    return check(name, ok, "continuity", op="==", threshold=True)
+    return check(name, ok, "continuity", op="==", threshold=True, scope="blowup_only")
 
 
 # ----------------------------------------------------------------------------
@@ -269,20 +287,24 @@ def _nonbonded(system: mm.System) -> mm.NonbondedForce:
     return next(f for f in system.getForces() if isinstance(f, mm.NonbondedForce))
 
 
+def _smooth(n: int) -> int:
+    """Smallest 5-smooth integer >= n."""
+    while True:
+        m = n
+        for p in (2, 3, 5):
+            while m % p == 0:
+                m //= p
+        if m == 1:
+            return n
+        n += 1
+
+
 def _pin_pme(system: mm.System, box_nm: np.ndarray) -> None:
-    """Same explicit PME parameters on both engines (grid spacing <= 0.1 nm, 5-smooth)."""
+    """Same explicit PME parameters on both engines (5-smooth, spacing <= 0.1 nm on the diagonals).
 
-    def smooth(n: int) -> int:
-        while True:
-            m = n
-            for p in (2, 3, 5):
-                while m % p == 0:
-                    m //= p
-            if m == 1:
-                return n
-            n += 1
-
-    dims = [smooth(int(np.ceil(box_nm[i, i] / 0.1))) for i in range(3)]
+    For a skewed box the spacing along a box vector is larger than 0.1 nm (see the triclinic regime).
+    """
+    dims = [_smooth(int(np.ceil(box_nm[i, i] / 0.1))) for i in range(3)]
     _nonbonded(system).setPMEParameters(3.4, *dims)
     _nonbonded(system).setUseDispersionCorrection(True)
 
@@ -420,7 +442,8 @@ def regime_npt(work: Path, args: Any) -> tuple[Probe, list, dict]:
         densities.append(total_mass * 1.66053906660e-3 / float(np.linalg.det(box)))  # g/cm3
     for name, series in (("mean_pressure_bar", pressures), ("mean_density_g_cm3", densities)):
         mean = float(np.mean(series))
-        checks.append(check(f"{name}_finite", bool(np.isfinite(mean)), "continuity", "==", True))
+        checks.append(check(f"{name}_finite", bool(np.isfinite(mean)), "continuity", "==", True,
+                            scope="blowup_only"))  # fmt: skip
     checks.append(finite_after_stepping(ctx, "finite_state_after_steps"))
     metrics = {
         "step0_pressure": p0, "mean_pressure_bar": float(np.mean(pressures)),
@@ -428,6 +451,35 @@ def regime_npt(work: Path, args: Any) -> tuple[Probe, list, dict]:
     }  # fmt: skip
     system_name = "water_2.2nm_stand_in_for_DHFR" if stand_in else "DHFR_23558"
     return probe, checks, {"metrics": metrics, "system": system_name, "system_is_stand_in": stand_in}
+
+
+def _fine_c_grid(
+    work: Path, args: Any, system: mm.System, pos: np.ndarray
+) -> dict[str, Any]:
+    """Report-only (D-18): step-0 parity with PME spacing <= 0.1 nm along the third box vector.
+
+    Same frame, both engines, only the third grid dimension changes. A failure here is recorded and
+    never changes the regime's verdict.
+    """
+    try:
+        _, nx, ny, nz = _nonbonded(system).getPMEParameters()
+        c = system.getDefaultPeriodicBoxVectors()[2].value_in_unit(unit.nanometer)
+        c_len = float(np.linalg.norm([c[0], c[1], c[2]]))
+        nz_fine = _smooth(int(np.ceil(c_len / 0.1)))
+        fine = mm.XmlSerializer.deserialize(mm.XmlSerializer.serialize(system))
+        _nonbonded(fine).setPMEParameters(3.4, nx, ny, nz_fine)
+        ref = Reference(work, args, fine)
+        probe = Probe()
+        ctx = probe.attach(make_context(fine, pos), patch_ffi=False)
+        energy, force = parity_checks(ctx, ref, pos, probe)
+        return {
+            "grid_base": [nx, ny, nz], "grid_fine": [nx, ny, nz_fine], "c_length_nm": c_len,
+            "energy_rel_err": repr(energy["value"]), "force_rel_l2": repr(force["value"]),
+            "path": force["path"],
+        }  # fmt: skip
+    except Exception as exc:
+        logger.exception("fine c-grid measurement failed")
+        return {"error": f"{type(exc).__name__}: {exc}"}
 
 
 def regime_triclinic(work: Path, args: Any) -> tuple[Probe, list, dict]:
@@ -441,7 +493,81 @@ def regime_triclinic(work: Path, args: Any) -> tuple[Probe, list, dict]:
     checks = parity_checks(ctx, ref, pos, probe)
     ctx.step(5 if args.cpu_smoke else 100)
     checks.append(finite_after_stepping(ctx, "finite_state_after_steps"))
-    return probe, checks, {"system": f"tip3p_rhombic_dodecahedron_{edge}nm"}
+    ffi_calls = probe.ffi_calls  # the main wrapper also sees the side context's traces
+    metrics = {"report_only_fine_c_grid": _fine_c_grid(work, args, system, pos)}
+    probe.ffi_calls = ffi_calls
+    return probe, checks, {"system": f"tip3p_rhombic_dodecahedron_{edge}nm", "metrics": metrics}
+
+
+def _vjp_gradient(
+    system: mm.System, pos: np.ndarray
+) -> tuple[float | None, str, dict[str, Any]]:
+    """Reverse-mode forces of a mixed context against an f64 central difference of energies.
+
+    A group query leaves the Morton runner (which returns explicit kernel forces) and differentiates
+    the energy, so the direct-space tile-pair ``custom_vjp`` is on the path when a tile list exists.
+    The measured context sets ``use_pallas_pme=False``: the Pallas PME spread aliases its mesh buffer,
+    which JAX cannot differentiate, so reciprocal space is plain autodiff of the JAX spread. TIP4P-Ew
+    sites are linear averages. Neither the SPME nor the local-coordinates-site ``custom_vjp`` is
+    exercised.
+
+    Returns:
+        Check value (None if unmeasured), measurement path, metrics.
+    """
+    path = "host"
+    info: dict[str, Any] = {}
+    try:
+        if {f.getForceGroup() for f in system.getForces()} != {0}:
+            raise RuntimeError("expected every force in group 0")
+        probe = Probe()
+        ctx = probe.attach(make_context(system, pos, use_pallas_pme=False), patch_ffi=False)
+        before = probe.calls["jit_energy_and_forces"]
+        _, forces = state_arrays(ctx, {0})
+        path = "fast" if probe.calls["jit_energy_and_forces"] > before else "host"
+        on_path = bool(ctx._use_pallas and ctx._tile_pair_nl is not None)
+
+        fd_ctx = make_context(system, pos, precision="double")
+
+        def energy(x: np.ndarray) -> float:
+            fd_ctx.setPositions(x * unit.nanometer)  # also places the M sites
+            st = fd_ctx.getState(getEnergy=True, groups={0})
+            return float(st.getPotentialEnergy().value_in_unit(KJ))
+
+        molecules = [list(m) for m in mm.Context(system, mm.VerletIntegrator(0.001),
+                     mm.Platform.getPlatformByName("Reference")).getMolecules()]  # fmt: skip
+        box = system.getDefaultPeriodicBoxVectors()
+        box_diag = np.array([box[i][i].value_in_unit(unit.nanometer) for i in range(3)])
+        cutoff = _nonbonded(system).getCutoffDistance().value_in_unit(unit.nanometer)
+        picked = pick_molecules(pos, box_diag, molecules, cutoff, VJP_CUTOFF_MARGIN_NM, VJP_N_WATERS)
+        massive = [
+            i for m in picked for i in molecules[m]
+            if system.getParticleMass(i).value_in_unit(unit.dalton) > 0.0
+        ]  # fmt: skip
+        sites = []
+        for m in picked:
+            for i in molecules[m]:
+                if system.isVirtualSite(i):
+                    site = system.getVirtualSite(i)
+                    n = site.getNumParticles()
+                    sites.append((i, [site.getParticle(j) for j in range(n)],
+                                  [site.getWeight(j) for j in range(n)]))  # fmt: skip
+        fd = central_difference_forces(energy, pos, massive, VJP_FD_STEP_NM)
+        fd_check = central_difference_forces(energy, pos, massive, VJP_FD_STEP_CHECK_NM)
+        err = rel_l2(forces[massive], fd)
+        control_err = rel_l2(drop_vsite_share(forces, sites)[massive], fd)
+        fd_ctx.setPositions(pos * unit.nanometer)
+        f64 = state_arrays(fd_ctx, {0})[1]
+        info = {
+            "rel_err": err, "control_no_redistribution_rel_err": control_err,
+            "f64_autodiff_rel_err": rel_l2(f64[massive], fd),  # report-only
+            "fd_step_convergence_rel": rel_l2(fd_check, fd),  # report-only
+            "atoms": massive, "custom_vjp_on_path": on_path, "use_pallas": bool(ctx._use_pallas),
+            "use_pallas_pme": bool(ctx._use_pallas_pme),
+        }  # fmt: skip
+        return (vjp_check_value(err, control_err) if on_path else None), path, info
+    except Exception as exc:  # unmeasured, and recorded; the regime's other checks still stand
+        logger.exception("custom_vjp gradient measurement failed")
+        return None, path, {**info, "error": f"{type(exc).__name__}: {exc}"}
 
 
 def regime_tip4pew(work: Path, args: Any) -> tuple[Probe, list, dict]:
@@ -459,6 +585,7 @@ def regime_tip4pew(work: Path, args: Any) -> tuple[Probe, list, dict]:
     ctx = probe.attach(make_context(system, pos))
     ctx.setVelocitiesToTemperature(TEMPERATURE_K * unit.kelvin, 42)
     checks = parity_checks(ctx, ref, pos, probe)
+    vjp_value, vjp_path, vjp_metrics = _vjp_gradient(system, pos)
     n_steps = 20 if args.cpu_smoke else 1000
     ctx.step(n_steps)
     st = ctx.getState(getEnergy=True, getVelocities=True)
@@ -470,10 +597,11 @@ def regime_tip4pew(work: Path, args: Any) -> tuple[Probe, list, dict]:
     pe = float(st.getPotentialEnergy().value_in_unit(KJ))
     checks.append(check("final_pe_rel_diff_vs_openmm", abs(pe - float(md["pe"])) / abs(float(md["pe"])),
                         "continuity"))  # no limit: single frames of two stochastic runs  # fmt: skip
-    # Spec 3.4 also asks for @jax.custom_vjp parity; this harness does not measure it.
-    checks.append(check("custom_vjp_grad_rel_err", None, "regime", threshold=CUSTOM_VJP_REL_LIMIT))
+    checks.append(check("custom_vjp_grad_rel_err", vjp_value, "regime",
+                        threshold=CUSTOM_VJP_REL_LIMIT, path=vjp_path))  # fmt: skip
     metrics = {"n_massless": n_massless, "n_steps": n_steps, "pe_kj": pe,
-               "openmm_pe_kj": float(md["pe"]), "openmm_ke_kj": float(md["ke"])}  # fmt: skip
+               "openmm_pe_kj": float(md["pe"]), "openmm_ke_kj": float(md["ke"]),
+               "custom_vjp": vjp_metrics}  # fmt: skip
     return probe, checks, {"system": f"tip4pew_{edge}nm", "metrics": metrics}
 
 
@@ -639,6 +767,20 @@ def regime_resume(work: Path, args: Any) -> tuple[Probe, list, dict]:
     def rmse(a: np.ndarray, b: np.ndarray) -> float:
         return float(np.sqrt(np.mean((a - b) ** 2)))
 
+    # D-16 noise floor: re-evaluate the same state with no restore. Done after the uninterrupted run
+    # so it cannot disturb it. Both restore routes rebuild the tile list, so the floor includes
+    # repeats that rebuild it (same positions); ProlixContext has no public call for that.
+    def reevaluate(rebuild: bool) -> float:
+        if rebuild:
+            ctx._morton_nl_dirty = True
+            ctx._morton_forces_dirty = True
+        return rmse(_snapshot(ctx, system, n_dof)["f"], uninterrupted["f"])
+
+    same_list = [reevaluate(False) for _ in range(RESUME_NOISE_REPEATS)]
+    rebuilt = [reevaluate(True) for _ in range(RESUME_NOISE_REPEATS)]
+    rms_force = float(np.sqrt(np.mean(snap["f"] ** 2)))  # per component, like rmse()
+    resume_limit = resume_force_limit(same_list + rebuilt, rms_force)
+
     # Route 1, as spec 3.4 words it: setPositions / setVelocities / getState.
     ctx.setPositions(snap["pos"] * unit.nanometer)
     ctx.setVelocities(snap["vel"] * unit.nanometer / unit.picosecond)
@@ -658,19 +800,25 @@ def regime_resume(work: Path, args: Any) -> tuple[Probe, list, dict]:
     jax_logger.removeHandler(counter)
     jax.config.update("jax_log_compiles", False)
     checks = [
-        check("state_resume_force_rmse", rmse_set, "step0", "==", 0.0),
-        check("checkpoint_resume_force_rmse", rmse_chk, "step0", "==", 0.0),
+        check("state_resume_force_rmse", rmse_set, "step0", "<=", resume_limit),
+        check("checkpoint_resume_force_rmse", rmse_chk, "step0", "<=", resume_limit),
         check("post_warmup_compiles", n_compiles if counter_works else None, "regime", "==", 0),
         check("post_resume_energy_abs_diff_kj", abs(resumed["e"] - uninterrupted["e"]), "continuity",
               threshold=RESUME_ENERGY_ABS_LIMIT_KJ),
         check("post_resume_temperature_abs_diff_k", abs(resumed["t"] - uninterrupted["t"]), "continuity",
               threshold=RESUME_TEMPERATURE_ABS_LIMIT_K),
         check("post_resume_volume_abs_diff_nm3", abs(resumed["v"] - uninterrupted["v"]), "continuity",
-              op="==", threshold=RESUME_VOLUME_ABS_LIMIT_NM3),
+              op="==", threshold=RESUME_VOLUME_ABS_LIMIT_NM3, scope="sanity_guard"),
         finite_after_stepping(ctx, "finite_state_after_steps"),
     ]
-    metrics = {"n_steps_each_side": n_steps, "position_rmse_vs_uninterrupted_nm":
-               rmse(resumed["pos"], uninterrupted["pos"])}  # fmt: skip
+    metrics = {
+        "n_steps_each_side": n_steps,
+        "position_rmse_vs_uninterrupted_nm": rmse(resumed["pos"], uninterrupted["pos"]),
+        "repeat_eval_force_rmse_same_list": same_list,
+        "repeat_eval_force_rmse_rebuilt_list": rebuilt,
+        "resume_force_rmse_limit": resume_limit,
+        "rms_force_kj_mol_nm": rms_force,
+    }
     return probe, checks, {"system": f"tip3p_{edge}nm", "metrics": metrics}
 
 

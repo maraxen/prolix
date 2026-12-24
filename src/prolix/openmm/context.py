@@ -1737,7 +1737,8 @@ def _eval_system_potential_energy(  # noqa: PLR0913
             dy = pos[idx_s, 1] - pr.y0
             dz = pos[idx_s, 2] - pr.z0
             e_pr = pr.k_x * dx**2 + pr.k_y * dy**2 + pr.k_z * dz**2
-            e = e + jnp.sum(jnp.where(valid, e_pr, 0.0))
+            # float64 anchors must not change the energy dtype callers and minimizers see.
+            e = e + jnp.sum(jnp.where(valid, e_pr, 0.0)).astype(e.dtype)
 
     # Custom Forces
     for cf in custom_forces:
@@ -2360,9 +2361,10 @@ def _pack_position_restraints(
         kx_parts.append(jnp.asarray(pr.k_x, dtype=jnp.float32).reshape(-1))
         ky_parts.append(jnp.asarray(pr.k_y, dtype=jnp.float32).reshape(-1))
         kz_parts.append(jnp.asarray(pr.k_z, dtype=jnp.float32).reshape(-1))
-        x0_parts.append(jnp.asarray(pr.x0, dtype=jnp.float32).reshape(-1))
-        y0_parts.append(jnp.asarray(pr.y0, dtype=jnp.float32).reshape(-1))
-        z0_parts.append(jnp.asarray(pr.z0, dtype=jnp.float32).reshape(-1))
+        # Anchors keep their stored dtype (float64 outside single mode, D-17).
+        x0_parts.append(jnp.asarray(pr.x0).reshape(-1))
+        y0_parts.append(jnp.asarray(pr.y0).reshape(-1))
+        z0_parts.append(jnp.asarray(pr.z0).reshape(-1))
     if not idx_parts:
         z_i = jnp.zeros((0,), dtype=jnp.int32)
         z_f = jnp.zeros((0,), dtype=jnp.float32)
@@ -8635,7 +8637,10 @@ class ProlixContext:
                     updated_cf[cf_idx] = eqx.tree_at(
                         lambda c: c.per_particle_params,
                         cf,
-                        {k: jnp.asarray(v, dtype=jnp.float32) for k, v in new_params.items()},
+                        {
+                            k: jnp.asarray(v, dtype=cf.per_particle_params[k].dtype)
+                            for k, v in new_params.items()
+                        },
                     )
                 elif isinstance(cf, CompiledCustomCompoundBondForce):
                     num_params = f_cf.getNumPerBondParameters()
@@ -8711,15 +8716,9 @@ class ProlixContext:
                                 k_x=jnp.asarray(k_col, dtype=jnp.float32),
                                 k_y=jnp.asarray(k_col, dtype=jnp.float32),
                                 k_z=jnp.asarray(k_col, dtype=jnp.float32),
-                                x0=jnp.asarray(
-                                    m_pr.params[:, 0], dtype=jnp.float32
-                                ),
-                                y0=jnp.asarray(
-                                    m_pr.params[:, 1], dtype=jnp.float32
-                                ),
-                                z0=jnp.asarray(
-                                    m_pr.params[:, 2], dtype=jnp.float32
-                                ),
+                                x0=jnp.asarray(m_pr.params[:, 0], dtype=self._dtype),
+                                y0=jnp.asarray(m_pr.params[:, 1], dtype=self._dtype),
+                                z0=jnp.asarray(m_pr.params[:, 2], dtype=self._dtype),
                                 force_group=f_scan.getForceGroup(),
                             )
                         )

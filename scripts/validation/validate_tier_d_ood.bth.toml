@@ -2,8 +2,8 @@
 hypothesis = """
 On a single GPU, ProlixContext with engine selection on auto executes the persistent Morton tile-pair
 step runner with compiled kernels in the out-of-distribution regimes of spec
-261211_anti-gaming-parity-and-engine-comparison-spec.md section 3.4, falls back only where the spec
-declares it (triclinic box, reason "triclinic_box"), and meets the parity tolerances listed below.
+261211_anti-gaming-parity-and-engine-comparison-spec.md section 3.4, including triclinic boxes
+(owner decision D-18, replacing the declared fallback), and meets the parity tolerances listed below.
 
 Activation is observed, not read from configuration: jit_step calls > 0, jax backend gpu, kernels not
 interpreted. The reference is OpenMM CUDA double in its own interpreter.
@@ -11,8 +11,18 @@ interpreted. The reference is OpenMM CUDA double in its own interpreter.
 Step-0 E/F against OpenMM: relative < 5e-4 in every regime that has the check. Triclinic and large
 box by owner decision D-08 (set before any regime was executed; it replaces the spec's 1e-4); NPT, TIP4P-Ew, CMAP total, restrained total
 and softcore windows by D-09. Spec-stated tolerances used: CMAP |dE| < 1e-4 kcal/mol; restraint E/F
-relative < 1e-6; dU/dlambda vs f64 finite difference < 1e-5 relative; resume force RMSE == 0.0; zero
-post-warmup compiles.
+relative < 1e-6; dU/dlambda vs f64 finite difference < 1e-5 relative; zero post-warmup compiles.
+
+Resume force RMSE (D-16, replaces == 0.0), for both restore routes: <= the smaller of 1e-6 x the
+per-component RMS force of the restored state (D-20) and 3 x the largest force RMSE of
+10 re-evaluations of one state with no restore, against the forces the stepping tile list gave:
+5 on that list and 5 with the list rebuilt from the same positions. The rebuild is included because
+both restore routes rebuild it (the harness sets ProlixContext's private dirty flags). Why 3: each
+RMSE averages thousands of components, the two judged values are single draws, and the floor is
+measured on a later state (after the uninterrupted run, which it therefore cannot disturb) than the
+restored one. A spread of exactly 0 demands exact equality. The floor is self-referential (a rebuild
+defect would raise it), which is what the D-20 ceiling bounds. Both spreads, the limit and the RMS
+force are in the row metrics.
 
 Registered unchanged from .praxia/docs/research/261222_tier-d-tolerance-proposal.md by owner decision
 D-09 (.praxia/docs/decisions/2026-12-22_tier-c-gates-decisions.md): the step-0 E/F above; NPT virial
@@ -23,11 +33,40 @@ with a recalled compressibility; spending the whole density budget is judgement.
 number, and that CPU host-path values of 5.1e-4 to 5.4e-4, above the 5e-4 force limit, had been seen
 at approval.
 
-Unthresholded: the TIP4P-Ew 1000-step final potential energy comparison (no defensible value).
-Unmeasured: custom_vjp parity (limit registered, value always null). On an activated row a passing
-host-path check (CMAP group query, restraint group queries, softcore dU/dlambda) is also recorded as
-null. Any of these nulls keeps tier_d_pass false, so outcome "pass" cannot be reached by the current
-harness; a GPU run that meets none of the fail conditions lands in invalid_or_incomplete.
+Report-only, never gating while finite: the TIP4P-Ew 1000-step final potential energy comparison (no
+defensible limit) and the triclinic fine-c-grid discriminator (D-18, in the triclinic row metrics).
+
+custom_vjp gradient (spec 3.4; limit 1e-5 from D-09 and spec control C+2, spec 3.4 states none). In
+TIP4P-Ew at the step-0 frame: reverse-mode forces of a second mixed-precision context with
+use_pallas_pme=False, because the Pallas PME spread aliases its mesh buffer and JAX has no JVP for
+that (a force-group query, which differentiates the energy through the direct-space tile-pair
+custom_vjp and redistributes M-site forces; not the default PME kernels), against a central difference of double-precision energies, relative L2, step 1e-6 nm. Sample:
+all components of the massive atoms of 4 waters drawn with a fixed seed among those with no
+intermolecular pair within 5e-5 nm of the cutoff. Negative control: the same forces with the M-site
+share removed from the parents must exceed the limit, else the value is null. It is also null if no
+tile-pair custom_vjp is on the path or the measurement raises. Report-only, in the row metrics: the
+double context's autodiff error and the change of the difference at step 1e-5 nm. Not covered: PME
+reciprocal space has no custom_vjp on this path, parameter gradients, and Panel 4's limits.
+
+The gradient is a host-path result; D-22 lists it as host-only, so its pass counts and it appears in
+host_only_checks. The 1e-5 limit is gating (D-21).
+
+D-19: host-path passes count only for checks with no fast-path form (CMAP group query, restraint
+group queries, softcore dU/dlambda, and by D-22 the custom_vjp gradient); they say nothing about the fast kernels and are listed in
+host_only_checks. Main energy and force parity must be on the fast path, else it is unmeasured; a
+failure counts on either path.
+
+Checks labelled scope=blowup_only (finite state, finite NPT means) or scope=sanity_guard (NVT volume
+after resume) still gate but show little.
+
+Provenance is required by pass and fail alike (a git SHA and git_dirty = false): a GPU run without a
+git SHA exits before any regime.
+git_dirty covers src, scripts, data, pyproject.toml and uv.lock on a live checkout; with
+git_sha_source env or file it is only what the writer of the SHA asserted.
+
+Known before this registration (run 81def4be): the values that failed then. Its restraint failures
+may not clear: in mixed precision _pure_compute_energy_and_forces casts positions to float32, which
+D-17's float64 anchors do not change.
 """
 stage_name = "validation"
 novel = true
@@ -39,12 +78,12 @@ novel = true
 
 [outcomes.pass]
 condition = "cpu_smoke = false AND openmm_platform = 'CUDA' AND git_sha != 'unknown' AND git_dirty = false AND n_regimes = 8 AND manifest_complete = true AND controls_held = true AND all_finite = true AND n_stand_in = 0 AND tier_d_pass = true"
-decision = "All 8 regimes behave as spec 3.4 states, within every registered tolerance (spec, D-08, D-09)."
-reasoning = "Complete manifest on GPU, live and synthetic controls held, every check passed."
+decision = "All 8 regimes behave as expected (spec 3.4, D-18), within every gating tolerance (spec, D-08, D-09, D-16, D-20). Excludes the report-only final PE comparison; host_only_checks were not on the fast path (D-19)."
+reasoning = "Complete manifest on GPU, live and synthetic controls held, every gating check passed."
 is_residual = false
 
 [outcomes.fail]
-condition = "cpu_smoke = false AND openmm_platform = 'CUDA' AND git_sha != 'unknown' AND n_regimes = 8 AND controls_held = true AND (n_checks_failed > 0 OR n_expectation_unmet > 0 OR n_silent_fallback > 0 OR n_error > 0)"
+condition = "cpu_smoke = false AND openmm_platform = 'CUDA' AND git_sha != 'unknown' AND git_dirty = false AND n_regimes = 8 AND controls_held = true AND (n_checks_failed > 0 OR n_expectation_unmet > 0 OR n_silent_fallback > 0 OR n_error > 0)"
 decision = "Read the manifest rows: fix or explicitly declare each silent fallback, error or failed tolerance."
 reasoning = "At least one regime violates the spec."
 is_residual = false
@@ -58,13 +97,15 @@ is_residual = false
 [outcomes.invalid_or_incomplete]
 condition = "TRUE"
 decision = "No verdict. Check controls_held, n_skipped, n_not_run, n_checks_unmeasured and git provenance."
-reasoning = "Catch-all: failed control, partial run, or no failure but unmeasured or unthresholded checks."
+reasoning = "Catch-all: failed control, partial run, unknown git SHA or dirty tree, or no failure but an unexpected null or a non-finite metric."
 is_residual = true
 
 [result_schema]
 schema_version = "str"
 git_sha = "str"
 git_dirty = "bool"
+git_sha_source = "str"
+src_tree_sha256 = "str"
 cpu_smoke = "bool"
 openmm_platform = "str"
 n_regimes = "int"
@@ -79,6 +120,9 @@ n_completed = "int"
 n_checks = "int"
 n_checks_failed = "int"
 n_checks_unmeasured = "int"
+n_checks_report_only = "int"
+n_checks_host_path = "int"
+host_only_checks = "str"
 n_expectation_unmet = "int"
 n_stand_in = "int"
 all_finite = "bool"
