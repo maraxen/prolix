@@ -377,3 +377,18 @@ No full text read; no published eps equivalence tolerance; no same-protocol tabl
 - implemented_by: []
 - status: active
 - tags: ["4071"]
+
+### D-29: merge the positions-units fix with one test case unverified
+- id: D-29
+- date: 2026-12-24
+- decision: Merge fix/261222-openmm-positions-units although inference_two_sizes (pure_jax) has never completed; track the hang as debt 4472.
+- owner_quote: Merge, track the hang (Recommended)
+- source: AskUserQuestion, 2026-12-24
+- premises: ["The other water position tests pass", "No run, before or after the fix, has completed inference_two_sizes"]
+- implemented_by: ["36ddd54"]
+- status: active
+- tags: ["units", "testing"]
+
+Note (2026-12-24, not a decision): `bth sync` does not carry campaigns to Engaging, so equivalents were created
+there. Water: 254e7c7b-af69-4fe6-8896-2b38389813af (replaces 7507be9e). Parity ladder:
+4c8e9468-eaa2-4c2d-89de-0dfaa6c2ae3a (replaces 38a11f98). The older local ids have no completed runs.
