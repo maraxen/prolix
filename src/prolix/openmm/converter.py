@@ -1201,7 +1201,8 @@ def from_openmm_system(
         omm_system: An openmm.System instance or OpenMM XML string.
         integrator: Optional openmm.Integrator (or XML string) to inspect for simulation defaults.
         config: Prolix configuration instance; defaults to ProlixOpenMMConfig().
-        positions: Optional coordinates (OpenMM Quantity or NumPy array) to populate.
+        positions: Optional coordinates to populate: an OpenMM length Quantity, or a bare
+            array already in Angstrom (NOT the OpenMM default of nm).
 
     Returns:
         ConvertedOpenMMSystem containing MolecularBundle, custom forces, and metadata.

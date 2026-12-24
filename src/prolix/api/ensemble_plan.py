@@ -3803,7 +3803,11 @@ class EnsemblePlan(Generic[_TrajT_co]):
         barostat_interval: int | None = None,
         knob_surface: KnobSurface | None = None,
     ) -> EnsemblePlan:
-        """Construct an ``EnsemblePlan`` directly from a sequence of OpenMM ``System``s."""
+        """Construct an ``EnsemblePlan`` directly from a sequence of OpenMM ``System``s.
+
+        ``positions_list`` entries are ``openmm.unit.Quantity`` lengths or bare arrays in
+        OpenMM units (nm), as in ``ProlixBatchSimulation.setPositions``.
+        """
         if _from_openmm_system is None or _to_akma is None:
             raise ImportError("openmm is required for EnsemblePlan.from_openmm_systems")
         if not systems:
@@ -3819,20 +3823,26 @@ class EnsemblePlan(Generic[_TrajT_co]):
         for idx, sys_obj in enumerate(systems):
             pos_raw = positions_list[idx] if positions_list is not None else None
             sys_key = id(sys_obj) if not isinstance(sys_obj, str) else None
+            # Convert once, so a first-seen and a repeated System read the same units.
+            # `from_openmm_system` takes bare arrays as Angstrom, not nm.
+            pos_ang = (
+                None
+                if pos_raw is None
+                else np.asarray(_to_akma(pos_raw, "length"), dtype=np.float64)
+            )
             if sys_key is not None and sys_key in converted_by_id:
                 base_bundle = converted_by_id[sys_key]
-                if pos_raw is not None:
-                    pos_akma = np.asarray(_to_akma(pos_raw, "length"), dtype=np.float64)
-                    n_real = int(pos_akma.shape[0])
+                if pos_ang is not None:
+                    n_real = int(pos_ang.shape[0])
                     new_pos = jnp.asarray(base_bundle.positions).at[:n_real].set(
-                        jnp.asarray(pos_akma, dtype=base_bundle.positions.dtype)
+                        jnp.asarray(pos_ang, dtype=base_bundle.positions.dtype)
                     )
                     bundles.append(dataclasses.replace(base_bundle, positions=new_pos))
                 else:
                     bundles.append(base_bundle)
             else:
                 conv = _from_openmm_system(
-                    sys_obj, integrator=integrator, config=config, positions=pos_raw
+                    sys_obj, integrator=integrator, config=config, positions=pos_ang
                 )
                 if first_conv is None:
                     first_conv = conv
