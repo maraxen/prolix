@@ -1,0 +1,26 @@
+[experiment]
+hypothesis = "The CPU stall of the s1p reference_shake droplet (job 34344266) is XLA:CPU compile time growing with the unrolled Newton loop of _shake_water_core, not execution time."
+stage_name = "diag-shake-cpu-stall"
+novel = true
+
+# Diagnosis only; gates nothing. Fields are written by diag_shake_cpu_stall.outcome_fields from the
+# full-step cases apply_H_it5_orig and apply_S_it5_orig; -1 means not measured. s_compile_lb_s is a
+# lower bound when the S case was killed during compile.
+
+[outcomes.compile_stall]
+condition = "h_compile_s > 0 AND s_compile_lb_s >= 60 AND s_compile_lb_s >= 10 * h_compile_s"
+decision = "Fix the program shape of the solver (compile side)."
+reasoning = "S compile takes at least a minute and at least ten times the H compile."
+is_residual = false
+
+[outcomes.run_stall]
+condition = "s_compile_timed_out = false AND h_run_per_step_s > 0 AND s_run_per_step_s >= 100 * h_run_per_step_s"
+decision = "Look at execution of the compiled solver."
+reasoning = "S compiles but each step is at least 100 times slower than H."
+is_residual = false
+
+[outcomes.inconclusive]
+condition = "NOT (h_compile_s > 0 AND s_compile_lb_s >= 60 AND s_compile_lb_s >= 10 * h_compile_s) AND NOT (s_compile_timed_out = false AND h_run_per_step_s > 0 AND s_run_per_step_s >= 100 * h_run_per_step_s)"
+decision = "Do not attribute the stall; read the per-case table."
+reasoning = "Neither pattern is shown."
+is_residual = true
