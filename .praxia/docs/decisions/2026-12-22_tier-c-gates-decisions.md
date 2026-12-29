@@ -389,6 +389,16 @@ No full text read; no published eps equivalence tolerance; no same-protocol tabl
 - status: active
 - tags: ["units", "testing"]
 
+- id: D-30
+- date: 2026-12-28
+- decision: Amend the water solver old-vs-new pre-registration and run every stage, stage 1 included, on source with the SHAKE CPU stall fixed. Thresholds and arms are unchanged.
+- owner_quote: Amend, run fixed code (Recommended)
+- source: AskUserQuestion, 2026-12-28
+- premises: ["S droplet units on CPU did not finish (L40S smoke 34344266; repro 35052468)", "A fori_loop form matched the old SHAKE output to 9e-16", "No S1p S result exists"]
+- implemented_by: []
+- status: active
+- tags: ["water", "prereg"]
+
 Note (2026-12-24, not a decision): `bth sync` does not carry campaigns to Engaging, so equivalents were created
 there. Water: 254e7c7b-af69-4fe6-8896-2b38389813af (replaces 7507be9e). Parity ladder:
 4c8e9468-eaa2-4c2d-89de-0dfaa6c2ae3a (replaces 38a11f98). The older local ids have no completed runs.
