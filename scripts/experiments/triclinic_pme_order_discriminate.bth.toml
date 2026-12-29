@@ -1,0 +1,45 @@
+[experiment]
+hypothesis = "On the saved Tier D triclinic frame (grid 40x40x30, job 34474468), the Prolix fast-path minus OpenMM CUDA force difference is, as a vector, the order-4 minus order-5 smooth PME reciprocal force difference."
+stage_name = "validation"
+novel = true
+
+# Already seen before registration (dsp_b41d7e2a905c3f68 triage, exploratory NumPy): the NORM of
+# F4 - F5 matches the measured force_rel_l2 (9.8675e-4 vs 9.8678e-4). The norm is therefore not a
+# criterion. No Prolix or OpenMM reciprocal force vector has been looked at.
+#
+# residual_vec_rel = ||(F_prolix - F_openmm) - (F4 - F5)|| / ||F_openmm||
+# valid: pinned input hashes, fast path, GPU, same grid and alpha, orders as requested, OpenMM
+# reproduces the saved forces and the run's 9.8678e-4 within 1 percent, NumPy reference self-test,
+# and three controls that must fail (sign-flipped model, atom-permuted model, Prolix pme_order=3).
+# Single GPU unit of a few minutes: no resume path.
+
+[outcomes.confirmed]
+condition = "valid AND residual_vec_rel < 1e-4 AND omm_recip_vs_f5_rel < 1e-4 AND omm_recip_vs_f4_rel >= 5e-4"
+decision = "the order difference accounts for the force difference on this frame"
+reasoning = "what is left after the order model is a tenth of the 5e-4 gate, and OpenMM's own reciprocal forces are order 5"
+is_residual = false
+
+[outcomes.refuted]
+condition = "valid AND residual_vec_rel >= 5e-4"
+decision = "look for a second error source"
+reasoning = "the force difference would still fail the gate after removing the order model"
+is_residual = false
+
+[outcomes.residual]
+condition = "NOT valid OR (valid AND residual_vec_rel < 5e-4 AND NOT (residual_vec_rel < 1e-4 AND omm_recip_vs_f5_rel < 1e-4 AND omm_recip_vs_f4_rel >= 5e-4))"
+decision = "report the failing validity check or the partial explanation; claim nothing"
+reasoning = "neither criterion was met"
+is_residual = true
+
+[result_schema]
+valid = "bool"
+residual_vec_rel = "float"
+omm_recip_vs_f5_rel = "float"
+omm_recip_vs_f4_rel = "float"
+observed_force_rel_l2 = "float"
+model_rel = "float"
+prolix_recip_vs_f4_rel = "float"
+prolix_recip_vs_f5_rel = "float"
+control_signflip_rel = "float"
+control_permuted_rel = "float"
+control_order3_rel = "float"
