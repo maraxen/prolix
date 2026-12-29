@@ -511,6 +511,7 @@ def _shake_water_core(
   mass_hydrogen: float,
   jac_dtype: Any = None,
   n_iters: int = _SHAKE_WATER_ITERS,
+  loop_newton: bool = False,
 ) -> tuple[tuple[Array, Array, Array], tuple[Array, Array, Array], tuple[Array, Array, Array]]:
   r"""SHAKE of one block of waters along reference bond vectors (no PBC handling).
 
@@ -529,6 +530,12 @@ def _shake_water_core(
   set mainly by the NON-RIGID per-atom displacement (some waters fail at 0.1 A), less by rotation.
   The reference need not be exactly rigid, but a degenerate or grossly distorted one fails.
   A water whose final residual exceeds the tolerance is returned non-finite.
+
+  ``loop_newton=True`` runs the iterations as ``lax.fori_loop``. `_settle_water_batch` needs
+  it: unrolled, the jitted solve reached through it takes tens of seconds per call on XLA:CPU
+  for 32 waters (fusion recomputing the chain is the inferred cause). The unrolled core with
+  separate component lanes as inputs did not stall in the cases timed, and the default stays
+  unrolled so the Pallas kernels trace as before.
   """
   dtype = o_new[0].dtype
   j_dtype = dtype if jac_dtype is None else jac_dtype
@@ -558,7 +565,8 @@ def _shake_water_core(
 
   zero = o_new[0] - o_new[0]
   g = (zero, zero, zero)
-  for _ in range(n_iters):
+
+  def _newton_step(g):
     d_o, d_h1, d_h2 = _displacements(g)
     b1 = tuple(u1[a] + d_h1[a] + d_o[a] for a in range(3))
     b2 = tuple(u2[a] + d_h2[a] + d_o[a] for a in range(3))
@@ -576,7 +584,14 @@ def _shake_water_core(
       inv_mH_j,
       neg_inv_mH_j,
     )
-    g = tuple(g[k] - delta[k].astype(dtype) for k in range(3))
+    return tuple(g[k] - delta[k].astype(dtype) for k in range(3))
+
+  if loop_newton:
+    # A static trip count keeps this reverse-mode differentiable.
+    g = jax.lax.fori_loop(0, n_iters, lambda _, carry: _newton_step(carry), g)
+  else:
+    for _ in range(n_iters):
+      g = _newton_step(g)
 
   d_o, d_h1, d_h2 = _displacements(g)
   b1 = tuple(u1[a] + d_h1[a] + d_o[a] for a in range(3))
@@ -703,7 +718,7 @@ def _settle_water_batch(
 
     o_c, h1_c, h2_c = _shake_water_core(
       comps(pos_oxygen_new), comps(pos_h1_new), comps(pos_h2_new), comps(s1), comps(s2),
-      r_OH, r_HH, mass_oxygen, mass_hydrogen,
+      r_OH, r_HH, mass_oxygen, mass_hydrogen, loop_newton=True,
     )
     return jnp.stack(o_c, axis=-1), jnp.stack(h1_c, axis=-1), jnp.stack(h2_c, axis=-1)
 

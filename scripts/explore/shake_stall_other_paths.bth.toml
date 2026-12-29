@@ -1,0 +1,25 @@
+[experiment]
+hypothesis = "At least one reference_shake path left unrolled (fltflt core, vec3 core, interpreted Pallas pre-force) takes 1 s or more per compiled call on XLA:CPU for 32 waters."
+stage_name = "shake-stall-other-paths"
+novel = true
+
+# Diagnosis only; gates nothing. Times are the second call of a jitted function; -1 is an error.
+# A timed-out case reports the timeout, a lower bound.
+
+[outcomes.some_path_stalls]
+condition = "fltflt_it5_s >= 1.0 OR vec3_f64_it5_s >= 1.0 OR vec3_f32jac_it5_s >= 1.0 OR interp_default_s >= 1.0 OR interp_fltflt_s >= 1.0"
+decision = "Report the stalling paths as open; do not change Pallas code without GPU revalidation."
+reasoning = "A healthy solve of 32 waters takes under 1 ms."
+is_residual = false
+
+[outcomes.no_path_stalls]
+condition = "(fltflt_it5_s >= 0 AND fltflt_it5_s < 1.0) AND (vec3_f64_it5_s >= 0 AND vec3_f64_it5_s < 1.0) AND (vec3_f32jac_it5_s >= 0 AND vec3_f32jac_it5_s < 1.0) AND (interp_default_s >= 0 AND interp_default_s < 1.0) AND (interp_fltflt_s >= 0 AND interp_fltflt_s < 1.0)"
+decision = "Leave the other paths unrolled."
+reasoning = "Every path measured and fast."
+is_residual = false
+
+[outcomes.inconclusive]
+condition = "NOT (fltflt_it5_s >= 1.0 OR vec3_f64_it5_s >= 1.0 OR vec3_f32jac_it5_s >= 1.0 OR interp_default_s >= 1.0 OR interp_fltflt_s >= 1.0) AND NOT ((fltflt_it5_s >= 0 AND fltflt_it5_s < 1.0) AND (vec3_f64_it5_s >= 0 AND vec3_f64_it5_s < 1.0) AND (vec3_f32jac_it5_s >= 0 AND vec3_f32jac_it5_s < 1.0) AND (interp_default_s >= 0 AND interp_default_s < 1.0) AND (interp_fltflt_s >= 0 AND interp_fltflt_s < 1.0))"
+decision = "Read the per-case table."
+reasoning = "Some case errored."
+is_residual = true
