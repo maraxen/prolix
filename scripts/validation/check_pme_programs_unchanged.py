@@ -146,7 +146,10 @@ def run_tree(tree: Path, order: int, dump: Path, cpu: bool) -> Counter:
         + (["--cpu"] if cpu else []),
         check=True, env=env, cwd=tree,
     )  # fmt: skip
-    return module_hashes(dump, tree)
+    hashes = module_hashes(dump, tree)
+    if not hashes:
+        raise SystemExit(f"no modules dumped to {dump} for tree {tree}")
+    return hashes
 
 
 def main() -> int:
@@ -168,7 +171,7 @@ def main() -> int:
         workload(args.workload, args.cpu)
         return 0
 
-    work = args.out.parent / "ir"
+    work = args.out.resolve().parent / "ir"  # children run in their own tree
     result: dict = {"orders": {}}
     pallas_modules = 0
     head4: Counter = Counter()
