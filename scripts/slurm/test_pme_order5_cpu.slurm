@@ -15,11 +15,20 @@ set -uo pipefail
 : "${UV_PROJECT_ENVIRONMENT:?set UV_PROJECT_ENVIRONMENT to the lock-keyed venv}"
 export PYTHONPATH="src:."
 export JAX_PLATFORMS=cpu
+export PYTHONUNBUFFERED=1
+# TESTS narrows the run (space-separated paths).
+TESTS="${TESTS:-tests/physics/test_pme_order5.py \
+tests/physics/test_c2ospline3_spme.py \
+tests/physics/test_pme.py \
+tests/test_pme.py \
+tests/physics/test_lever4_soa_wiring.py \
+tests/test_export_roundtrip.py \
+tests/test_stablehlo_export_guardrails.py \
+tests/test_redsox_openmm_knob_governance.py \
+tests/governance \
+tests/physics/test_v37_lj_pme.py \
+tests/test_pallas_ragged_queue.py \
+tests/test_import_architecture.py}"
 
-uv run --no-sync python -m pytest -p no:cacheprovider -q -o addopts="" -rfs \
-    tests/physics/test_pme_order5.py tests/physics/test_c2ospline3_spme.py \
-    tests/physics/test_pme.py tests/test_pme.py tests/physics/test_lever4_soa_wiring.py \
-    tests/test_export_roundtrip.py tests/test_stablehlo_export_guardrails.py \
-    tests/test_redsox_openmm_knob_governance.py tests/governance \
-    tests/physics/test_v37_lj_pme.py tests/test_pallas_ragged_queue.py \
-    tests/test_import_architecture.py
+# shellcheck disable=SC2086
+uv run --no-sync python -m pytest -p no:cacheprovider -v -o addopts="" -rfs --durations=15 ${TESTS}
