@@ -12,6 +12,8 @@ import subprocess
 import sys
 import traceback
 import warnings
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +29,12 @@ import equilibrate_prolix as eq  # noqa: E402
 import jax  # noqa: E402
 from validate_tier_d_ood import (  # noqa: E402
     CUSTOM_VJP_REL_LIMIT,
+    DEFECT_ANCHOR_SHIFT_NM,
+    DEFECT_CHARGE_SCALE,
+    RESTRAINT_FLAT_BOTTOM_ENERGY_REL_LIMIT,
+    RESTRAINT_FLAT_BOTTOM_FORCE_REL_LIMIT,
+    RESTRAINT_HARMONIC_ENERGY_REL_LIMIT,
+    RESTRAINT_HARMONIC_FORCE_REL_LIMIT,
     RESUME_ENERGY_ABS_LIMIT_KJ,
     RESUME_NOISE_REPEATS,
     RESUME_TEMPERATURE_ABS_LIMIT_K,
@@ -215,6 +223,8 @@ class Reference:
         self.xml = work / f"system_{id(system)}.xml"
         self.xml.write_text(mm.XmlSerializer.serialize(system))
         self.provenance: dict[str, Any] = {}
+        # Reference output of each parity_checks label, reused by the order-4 report (D-33).
+        self.step0: dict[str, dict[str, np.ndarray]] = {}
         # Force parity is over particles with mass: the engines report virtual-site forces differently.
         self.massive = np.array(
             [system.getParticleMass(i).value_in_unit(unit.dalton) > 0.0
@@ -262,17 +272,77 @@ def parity_checks(
     params: dict[str, float] | None = None,
 ) -> list[dict[str, Any]]:
     """Step-0 relative energy and relative-L2 force error against the reference."""
-    before = probe.calls["jit_energy_and_forces"]
-    e, f = state_arrays(ctx)
-    path = "fast" if probe.calls["jit_energy_and_forces"] > before else "host"
-    out = ref.run("eval", [{"pos": pos_nm, "params": params}])
-    de = abs(e - float(out["e_0"])) / max(abs(float(out["e_0"])), 1.0)
-    m = ref.massive
-    df = float(np.linalg.norm(f[m] - out["f_0"][m]) / max(np.linalg.norm(out["f_0"][m]), 1e-12))
+    ref.step0[label] = out = ref.run("eval", [{"pos": pos_nm, "params": params}])
+    de, df, path = _step0_errors(ctx, ref, out, probe)
     return [
         check(f"{label}energy_rel_err", de, "step0", threshold=STEP0_EF_REL_LIMIT, path=path),
         check(f"{label}force_rel_l2", df, "step0", threshold=STEP0_EF_REL_LIMIT, path=path),
     ]
+
+
+def _step0_errors(
+    ctx: Any, ref: Reference, out: dict[str, np.ndarray], probe: Probe
+) -> tuple[float, float, str]:
+    """Energy and force error of ``ctx`` against one reference output, and the path they ran on."""
+    before = probe.calls["jit_energy_and_forces"]
+    e, f = state_arrays(ctx)
+    path = "fast" if probe.calls["jit_energy_and_forces"] > before else "host"
+    de = abs(e - float(out["e_0"])) / max(abs(float(out["e_0"])), 1.0)
+    m = ref.massive
+    df = float(np.linalg.norm(f[m] - out["f_0"][m]) / max(np.linalg.norm(out["f_0"][m]), 1e-12))
+    return de, df, path
+
+
+@contextmanager
+def _unheard() -> Iterator[None]:
+    """Keep a report-only context's warnings out of the regime's declared-fallback evidence."""
+    prolix_logger = logging.getLogger("prolix")
+    muted = [h for h in prolix_logger.handlers if isinstance(h, _Collect)]
+    for handler in muted:
+        prolix_logger.removeHandler(handler)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            yield
+    finally:
+        for handler in muted:
+            prolix_logger.addHandler(handler)
+
+
+def _pme_order4(
+    system: mm.System,
+    pos: np.ndarray,
+    ref: Reference,
+    probe: Probe,
+    windows: tuple[tuple[str, dict[str, float] | None], ...] = (("", None),),
+) -> dict[str, Any]:
+    """Report-only (D-33): the main parity errors at Prolix's default PME order 4.
+
+    Same frame and the same OpenMM outputs as the gated order-5 checks, so it costs one more context
+    (and its compile) plus one evaluation per window. Values are strings so that a non-finite one
+    cannot reach ``all_finite``; an exception is recorded and changes no verdict.
+    """
+    ffi_calls = probe.ffi_calls  # the main wrapper also sees the side context's traces
+    try:
+        with _unheard():
+            side = Probe()
+            ctx = side.attach(make_context(system, pos, pme_order=4), patch_ffi=False)
+            result: dict[str, Any] = {"informational": True, "pme_order": 4}
+            for label, params in windows:
+                for name, value in (params or {}).items():
+                    ctx.setParameter(name, value)
+                de, df, path = _step0_errors(ctx, ref, ref.step0[label], side)
+                result |= {
+                    f"{label}energy_rel_err": repr(de),
+                    f"{label}force_rel_l2": repr(df),
+                    f"{label}path": path,
+                }
+            return result
+    except Exception as exc:
+        logger.exception("PME order 4 measurement failed")
+        return {"informational": True, "pme_order": 4, "error": f"{type(exc).__name__}: {exc}"}
+    finally:
+        probe.ffi_calls = ffi_calls
 
 
 def finite_after_stepping(ctx: Any, name: str) -> dict[str, Any]:
@@ -452,6 +522,7 @@ def regime_npt(work: Path, args: Any) -> tuple[Probe, list, dict]:
         "step0_pressure": p0, "mean_pressure_bar": float(np.mean(pressures)),
         "pressure_samples_bar": pressures, "density_samples_g_cm3": densities, "n_steps": n_steps,
     }  # fmt: skip
+    metrics["report_only_pme_order4"] = _pme_order4(system, pos, ref, probe)
     system_name = "water_2.2nm_stand_in_for_DHFR" if stand_in else "DHFR_23558"
     return probe, checks, {"metrics": metrics, "system": system_name, "system_is_stand_in": stand_in}
 
@@ -499,6 +570,7 @@ def regime_triclinic(work: Path, args: Any) -> tuple[Probe, list, dict]:
     ffi_calls = probe.ffi_calls  # the main wrapper also sees the side context's traces
     metrics = {"report_only_fine_c_grid": _fine_c_grid(work, args, system, pos)}
     probe.ffi_calls = ffi_calls
+    metrics["report_only_pme_order4"] = _pme_order4(system, pos, ref, probe)
     return probe, checks, {"system": f"tip3p_rhombic_dodecahedron_{edge}nm", "metrics": metrics}
 
 
@@ -605,6 +677,7 @@ def regime_tip4pew(work: Path, args: Any) -> tuple[Probe, list, dict]:
     metrics = {"n_massless": n_massless, "n_steps": n_steps, "pe_kj": pe,
                "openmm_pe_kj": float(md["pe"]), "openmm_ke_kj": float(md["ke"]),
                "custom_vjp": vjp_metrics}  # fmt: skip
+    metrics["report_only_pme_order4"] = _pme_order4(system, pos, ref, probe)
     return probe, checks, {"system": f"tip4pew_{edge}nm", "metrics": metrics}
 
 
@@ -630,10 +703,12 @@ def regime_cmap(work: Path, args: Any) -> tuple[Probe, list, dict]:
     checks.append(finite_after_stepping(ctx, "finite_state_after_steps"))
     metrics = {"n_cmap_torsions": cmaps[0].getNumTorsions(), "e_cmap_prolix_kj": e_cmap,
                "e_cmap_openmm_kj": e_ref}  # fmt: skip
+    metrics["report_only_pme_order4"] = _pme_order4(system, pos, ref, probe)
     return probe, checks, {"system": "1UAO_ff19SB_tip3p_solvated", "metrics": metrics}
 
 
-def regime_restraints(work: Path, args: Any) -> tuple[Probe, list, dict]:
+def restrained_water(work: Path, args: Any) -> tuple[mm.System, np.ndarray]:
+    """Minimized water box with harmonic (group 1) and flat-bottom (group 2) position restraints."""
     edge = 2.0 if args.cpu_smoke else 3.0
     system, _, pos = water_system(edge)
     pos = minimized(work, args, system, pos)
@@ -650,23 +725,44 @@ def regime_restraints(work: Path, args: Any) -> tuple[Probe, list, dict]:
             force.addParticle(i, list(pos[i] + np.array([0.05, 0.0, 0.0])))
         force.setForceGroup(group)
         system.addForce(force)
-    ref = Reference(work, args, system)
-    probe = Probe()
-    ctx = probe.attach(make_context(system, pos))
-    ctx.setVelocitiesToTemperature(TEMPERATURE_K * unit.kelvin, 42)
-    checks = parity_checks(ctx, ref, pos, probe)
+    return system, pos
+
+
+def restraint_checks(ctx: Any, ref: Reference, pos: np.ndarray) -> list[dict[str, Any]]:
+    """Energy and force of each restraint group against the reference."""
+    errors = {}
     for label, group in (("harmonic", 1), ("flat_bottom", 2)):
         e, f = state_arrays(ctx, {group})
         out = ref.run("eval", [{"pos": pos, "groups": {group}}])
         de = abs(e - float(out["e_0"])) / abs(float(out["e_0"]))
         df = float(np.linalg.norm(f - out["f_0"]) / np.linalg.norm(out["f_0"]))
-        checks.append(check(f"{label}_energy_rel_err_group_query", de, "step0", threshold=1e-6, path="host"))
-        # flat_bottom force limit raised from 1e-6 by decision D-32 (see the sidecar).
-        f_limit = 1e-5 if label == "flat_bottom" else 1e-6
-        checks.append(check(f"{label}_force_rel_l2_group_query", df, "step0", threshold=f_limit, path="host"))
+        errors[label] = (de, df)
+    # One literal check() per limit, so that the wiring self-test can pin each.
+    return [
+        check("harmonic_energy_rel_err_group_query", errors["harmonic"][0], "step0",
+              threshold=RESTRAINT_HARMONIC_ENERGY_REL_LIMIT, path="host"),
+        check("harmonic_force_rel_l2_group_query", errors["harmonic"][1], "step0",
+              threshold=RESTRAINT_HARMONIC_FORCE_REL_LIMIT, path="host"),
+        check("flat_bottom_energy_rel_err_group_query", errors["flat_bottom"][0], "step0",
+              threshold=RESTRAINT_FLAT_BOTTOM_ENERGY_REL_LIMIT, path="host"),
+        check("flat_bottom_force_rel_l2_group_query", errors["flat_bottom"][1], "step0",
+              threshold=RESTRAINT_FLAT_BOTTOM_FORCE_REL_LIMIT, path="host"),  # D-32
+    ]  # fmt: skip
+
+
+def regime_restraints(work: Path, args: Any) -> tuple[Probe, list, dict]:
+    edge = 2.0 if args.cpu_smoke else 3.0
+    system, pos = restrained_water(work, args)
+    ref = Reference(work, args, system)
+    probe = Probe()
+    ctx = probe.attach(make_context(system, pos))
+    ctx.setVelocitiesToTemperature(TEMPERATURE_K * unit.kelvin, 42)
+    checks = parity_checks(ctx, ref, pos, probe)
+    checks += restraint_checks(ctx, ref, pos)
     ctx.step(5 if args.cpu_smoke else 100)
     checks.append(finite_after_stepping(ctx, "finite_state_after_steps"))
-    return probe, checks, {"system": f"tip3p_{edge}nm_restrained"}
+    metrics = {"report_only_pme_order4": _pme_order4(system, pos, ref, probe)}
+    return probe, checks, {"system": f"tip3p_{edge}nm_restrained", "metrics": metrics}
 
 
 def regime_large_box(work: Path, args: Any) -> tuple[Probe | None, list, dict]:
@@ -688,6 +784,7 @@ def regime_large_box(work: Path, args: Any) -> tuple[Probe | None, list, dict]:
     headroom = None if n_pairs is None else n_pairs < max_pairs
     checks.append(check("tile_pair_capacity_not_reached", headroom, "regime", "==", True))
     metrics = {"n_valid_tile_pairs": n_pairs, "max_tile_pairs": max_pairs, "edge_nm": 12.2}
+    metrics["report_only_pme_order4"] = _pme_order4(system, pos, ref, probe)
     return probe, checks, {"system": "tip3p_12.2nm", "metrics": metrics}
 
 
@@ -715,7 +812,8 @@ def regime_softcore(work: Path, args: Any) -> tuple[Probe, list, dict]:
     metrics: dict[str, Any] = {"windows": []}
     h = 1e-4
     # No lambda = 0: eps_ij ~ sqrt(lambda), so dU/dlambda_lj diverges there.
-    for lam in (0.25, 0.5, 0.75):
+    lambdas = (0.25, 0.5, 0.75)
+    for lam in lambdas:
         params = {"lambda_q": lam, "lambda_lj": lam}
         for name, value in params.items():
             ctx.setParameter(name, value)
@@ -736,6 +834,8 @@ def regime_softcore(work: Path, args: Any) -> tuple[Probe, list, dict]:
             metrics["windows"].append({"lambda": lam, "param": name, "analytic": analytic[name], "fd": fd})
     ctx.step(5 if args.cpu_smoke else 100)
     checks.append(finite_after_stepping(ctx, "finite_state_after_steps"))
+    windows = tuple((f"lam{lam}_", {"lambda_q": lam, "lambda_lj": lam}) for lam in lambdas)
+    metrics["report_only_pme_order4"] = _pme_order4(system, pos, ref, probe, windows)
     return probe, checks, {"system": f"tip3p_{edge}nm_one_alchemical_water", "metrics": metrics}
 
 
@@ -823,6 +923,7 @@ def regime_resume(work: Path, args: Any) -> tuple[Probe, list, dict]:
         "repeat_eval_force_rmse_rebuilt_list": rebuilt,
         "resume_force_rmse_limit": resume_limit,
         "rms_force_kj_mol_nm": rms_force,
+        "report_only_pme_order4": "not applicable: this regime has no OpenMM comparison",
     }
     return probe, checks, {"system": f"tip3p_{edge}nm", "metrics": metrics}
 
@@ -835,6 +936,53 @@ def control_run(work: Path, args: Any, **config: Any) -> tuple[Probe, list, dict
     ctx.setVelocitiesToTemperature(TEMPERATURE_K * unit.kelvin, 42)
     ctx.step(2)
     return probe, [], {"system": "tip3p_1.4nm_cutoff_0.6nm"}
+
+
+def _copy_system(system: mm.System) -> mm.System:
+    return mm.XmlSerializer.deserialize(mm.XmlSerializer.serialize(system))
+
+
+def _as_text(checks: list[dict[str, Any]]) -> dict[str, str]:
+    return {c["name"]: repr(c["value"]) for c in checks}
+
+
+def control_defect_main_force(work: Path, args: Any) -> tuple[Probe, list, dict]:
+    """D-34: Prolix gets every charge scaled; the main force comparison must fail.
+
+    The clean System is measured too, so a failure that is not due to the defect can be seen.
+    """
+    system, _, pos = water_system(2.0)
+    pos = minimized(work, args, system, pos)
+    bad = _copy_system(system)
+    nb = _nonbonded(bad)
+    for i in range(nb.getNumParticles()):
+        q, sig, eps = nb.getParticleParameters(i)
+        nb.setParticleParameters(i, q * DEFECT_CHARGE_SCALE, sig, eps)
+    ref = Reference(work, args, system)
+    probe = Probe()
+    checks = parity_checks(probe.attach(make_context(bad, pos)), ref, pos, probe)
+    clean_probe = Probe()
+    clean_ctx = clean_probe.attach(make_context(system, pos), patch_ffi=False)
+    clean = parity_checks(clean_ctx, ref, pos, clean_probe)
+    metrics = {"charge_scale": DEFECT_CHARGE_SCALE, "clean": _as_text(clean)}
+    return probe, checks, {"system": "tip3p_2.0nm_scaled_charges", "metrics": metrics}
+
+
+def control_defect_restraint_force(work: Path, args: Any) -> tuple[Probe, list, dict]:
+    """D-34: Prolix gets every restraint anchor shifted in x; both force comparisons must fail."""
+    system, pos = restrained_water(work, args)
+    bad = _copy_system(system)
+    for force in bad.getForces():
+        if isinstance(force, mm.CustomExternalForce):
+            for i in range(force.getNumParticles()):
+                atom, (x0, y0, z0) = force.getParticleParameters(i)
+                force.setParticleParameters(i, atom, [x0 + DEFECT_ANCHOR_SHIFT_NM, y0, z0])
+    ref = Reference(work, args, system)
+    probe = Probe()
+    checks = restraint_checks(probe.attach(make_context(bad, pos)), ref, pos)
+    clean = restraint_checks(make_context(system, pos), ref, pos)
+    metrics = {"anchor_shift_nm": DEFECT_ANCHOR_SHIFT_NM, "clean": _as_text(clean)}
+    return probe, checks, {"system": "tip3p_restrained_shifted_anchors", "metrics": metrics}
 
 
 RUNNERS = {
@@ -851,6 +999,8 @@ RUNNERS = {
     "control_pallas_interpret": lambda w, a: control_run(
         w, a, use_pallas=True, pallas_interpret=True, nonbonded_engine="morton_tile_pairs"
     ),
+    "control_defect_main_force": control_defect_main_force,
+    "control_defect_restraint_force": control_defect_restraint_force,
 }
 
 

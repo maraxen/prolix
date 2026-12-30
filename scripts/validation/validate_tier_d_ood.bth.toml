@@ -71,6 +71,37 @@ positions, over a floor of 8.9e-7 from the OpenMM CUDA reference. A 1e-6 nm anch
 3.3e-5 there, so the new limit still fails it. One frame was tested. No other limit changed; the
 harmonic force and both restraint energy limits stay at 1e-6.
 
+Why 1e-5, stated plainly: it was set after the failure, on numbers from that one frame. It lies above
+the reference floor (8.9e-7, which no Prolix change can remove) and the gate value (1.41e-6, Prolix
+mixed against CUDA double), about 7 times the latter, and below the must-fail value (3.3e-5, about 3
+times the limit; in that run Prolix double with shifted anchors against OpenMM Reference, not the
+gate's own pair, which the live restraint defect control below measures). It is a chosen point in
+that gap, not a derived bound. The run record of dc0b4a52 says git_dirty = true.
+
+The harmonic force check (limit 1e-6) passed at 9.97e-7 while Prolix against OpenMM Reference on that
+frame was 1.20e-6, so its margin depends on cancellation between Prolix rounding and the reference's.
+It may fail on another frame or platform; that would be a fail under this registration.
+
+Seeded-defect force controls (decision D-34, 2026-12-30), part of controls_held, so an unflagged one
+leaves no pass and no fail (invalid_or_incomplete). The defect is put in the System that Prolix
+gets; the reference keeps the clean System; the comparison is the gate's own code.
+control_defect_main_force scales every charge by 1 + 1e-3 and force_rel_l2 must fail.
+control_defect_restraint_force shifts every restraint anchor 1e-6 nm in x, and both
+harmonic_force_rel_l2_group_query and flat_bottom_force_rel_l2_group_query must fail. A null,
+non-finite, errored or missing result does not count as flagged. The clean System's values are in the
+control row metrics and are not judged: if one is also over its limit, the control does not show that
+the defect caused the flag, and the gated regime is where that failure counts.
+
+The four restraint limits are named constants, and the self-test (synthetic_controls) pins each
+check() call to its constant and each value from both sides.
+
+PME order 4 (decision D-33, 2026-12-30), informational only: the gate stays at order 5. Every regime
+with an OpenMM comparison also records the main energy and force errors at Prolix's default order 4
+against the same order-5 reference outputs, in metrics.report_only_pme_order4 (softcore: per
+window). It is not a check: it enters no pass, fail, count or outcome condition, and an exception is
+recorded in place of the values. checkpoint_resume has no OpenMM comparison. It adds one context per
+regime, run after the gated work, but inside the regime's process and timeout.
+
 Checks labelled scope=blowup_only (finite state, finite NPT means) or scope=sanity_guard (NVT volume
 after resume) still gate but show little.
 

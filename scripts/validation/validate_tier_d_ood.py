@@ -62,6 +62,14 @@ RESUME_VOLUME_ABS_LIMIT_NM3 = 0.0  # "=="
 RESUME_FORCE_NOISE_MULTIPLE = 3.0
 RESUME_NOISE_REPEATS = 5  # per kind: same tile list, and tile list rebuilt
 RESUME_FORCE_REL_CEILING = 1e-6  # D-20: the limit never exceeds this fraction of the RMS force
+# Restraint group queries against OpenMM, relative. 1e-6 is spec 3.4; flat-bottom force is D-32.
+RESTRAINT_HARMONIC_ENERGY_REL_LIMIT = 1e-6
+RESTRAINT_HARMONIC_FORCE_REL_LIMIT = 1e-6
+RESTRAINT_FLAT_BOTTOM_ENERGY_REL_LIMIT = 1e-6
+RESTRAINT_FLAT_BOTTOM_FORCE_REL_LIMIT = 1e-5
+# D-34 seeded force defects, put in the System that Prolix gets; the reference keeps the clean one.
+DEFECT_CHARGE_SCALE = 1.0 + 1e-3  # every charge
+DEFECT_ANCHOR_SHIFT_NM = 1e-6  # every restraint anchor, along x
 # D-19: a host-path pass counts only for checks with no fast-path form (CMAP and restraint group
 # queries, dU/dlambda). D-22 adds the custom_vjp gradient check. Main energy and force parity must
 # come from the fast path.
@@ -77,6 +85,10 @@ REGISTERED_CHECKS = {
     "post_resume_temperature_abs_diff_k": ("<", "RESUME_TEMPERATURE_ABS_LIMIT_K"),
     "post_resume_volume_abs_diff_nm3": ("==", "RESUME_VOLUME_ABS_LIMIT_NM3"),
     # limit derived at run time by resume_force_limit()
+    "harmonic_energy_rel_err_group_query": ("<", "RESTRAINT_HARMONIC_ENERGY_REL_LIMIT"),
+    "harmonic_force_rel_l2_group_query": ("<", "RESTRAINT_HARMONIC_FORCE_REL_LIMIT"),
+    "flat_bottom_energy_rel_err_group_query": ("<", "RESTRAINT_FLAT_BOTTOM_ENERGY_REL_LIMIT"),
+    "flat_bottom_force_rel_l2_group_query": ("<", "RESTRAINT_FLAT_BOTTOM_FORCE_REL_LIMIT"),
     "state_resume_force_rmse": ("<=", "resume_limit"),
     "checkpoint_resume_force_rmse": ("<=", "resume_limit"),
     # f"{label}..." names built in parity_checks
@@ -97,8 +109,16 @@ REGIMES: dict[str, dict[str, Any]] = {
     "softcore_lambda": {"expected_status": None, "expected_reason": None},
     "checkpoint_resume": {"expected_status": None, "expected_reason": None},
 }
-# Live negative controls of the activation detector; neither may ever come out as activated.
-CONTROLS = ("control_forced_jax", "control_pallas_interpret")
+# Live negative controls. The first two test the activation detector and may never come out as
+# activated. The defect controls (D-34) test the force comparison: each named check must FAIL.
+DEFECT_CONTROLS: dict[str, tuple[str, ...]] = {
+    "control_defect_main_force": ("force_rel_l2",),
+    "control_defect_restraint_force": (
+        "harmonic_force_rel_l2_group_query",
+        "flat_bottom_force_rel_l2_group_query",
+    ),
+}
+CONTROLS = ("control_forced_jax", "control_pallas_interpret", *DEFECT_CONTROLS)
 STATUSES = ("activated", "declared_fallback", "silent_fallback", "error", "skipped", "not_run")
 
 
@@ -340,7 +360,21 @@ def build_row(regime: str, obs: dict[str, Any]) -> dict[str, Any]:
 
 
 def control_held(name: str, row: dict[str, Any]) -> bool:
-    """A live control holds only if it failed to activate for the intended reason."""
+    """A detector control holds only if it failed to activate for the intended reason.
+
+    A defect control holds only if every named force check was measured, finite, and failed.
+    """
+    if name in DEFECT_CONTROLS:
+        if row["status"] in ("error", "skipped", "not_run"):
+            return False
+        by_name = {c["name"]: c for c in row["checks"]}
+        return all(
+            (c := by_name.get(n)) is not None
+            and c["pass"] is False
+            and c["value"] is not None
+            and not c["non_finite"]
+            for n in DEFECT_CONTROLS[name]
+        )
     if row["status"] not in ("declared_fallback", "silent_fallback"):
         return False
     calls = row.get("n_jit_step_calls")
@@ -452,6 +486,23 @@ def wiring_problems(source: str) -> list[str]:
     return problems
 
 
+def _fixture_control_rows(defect_value: float | None = 1.0, **extra: Any) -> dict[str, Any]:
+    """Synthetic control rows; ``defect_value`` is what every defect control's force check reads."""
+    good = {"n_jit_step_calls": 3, "jax_backend": "gpu", "interpret": False}
+    obs: dict[str, dict[str, Any]] = {
+        "control_forced_jax": {**good, "n_jit_step_calls": 0},
+        "control_pallas_interpret": {**good, "interpret": True},
+    }
+    for name, checks in DEFECT_CONTROLS.items():
+        rows = [
+            {"name": n, "kind": "step0", "value": defect_value, "op": "<", "threshold": 1e-5,
+             "path": "fast", "non_finite": defect_value is not None and math.isnan(defect_value)}
+            for n in checks
+        ]  # fmt: skip
+        obs[name] = {**good, "checks": rows, **extra}
+    return {name: build_row(name, o) for name, o in obs.items()}
+
+
 def synthetic_controls() -> dict[str, bool]:
     """Classifier and manifest logic on inputs with known answers. Every entry must be True."""
     good = {
@@ -514,19 +565,18 @@ def synthetic_controls() -> dict[str, bool]:
         is None,
     }
 
-    def manifest(overrides: dict[str, dict[str, Any]], drop: str | None = None) -> dict[str, Any]:
+    def manifest(
+        overrides: dict[str, dict[str, Any]],
+        drop: str | None = None,
+        controls: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         rows = {}
         for name in REGIMES:
             obs = {**good, "checks": [ok_check]}
             rows[name] = build_row(name, {**obs, **overrides.get(name, {})})
         if drop:
             del rows[drop]
-        ctl = {
-            "control_forced_jax": build_row("control_forced_jax", never_stepped),
-            "control_pallas_interpret": build_row(
-                "control_pallas_interpret", {**good, "interpret": True}
-            ),
-        }
+        ctl = _fixture_control_rows() if controls is None else controls
         return build_manifest(rows, ctl, {}, {"x": True})
 
     missing = manifest({}, drop="large_box")
@@ -537,6 +587,26 @@ def synthetic_controls() -> dict[str, bool]:
         "control_forced_jax", build_row("control_forced_jax", {**good, "interpret": True})
     )
     cases["all_good_passes"] = manifest({})["tier_d_pass"]
+    nan = float("nan")
+    for label, rows in (
+        ("unflagged", _fixture_control_rows(0.0)),
+        ("nan", _fixture_control_rows(nan)),
+        ("unmeasured", _fixture_control_rows(None)),
+        ("errored", _fixture_control_rows(error="boom")),
+        ("skipped", _fixture_control_rows(skipped="x")),
+    ):
+        for name in DEFECT_CONTROLS:
+            one = {**_fixture_control_rows(), name: rows[name]}
+            cases[f"{label}_{name}_blocks_pass"] = not manifest({}, controls=one)["tier_d_pass"]
+    for name, check_names in DEFECT_CONTROLS.items():
+        without = {k: v for k, v in _fixture_control_rows().items() if k != name}
+        cases[f"missing_{name}_blocks_pass"] = not manifest({}, controls=without)["tier_d_pass"]
+        for dropped in check_names:  # every named check is required, not any one of them
+            partial = _fixture_control_rows()
+            partial[name]["checks"] = [c for c in partial[name]["checks"] if c["name"] != dropped]
+            cases[f"{name}_without_{dropped}_blocks_pass"] = not manifest({}, controls=partial)[
+                "tier_d_pass"
+            ]
     cases["triclinic_declared_fallback_is_unmet"] = (
         manifest({"triclinic_box": {**never_stepped, "declared_reason": "triclinic_box"}})[
             "n_expectation_unmet"
@@ -584,6 +654,16 @@ def synthetic_controls() -> dict[str, bool]:
         ("resume_temperature_at_limit", 0.05, "<", temperature, False),
         ("resume_volume_equal", 0.0, "==", volume, True),
         ("resume_volume_changed", 1e-9, "==", volume, False),
+        # Restraint limits, pinned on both sides; 9.97e-7 is the harmonic value seen under D-32.
+        ("harmonic_energy_below", 9.97e-7, "<", RESTRAINT_HARMONIC_ENERGY_REL_LIMIT, True),
+        ("harmonic_energy_at_limit", 1e-6, "<", RESTRAINT_HARMONIC_ENERGY_REL_LIMIT, False),
+        ("harmonic_force_below", 9.97e-7, "<", RESTRAINT_HARMONIC_FORCE_REL_LIMIT, True),
+        ("harmonic_force_at_limit", 1e-6, "<", RESTRAINT_HARMONIC_FORCE_REL_LIMIT, False),
+        ("flat_energy_below", 9.97e-7, "<", RESTRAINT_FLAT_BOTTOM_ENERGY_REL_LIMIT, True),
+        ("flat_energy_at_limit", 1e-6, "<", RESTRAINT_FLAT_BOTTOM_ENERGY_REL_LIMIT, False),
+        ("flat_force_below", 9.9e-6, "<", RESTRAINT_FLAT_BOTTOM_FORCE_REL_LIMIT, True),
+        ("flat_force_at_limit", 1e-5, "<", RESTRAINT_FLAT_BOTTOM_FORCE_REL_LIMIT, False),
+        ("flat_force_anchor_shift", 3.3e-5, "<", RESTRAINT_FLAT_BOTTOM_FORCE_REL_LIMIT, False),
     ):
         cases[label] = judged(value, op, thr) is want
     over = {**ok_check, "value": 89.0, "threshold": virial}
@@ -609,6 +689,12 @@ def synthetic_controls() -> dict[str, bool]:
         ("wrong_op", 'op="==", threshold=RESUME_VOLUME', "threshold=RESUME_VOLUME"),
         ("dropped_parity_limit", "threshold=STEP0_EF_REL_LIMIT", "threshold=None"),
         ("invented_limit", '"continuity"))  # no limit', '"continuity", threshold=1.0))  # no limit'),
+        (
+            "harmonic_force_with_flat_limit",
+            "threshold=RESTRAINT_HARMONIC_FORCE_REL_LIMIT",
+            "threshold=RESTRAINT_FLAT_BOTTOM_FORCE_REL_LIMIT",
+        ),
+        ("literal_restraint_limit", "threshold=RESTRAINT_FLAT_BOTTOM_FORCE_REL_LIMIT", "threshold=1e-4"),
     ):
         mutated = source.replace(old, new)
         cases[f"wiring_catches_{label}"] = mutated != source and bool(wiring_problems(mutated))
@@ -748,7 +834,7 @@ def sidecar_reachability_controls() -> dict[str, bool]:
     good = {"n_jit_step_calls": 3, "jax_backend": "gpu", "interpret": False}
 
     def doc(
-        change: dict[str, Any] | None = None, **meta_change: Any
+        change: dict[str, Any] | None = None, defect_value: float = 1.0, **meta_change: Any
     ) -> dict[str, Any]:
         rows = {}
         for regime, specific in _FIXTURE_CHECKS.items():
@@ -760,12 +846,7 @@ def sidecar_reachability_controls() -> dict[str, bool]:
                      "threshold": None if name in REPORT_ONLY_CHECKS else 1.0}  # fmt: skip
                 )
             rows[regime] = build_row(regime, {**good, "checks": checks})
-        ctl = {
-            "control_forced_jax": build_row("control_forced_jax", {**good, "n_jit_step_calls": 0}),
-            "control_pallas_interpret": build_row(
-                "control_pallas_interpret", {**good, "interpret": True}
-            ),
-        }
+        ctl = _fixture_control_rows(defect_value)
         return build_manifest(rows, ctl, {**meta, **meta_change}, {"x": True})
 
     emitted = emitted_check_names((HERE / "_tier_d_ood_regimes.py").read_text())
@@ -785,6 +866,10 @@ def sidecar_reachability_controls() -> dict[str, bool]:
         )
         == "invalid_or_incomplete",
         "outcome_fail_reachable": outcome_of(sidecar, doc(host_fail)) == "fail",
+        "outcome_unflagged_defect_is_residual": all(
+            outcome_of(sidecar, doc(c, defect_value=0.0)) == "invalid_or_incomplete"
+            for c in (None, host_fail)
+        ),
         "outcome_unknown_sha_is_residual": all(
             outcome_of(sidecar, doc(c, git_sha="unknown")) == "invalid_or_incomplete"
             for c in (None, host_fail)
