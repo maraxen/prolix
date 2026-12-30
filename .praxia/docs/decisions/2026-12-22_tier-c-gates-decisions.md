@@ -409,6 +409,16 @@ No full text read; no published eps equivalence tolerance; no same-protocol tabl
 - status: active
 - tags: ["pme", "tier-d"]
 
+- id: D-32
+- date: 2026-12-30
+- decision: Raise the Tier D flat_bottom_force_rel_l2_group_query limit from 1e-6 to 1e-5. No product code change; harmonic force and both restraint energy limits stay at 1e-6. The limit changed after the failing result.
+- owner_quote: Raise limit to 1e-5 (Recommended)
+- source: AskUserQuestion, 2026-12-30
+- premises: ["Run dc0b4a52 recorded both_confirmed: the 1.41e-6 error is float32 rounding over a reference floor of 8.9e-7, on one frame", "A 1e-6 nm anchor shift scores 3.3e-5"]
+- implemented_by: ["e6ed955 (branch feat/261230-pme-order5, unmerged; gate not yet rerun)"]
+- status: active
+- tags: ["tier-d", "limits"]
+
 Note (2026-12-24, not a decision): `bth sync` does not carry campaigns to Engaging, so equivalents were created
 there. Water: 254e7c7b-af69-4fe6-8896-2b38389813af (replaces 7507be9e). Parity ladder:
 4c8e9468-eaa2-4c2d-89de-0dfaa6c2ae3a (replaces 38a11f98). The older local ids have no completed runs.
