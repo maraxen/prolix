@@ -425,7 +425,7 @@ No full text read; no published eps equivalence tolerance; no same-protocol tabl
 - owner_quote: Report both, gate 5 (Recommended)
 - source: AskUserQuestion, 2026-12-30
 - premises: ["Three step-back reviews (rev_63ca241d8133, rev_b2e6d5209213, rev_a416e9ecd894) noted the gate tests order 5 while the default is 4"]
-- implemented_by: []
+- implemented_by: ["d5c4c6e (branch test/261230-tier-d-hardening, unmerged; CPU smoke 35306534 and GPU gate 35307339 not yet run)"]
 - status: active
 - tags: ["tier-d", "pme"]
 
@@ -435,7 +435,7 @@ No full text read; no published eps equivalence tolerance; no same-protocol tabl
 - owner_quote: Add all, then rerun (Recommended)
 - source: AskUserQuestion, 2026-12-30
 - premises: ["The step-back reviews asked for these as exit conditions for the hold"]
-- implemented_by: []
+- implemented_by: ["d5c4c6e (branch test/261230-tier-d-hardening, unmerged; CPU smoke 35306534 and GPU gate 35307339 not yet run)"]
 - status: active
 - tags: ["tier-d", "limits"]
 
