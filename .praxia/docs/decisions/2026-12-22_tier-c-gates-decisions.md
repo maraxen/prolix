@@ -419,6 +419,26 @@ No full text read; no published eps equivalence tolerance; no same-protocol tabl
 - status: active
 - tags: ["tier-d", "limits"]
 
+- id: D-33
+- date: 2026-12-30
+- decision: The Tier D gate keeps gating PME order 5 and also reports order-4 numbers without pass/fail, so the default order's behaviour stays visible. The default stays 4.
+- owner_quote: Report both, gate 5 (Recommended)
+- source: AskUserQuestion, 2026-12-30
+- premises: ["Three step-back reviews (rev_63ca241d8133, rev_b2e6d5209213, rev_a416e9ecd894) noted the gate tests order 5 while the default is 4"]
+- implemented_by: []
+- status: active
+- tags: ["tier-d", "pme"]
+
+- id: D-34
+- date: 2026-12-30
+- decision: Before the next gate run, add a deliberately broken force control, pin the restraint limits in the wiring check, and justify the D-32 limit from the measured noise floor. Replace the queued rerun 35304372.
+- owner_quote: Add all, then rerun (Recommended)
+- source: AskUserQuestion, 2026-12-30
+- premises: ["The step-back reviews asked for these as exit conditions for the hold"]
+- implemented_by: []
+- status: active
+- tags: ["tier-d", "limits"]
+
 Note (2026-12-24, not a decision): `bth sync` does not carry campaigns to Engaging, so equivalents were created
 there. Water: 254e7c7b-af69-4fe6-8896-2b38389813af (replaces 7507be9e). Parity ladder:
 4c8e9468-eaa2-4c2d-89de-0dfaa6c2ae3a (replaces 38a11f98). The older local ids have no completed runs.
