@@ -1,0 +1,69 @@
+[experiment]
+hypothesis = """
+The Tier D failure flat_bottom_force_rel_l2_group_query = 1.41e-6 against a limit of 1e-6 (run
+1a977326, source 270622b) is float32 rounding: Prolix mixed precision rounds positions to float32
+before the Lepton external force, and the OpenMM CUDA double reference holds the restraint
+parameters in float32, which leaves a floor under any Prolix result.
+
+Frame, system XML and CUDA-double group forces are the ones that run saved (fixtures, sha256 checked).
+The gate run evaluated this "host" path with JAX on a GPU ("host" only means the persistent Morton
+runner was not used); this diagnostic runs the same code with JAX on CPU, hence the reproduction
+control. No CUDA context is created, so the CUDA guard does not apply.
+
+Disclosed: an unregistered NumPy model (triage dsp_b41d7e2a905c3f68, same frame) predicted flat-bottom
+mixed/CUDA 1.40e-6, double/CUDA 8.9e-7, mixed/Reference 1.7e-6. No Prolix or OpenMM Reference
+evaluation of these arms had been made when these outcomes were written.
+
+Controls: (a) mixed vs saved CUDA within a factor of 2 of the gate value, 0.7e-6 to 2.8e-6; (b) must
+fail: Prolix double with every anchor shifted 1e-6 nm in x exceeds the 1e-6 limit against the
+unshifted Reference; (c) fixtures match their sha256. Without all three there is no verdict.
+
+"Prolix rounding" means: double vs Reference < 1e-7 (not 0: Prolix holds k and r0 in float32 even in
+double mode, about 1.5e-8), a double context fed positions rounded as mixed rounds them reproduces
+the mixed forces to 25% of the mixed error, and mixed vs Reference is at least 5e-7 (half the limit).
+"OpenMM floor" means: Reference vs saved CUDA is at least 3e-7, and Reference with float32 anchors,
+k and r0 matches saved CUDA to < 1e-7. Primary group is flat-bottom; harmonic is report-only.
+double_vs_cuda is what a float64-position fix would score on this gate; it is reported, not judged.
+The gate and its limit are unchanged by any outcome.
+"""
+stage_name = "validation"
+novel = true
+
+[outcomes.both_confirmed]
+condition = "fixtures_ok = true AND flat_mixed_vs_cuda BETWEEN 0.7e-6 AND 2.8e-6 AND flat_negctl_shift_vs_ref > 1e-6 AND flat_double_vs_ref < 1e-7 AND flat_f32pos_residual_frac < 0.25 AND flat_mixed_vs_ref >= 5e-7 AND flat_ref_vs_cuda >= 3e-7 AND flat_ref_f32params_vs_cuda < 1e-7"
+decision = "Both sources confirmed. Owner chooses: float64 positions on this path, the limit, or both; flat_double_vs_cuda says whether the code fix alone clears the gate."
+reasoning = "Position rounding accounts for the Prolix side and reference parameter rounding for the OpenMM floor."
+is_residual = false
+
+[outcomes.prolix_rounding_only]
+condition = "fixtures_ok = true AND flat_mixed_vs_cuda BETWEEN 0.7e-6 AND 2.8e-6 AND flat_negctl_shift_vs_ref > 1e-6 AND flat_double_vs_ref < 1e-7 AND flat_f32pos_residual_frac < 0.25 AND flat_mixed_vs_ref >= 5e-7 AND NOT (flat_ref_vs_cuda >= 3e-7 AND flat_ref_f32params_vs_cuda < 1e-7)"
+decision = "Prolix position rounding confirmed; the OpenMM floor attribution is not. Re-examine the reference side before any limit change."
+reasoning = "Prolix side explained, reference side not."
+is_residual = false
+
+[outcomes.no_verdict]
+condition = "NOT (fixtures_ok = true AND flat_mixed_vs_cuda BETWEEN 0.7e-6 AND 2.8e-6 AND flat_negctl_shift_vs_ref > 1e-6)"
+decision = "No conclusion. The frame did not reproduce, the metric did not resolve the control, or the fixtures differ."
+reasoning = "A control did not hold."
+is_residual = false
+
+[outcomes.unexplained]
+condition = "fixtures_ok = true AND flat_mixed_vs_cuda BETWEEN 0.7e-6 AND 2.8e-6 AND flat_negctl_shift_vs_ref > 1e-6 AND NOT (flat_double_vs_ref < 1e-7 AND flat_f32pos_residual_frac < 0.25 AND flat_mixed_vs_ref >= 5e-7)"
+decision = "Float32 position rounding does not explain the error. Look for another source before changing anything."
+reasoning = "Residual: controls held but the Prolix criteria did not."
+is_residual = true
+
+[result_schema]
+fixtures_ok = "bool"
+flat_mixed_vs_cuda = "float"
+flat_double_vs_cuda = "float"
+flat_mixed_vs_ref = "float"
+flat_double_vs_ref = "float"
+flat_f32pos_residual_frac = "float"
+flat_ref_vs_cuda = "float"
+flat_ref_f32params_vs_cuda = "float"
+flat_negctl_shift_vs_ref = "float"
+
+[metadata]
+campaign_slug = "prolix-tier-d-ood"
+tags = ["prolix-tier-d-ood", "diagnostic", "precision"]
