@@ -13,6 +13,12 @@ novel = true
 # and three controls that must fail (sign-flipped model, atom-permuted model, Prolix pme_order=3).
 # Single GPU unit of a few minutes: no resume path.
 
+# RERUN, registered after seeing the first numbers. Run 1 (job 35056121, commit 160b61d) recorded
+# outcome=residual with valid=false: JAX ran on CPU (jax_backend=cpu, fast_path=false) because the
+# raw submission had no GPU venv. Its numbers were seen (residual_vec_rel and the controls, on the
+# CPU path) and are not evidence about the fast path. Only the submission script changed. Outcome
+# conditions, thresholds, validity rule and the Python script are unchanged.
+
 [outcomes.confirmed]
 condition = "valid AND residual_vec_rel < 1e-4 AND omm_recip_vs_f5_rel < 1e-4 AND omm_recip_vs_f4_rel >= 5e-4"
 decision = "the order difference accounts for the force difference on this frame"
