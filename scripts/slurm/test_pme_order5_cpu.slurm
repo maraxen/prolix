@@ -30,5 +30,7 @@ tests/physics/test_v37_lj_pme.py \
 tests/test_pallas_ragged_queue.py \
 tests/test_import_architecture.py}"
 
+# Paths may be joined with ":" so that --export can pass several.
+TESTS="${TESTS//:/ }"
 # shellcheck disable=SC2086
 uv run --no-sync python -m pytest -p no:cacheprovider -v -o addopts="" -rfs --durations=15 ${TESTS}
