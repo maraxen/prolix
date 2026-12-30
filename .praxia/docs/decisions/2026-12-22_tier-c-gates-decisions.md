@@ -405,7 +405,7 @@ No full text read; no published eps equivalence tolerance; no same-protocol tabl
 - owner_quote: Add order 5 support (Recommended)
 - source: AskUserQuestion, 2026-12-30
 - premises: ["Run 3dbf1a29 (job 35205545) recorded confirmed: the triclinic gap is the order 4 vs 5 difference on one frame and grid", "Prolix rejects pme_order 5", "The cluster OpenMM uses order 5"]
-- implemented_by: []
+- implemented_by: ["bee564e", "85aad18 (branch feat/261230-pme-order5 at 17bb941; unmerged, GPU tests 35294729 and Tier D 35295415 not yet run)"]
 - status: active
 - tags: ["pme", "tier-d"]
 
