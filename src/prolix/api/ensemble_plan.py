@@ -1452,6 +1452,20 @@ class EnsemblePlan(Generic[_TrajT_co]):
                     knobs[k] = v
         return knobs
 
+    @staticmethod
+    def _resolve_requested_pme_order(nb: Any, bundle: Any) -> int:
+        """Resolve the PME order for one bundle with the Morton runner's precedence.
+
+        The knob surface wins when present. Otherwise the bundle's own ``pme_order``, then
+        ``order``, then the default 4. A ``None`` value falls back to 4.
+        """
+        bundle_fallback = getattr(bundle, "pme_order", getattr(bundle, "order", 4))
+        if nb is not None:
+            raw = getattr(nb, "pme_order", bundle_fallback)
+        else:
+            raw = bundle_fallback
+        return 4 if raw is None else int(raw)
+
     def _require_pme_order_path(self, bundles: Sequence[Any], path: str) -> None:
         """Raise when a PME order other than the default 4 is requested on a non-Morton runner.
 
@@ -1460,12 +1474,12 @@ class EnsemblePlan(Generic[_TrajT_co]):
         so any other requested order would silently run order 4.
         """
         nb = self.knob_surface.nonbonded if self.knob_surface is not None else None
-        requested = int(getattr(nb, "pme_order", 4)) if nb is not None else 4
-        if requested == 4:
-            return
         for b in bundles:
             sp = getattr(b, "shape_spec", None)
             if sp is not None and sp.has_pbc and not sp.has_implicit_solvent:
+                requested = self._resolve_requested_pme_order(nb, b)
+                if requested == 4:
+                    continue
                 raise NotImplementedError(
                     f"pme_order={requested} is not supported by the {path} runner; it runs only "
                     "the default order 4. Orders 3 and 5 are supported by the Morton tile-pair "

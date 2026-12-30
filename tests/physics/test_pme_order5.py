@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
@@ -419,6 +420,51 @@ def test_pme_order_guard_accepts_default_order4():
     ks = KnobSurface(nonbonded=NonbondedControls(pme_order=4, pme_grid_dims=(24, 24, 24)))
     plan = EnsemblePlan.from_bundle(bundle, knob_surface=ks, use_pallas=False)
     plan._require_pme_order_path([bundle], "ragged tile-pair")
+
+
+@pytest.mark.parametrize(("bundle_order", "raises"), [(3, True), (4, False), (5, True)])
+def test_pme_order_guard_reads_bundle_order_without_knob(bundle_order, raises):
+    """With no knob surface the guard resolves the bundle's own ``pme_order``, as Morton does.
+
+    Args:
+        bundle_order: ``pme_order`` carried by the bundle object.
+        raises: Whether the guard must raise for that order.
+
+    Returns:
+        None. Asserts the guard raises ``NotImplementedError`` only when ``raises`` is True.
+    """
+    bundle = _make_test_bundle(cutoff=9.0, seed=1)
+    plan = EnsemblePlan.from_bundle(bundle, use_pallas=False)
+    assert plan.knob_surface is None
+    tagged = SimpleNamespace(shape_spec=bundle.shape_spec, pme_order=bundle_order)
+    if raises:
+        with pytest.raises(NotImplementedError, match=f"pme_order={bundle_order} is not supported"):
+            plan._require_pme_order_path([tagged], "ragged tile-pair")
+    else:
+        plan._require_pme_order_path([tagged], "ragged tile-pair")
+
+
+@pytest.mark.parametrize(("knob_order", "bundle_order", "raises"), [(4, 3, False), (3, 4, True)])
+def test_pme_order_guard_knob_takes_precedence_over_bundle(knob_order, bundle_order, raises):
+    """With a knob surface the knob's ``pme_order`` wins over the bundle field, as in Morton.
+
+    Args:
+        knob_order: ``pme_order`` on the knob surface.
+        bundle_order: ``pme_order`` carried by the bundle object.
+        raises: Whether the guard must raise.
+
+    Returns:
+        None. Asserts the guard raises ``NotImplementedError`` only when ``raises`` is True.
+    """
+    bundle = _make_test_bundle(cutoff=9.0, seed=1)
+    ks = KnobSurface(nonbonded=NonbondedControls(pme_order=knob_order, pme_grid_dims=(24, 24, 24)))
+    plan = EnsemblePlan.from_bundle(bundle, knob_surface=ks, use_pallas=False)
+    tagged = SimpleNamespace(shape_spec=bundle.shape_spec, pme_order=bundle_order)
+    if raises:
+        with pytest.raises(NotImplementedError, match=f"pme_order={knob_order} is not supported"):
+            plan._require_pme_order_path([tagged], "ragged tile-pair")
+    else:
+        plan._require_pme_order_path([tagged], "ragged tile-pair")
 
 
 @pytest.mark.skipif(not _triton_gpu_available(), reason="needs a Triton GPU")
