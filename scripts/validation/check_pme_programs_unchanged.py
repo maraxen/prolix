@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[2]
 logger = logging.getLogger("pme_programs")
 
 
-def workload(order: int) -> None:
+def workload(order: int, cpu: bool = False) -> None:
     """Compile the PME paths at ``order``: context fast path, EnsemblePlan fused step, direct calls."""
     import jax
 
@@ -73,11 +73,12 @@ def workload(order: int) -> None:
             pme_order=order, cutoff_angstrom=9.0, pme_grid_dims=(24, 24, 24)
         )
     )
-    plan = EnsemblePlan.from_bundle(
-        _make_test_bundle(cutoff=9.0, seed=1), knob_surface=ks,
-        nonbonded_engine="morton_tile_pairs", precision="single",
-    )  # fmt: skip
-    plan.run(3, 0.5, 0.6, seed=0, run_mode="inference", use_neighbor_list=True)
+    if not cpu:  # the Morton runner is a GPU path
+        plan = EnsemblePlan.from_bundle(
+            _make_test_bundle(cutoff=9.0, seed=1), knob_surface=ks,
+            nonbonded_engine="morton_tile_pairs", precision="single",
+        )  # fmt: skip
+        plan.run(3, 0.5, 0.6, seed=0, run_mode="inference", use_neighbor_list=True)
 
     rng = np.random.default_rng(0)
     n = 64
@@ -103,7 +104,7 @@ def workload(order: int) -> None:
             )
         )(pos, cell)
         p32, q32, c32 = (a.astype(jnp.float32) for a in (pos, q, cell))
-        for interpret in (False, True):
+        for interpret in (True,) if cpu else (False, True):
             mesh = jax.jit(
                 lambda p, c, b, i=interpret: spread_charges_pallas(
                     p, c, mask, b, dims, order, interpret=i, is_triclinic=tri
@@ -132,7 +133,7 @@ def module_hashes(dump: Path, tree: Path) -> Counter:
     return out
 
 
-def run_tree(tree: Path, order: int, dump: Path) -> Counter:
+def run_tree(tree: Path, order: int, dump: Path, cpu: bool) -> Counter:
     dump.mkdir(parents=True, exist_ok=True)
     for old in dump.glob("*.mlir"):
         old.unlink()
@@ -141,7 +142,8 @@ def run_tree(tree: Path, order: int, dump: Path) -> Counter:
     env["JAX_DUMP_IR_TO"] = str(dump)
     env.pop("JAX_COMPILATION_CACHE_DIR", None)
     subprocess.run(
-        [sys.executable, str(Path(__file__).resolve()), "--workload", str(order)],
+        [sys.executable, str(Path(__file__).resolve()), "--workload", str(order)]
+        + (["--cpu"] if cpu else []),
         check=True, env=env, cwd=tree,
     )  # fmt: skip
     return module_hashes(dump, tree)
@@ -153,6 +155,7 @@ def main() -> int:
     ap.add_argument("--base-tree", type=Path)
     ap.add_argument("--base-tree-copy", type=Path)
     ap.add_argument("--out", type=Path)
+    ap.add_argument("--cpu", action="store_true", help="narrower CPU comparison (own sidecar)")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     if args.workload is not None:
@@ -160,9 +163,9 @@ def main() -> int:
         import prolix
 
         logger.info("prolix from %s", prolix.__file__)
-        if jax.default_backend() != "gpu":
-            raise SystemExit("needs a GPU")
-        workload(args.workload)
+        if jax.default_backend() != ("cpu" if args.cpu else "gpu"):
+            raise SystemExit(f"wrong backend {jax.default_backend()}")
+        workload(args.workload, args.cpu)
         return 0
 
     work = args.out.parent / "ir"
@@ -170,9 +173,9 @@ def main() -> int:
     pallas_modules = 0
     head4: Counter = Counter()
     for order in (3, 4):
-        base = run_tree(args.base_tree.resolve(), order, work / f"base_{order}")
-        copy = run_tree(args.base_tree_copy.resolve(), order, work / f"copy_{order}")
-        head = run_tree(ROOT, order, work / f"head_{order}")
+        base = run_tree(args.base_tree.resolve(), order, work / f"base_{order}", args.cpu)
+        copy = run_tree(args.base_tree_copy.resolve(), order, work / f"copy_{order}", args.cpu)
+        head = run_tree(ROOT, order, work / f"head_{order}", args.cpu)
         if order == 4:
             head4 = head
         pallas_modules += sum(
@@ -184,7 +187,7 @@ def main() -> int:
             "only_in_head": sorted((head - base).elements()),
             "aa_differences": sum(((base - copy) + (copy - base)).values()),
         }
-    head5 = run_tree(ROOT, 5, work / "head_5")
+    head5 = run_tree(ROOT, 5, work / "head_5", args.cpu)
     rows = result["orders"].values()
     result.update(
         n_modules=sum(r["n_modules"] for r in rows),
