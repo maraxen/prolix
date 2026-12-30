@@ -496,6 +496,7 @@ def make_integrator(
       step_constructor_params["n_molecules"] = n_molecules
       step_constructor_params["pressure"] = target_pressure_bar
       step_constructor_params["energy_fn"] = energy_fn
+      step_constructor_params["bonds"] = merged_params.get("bonds")
     elif step_name == "scr_barostat_step":
       step_constructor_params["atom_mask"] = kwargs.get("atom_mask")
       step_constructor_params["cutoff"] = kwargs.get("nonbonded_cutoff", 9.0)

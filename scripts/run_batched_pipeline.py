@@ -93,7 +93,8 @@ def load_and_parameterize(pdb_path: str | Path) -> Protein:
     protein = dc.replace(
       protein,
       radii=jnp.asarray(_radii),
-      scaled_radii=jnp.asarray(_scaled),
+      # factor * offset radius (Angstrom), not the unitless factor.
+      scaled_radii=jnp.asarray(_scaled) * (jnp.asarray(_radii) - 0.09),
     )
   return protein
 

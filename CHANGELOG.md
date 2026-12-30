@@ -81,6 +81,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Replacement: `EnsemblePlan.from_bundles(...).run(...)` (available v1.2).
   Removal target: v2.0.
 
+- **Remaining `prolix.batched_simulate` functions** (`make_langevin_step`, `make_langevin_step_nl`,
+  `make_langevin_step_nl_fused`, `make_langevin_step_nl_dynamic`, `batched_minimize`,
+  `batched_produce_streaming`, `batched_equilibrate_nl`, `batched_equilibrate_nl_dynamic`,
+  `build_neighbor_list`, `build_neighbor_list_jaxmd`, `build_batched_neighbor_list_jaxmd`, `safe_map`,
+  `safe_map_no_output`, `recenter_com`, `remove_rotation_kabsch`, `apply_com_correction`): Issue
+  `DeprecationWarning` on call; behaviour unchanged.
+  Replacement: `EnsemblePlan.from_bundles(...).run(...)` or `prolix.openmm.ProlixBatchSimulation`.
+  Removal target: v2.0.
+
+- **Removed (no callers)** from `prolix.batched_simulate`: `make_langevin_step_explicit`,
+  `batched_produce_streaming_nl`, `batched_produce_streaming_nl_dynamic`, `check_position_sanity`.
+
 - **`LangevinState` re-export from `prolix.batched_simulate`**: Issues `DeprecationWarning` on import.
   Replacement: `from prolix.types.integrators import LangevinState`.
   Removal target: v2.0.

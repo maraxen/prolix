@@ -43,5 +43,5 @@ final_state, traj = batched_produce(batch, state, n_saves=n_saves, steps_per_sav
 ```
 
 `batched_equilibrate` is **deprecated** (v1.1): it returned `force=zeros` which caused
-NaN on the first production step. Use cold-start as shown above. For neighbor-list
-equilibration, use `batched_equilibrate_nl`.
+NaN on the first production step. Use cold-start as shown above. `batched_equilibrate_nl`
+also warns (removal v2.0, D-05); use `EnsemblePlan` or `ProlixSimulation`.

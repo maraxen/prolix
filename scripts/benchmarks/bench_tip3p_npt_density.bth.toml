@@ -1,0 +1,112 @@
+[experiment]
+hypothesis = """
+Rigid amber14 TIP3P water (895 molecules, 300 K, 1 bar) equilibrated with ProlixSimulation
+(minimise, NVT, NPT with the isotropic Monte Carlo barostat on the fused Morton path) has the same
+mean liquid density as OpenMM CUDA within 0.005 g/cm3.
+
+Unit: the build (one starting configuration used by both engines; each engine draws its own velocity
+and noise seeds). 8 builds, floor 6. Per engine and build: minimise, 100 ps NVT, 1200 ps NPT, of
+which the first 200 ps are discarded; 0.5 ps sampling; dt 2 fs; friction 1/ps; barostat every 25
+steps. One serialized System for both engines: cutoff 0.9 nm, PME alpha 3.4 nm^-1, grid 64^3,
+dispersion correction on, no switching, rigid water, CMMotionRemover every step, mixed precision.
+Start density 0.95 g/cm3, below the expected answer, so an unmoved volume cannot look right.
+
+Estimate: mean over builds of density(Prolix) - density(OpenMM); 90% interval from the paired
+delete-one-build jackknife with t at K-1 degrees of freedom (two one-sided tests at 5% each).
+"""
+stage_name = "validation"
+novel = true
+
+# Fixed before any run; no extension after a verdict (a repeat uses new builds and reports both).
+#   equivalent: the whole 90% CI lies inside (-0.005, +0.005) g/cm3
+#   different:  the whole 90% CI lies outside that interval
+#   Validity gates (else residual): not a smoke run; >= 6 builds and no failed unit; synthetic
+#   in every build and both engines, the volume changed between at least half of consecutive
+#   0.5 ps samples; in every build the Prolix density sd is 0.5 to 2 times OpenMM's; every
+#   production trace has the full number of frames; synthetic
+#   positive and negative controls (including frozen, jittered and rarely moving volumes) pass; settings read back from both engines match; OpenMM ran on
+#   CUDA; |PE(OpenMM) - PE(Prolix)| on the Prolix final configuration <= 0.1 kJ/mol per water;
+#   each build's mean kinetic temperature, per engine, within 10 K of 300 K (gross-failure gate only: Prolix
+#   reports on-step velocities and OpenMM its LangevinMiddle velocities, so a few K offset at
+#   dt 2 fs is expected and unmeasured; a thermostat error that shifts density shows as different);
+#   every production series at least 20 g frames long.
+#
+# Known differences between engines that this run cannot remove: PME spline order (Prolix 4, OpenMM
+# 5), BAOAB against LangevinMiddle, kinetic-temperature estimator, water-constraint algorithm and
+# tolerance, minimiser, and the Monte Carlo proposal (Prolix dV proportional
+# to V with N in the acceptance, about 1.5 bar or 1e-4 g/cm3, well inside the margin).
+#
+# Context: docs/benchmarks/261111_l40s_pallas_v35_physics_validation.json reports Prolix below
+# OpenMM by 0.016-0.018 g/cm3 (25 ps, Tier 3C script barostat, not this path). It appears to predate
+# the v3.6 influence-function volume-scaling fix; whether that fix explains it is unverified.
+#
+# Not done: the parent spec's same-engine A/B controls (OpenMM vs OpenMM, Prolix vs Prolix with new
+# seeds) are not run; the verdict logic is checked on synthetic series only.
+#
+# Wall time UNMEASURED. Run the smoke mode first (scripts/slurm/bench_tip3p_npt_density.slurm does):
+# it times one unit per engine at production size and stops the job if the projection does not fit.
+#
+# Resume: each unit (engine x build) runs in its own process with a timeout and is reused only when
+# its input sha256 (protocol, seeds, System, start coordinates, scripts, src/prolix, versions) and
+# artifact sha256s match. No mid-unit resume. Outcomes are unchanged by resuming.
+#
+# A number that could not be computed is -9999.0 (energy difference: 9999.0).
+
+[outcomes.equivalent]
+condition = "smoke = false AND n_waters = 895 AND margin_g_cm3 = 0.005 AND discard_ps >= 200 AND production_ps >= 1000 AND n_builds >= 6 AND n_failed_units = 0 AND controls_ok = true AND settings_match = true AND cuda_provenance_ok = true AND energy_parity_ok = true AND temperature_ok = true AND volume_gate_ok = true AND length_ok = true AND sampling_ok = true AND ci90_lo > -0.005 AND ci90_hi < 0.005"
+decision = "Prolix NPT equilibration of TIP3P water is usable for building equilibrated boxes (this water model, size, state point and path only)."
+reasoning = "All validity gates pass and the 90% interval of the density difference is inside the registered margin."
+is_residual = false
+
+[outcomes.different]
+condition = "smoke = false AND n_waters = 895 AND margin_g_cm3 = 0.005 AND discard_ps >= 200 AND production_ps >= 1000 AND n_builds >= 6 AND n_failed_units = 0 AND controls_ok = true AND settings_match = true AND cuda_provenance_ok = true AND energy_parity_ok = true AND temperature_ok = true AND volume_gate_ok = true AND length_ok = true AND sampling_ok = true AND (ci90_lo > 0.005 OR ci90_hi < -0.005)"
+decision = "Do not use Prolix NPT boxes for the Tier C campaign; investigate the barostat (virial/energy under box change, acceptance rule) before any production."
+reasoning = "All validity gates pass and the 90% interval lies wholly outside the margin."
+is_residual = false
+
+[outcomes.inconclusive_or_invalid]
+condition = "TRUE"
+decision = "No verdict. Read the gate fields (settings_mismatches, controls, max_energy_diff_kj_per_water, temperatures, failed_units); if all pass, the interval straddles a margin and needs a new pre-registration with new builds."
+reasoning = "Catch-all: smoke run, failed unit, failed control or gate, under-sampled series, or an interval crossing a margin."
+is_residual = true
+
+[result_schema]
+schema_version = "str"
+git_sha = "str"
+smoke = "bool"
+verdict = "str"
+density_verdict = "str"
+length_ok = "bool"
+expected_frames = "int"
+barostat_moves_ok = "bool"
+volume_gate_ok = "bool"
+per_build_sd_ratio = "list"
+min_moved_fraction = "float"
+n_waters = "int"
+margin_g_cm3 = "float"
+n_builds = "int"
+n_failed_units = "int"
+failed_units = "list"
+estimate_g_cm3 = "float"
+se_g_cm3 = "float"
+ci90_lo = "float"
+ci90_hi = "float"
+g_frames = "float"
+per_build_diff = "list"
+sampling_ok = "bool"
+density_openmm = "float"
+density_prolix = "float"
+temperature_openmm_k = "float"
+temperature_prolix_k = "float"
+temperature_ok = "bool"
+controls_ok = "bool"
+settings_match = "bool"
+settings_mismatches = "list"
+cuda_provenance_ok = "bool"
+max_energy_diff_kj_per_water = "float"
+energy_parity_ok = "bool"
+prolix_steady_state_compiles = "int"
+openmm_ms_per_step = "float"
+prolix_ms_per_step = "float"
+production_ps = "float"
+discard_ps = "float"

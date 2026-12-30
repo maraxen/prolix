@@ -125,6 +125,7 @@ EXPECTED_SUB_SURFACES: dict[type, set[str]] = {
         "rattle_tolerance",
         "max_shake_iterations",
         "virtual_site_mode",
+        "water_position_solver",
     },
     CosolventControls: {
         "cosolvent_entries",

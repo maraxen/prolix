@@ -136,6 +136,7 @@ def make_smoke_diagnostics_fn(
         dt: jnp.ndarray,
         kT: jnp.ndarray,
     ) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+        """Smoke diagnostics. Always the Horn water solver: no config reaches this path."""
         # XR-VACUUM-DT: caller dt is fs; keep conversion in JAX for tracers.
         dt_akma = jnp.asarray(dt) / AKMA_TIME_UNIT_FS
         dt, kT = as_integration_scalars(dt_akma, kT, dtype=bundle.positions.dtype)

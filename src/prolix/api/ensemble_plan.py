@@ -76,6 +76,7 @@ from prolix.constants import COULOMB_CONSTANT
 from prolix.export import in_export_context
 from prolix.ffi.spme import can_use_ffi_spme, ffi_spme_fused_f32, require_ffi_spme
 from prolix.knob_surface import (
+    ConstraintControls,
     KnobSurface,
     NonbondedControls,
     PallasControls,
@@ -93,6 +94,7 @@ from prolix.physics.lj_pme import (
     lj_pme_self_energy,
     resolve_ljpme_parameters,
 )
+from prolix.physics.molecule_unwrap import build_unwrap_tree, bundle_edges, unwrap_along_tree
 from prolix.physics.nonbonded_config import (
     NonbondedEngine,
     engine_flags,
@@ -138,6 +140,7 @@ from prolix.physics.settle import (
     _pallas_baoab_post_soa,
     _pallas_baoab_pre_force_batch,
     build_baoab_soa_static_plan,
+    check_water_positions_finite,
     settle_langevin,
     validate_precision_accumulator_mode,
 )
@@ -779,6 +782,20 @@ def _encode_bundle_nl(nbr: Any, bundle: Any) -> Any:
     )
 
 
+def _raise_on_unconverged_water(run: Any) -> Any:
+    """Under ``reference_shake``, check the positions ``EnsemblePlan.run`` returns (once per call)."""
+
+    @functools.wraps(run)
+    def _wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
+        out = run(self, *args, **kwargs)
+        if self.water_position_solver != "horn":
+            for traj in out if isinstance(out, list) else [out]:
+                check_water_positions_finite(traj.positions)
+        return out
+
+    return _wrapped
+
+
 def _extract_water_settle_params(
     bundle: Any,
     knob_surface: KnobSurface | None = None,
@@ -882,6 +899,87 @@ def _wrap_triclinic_ep(pts: jax.Array, box_mat_b: jax.Array) -> jax.Array:
     s = jnp.matmul(pts, b_inv, precision=jax.lax.Precision.HIGHEST)
     s_w = s - jnp.floor(s)
     return jnp.matmul(s_w, box_mat_b, precision=jax.lax.Precision.HIGHEST)
+
+
+def _build_mc_barostat_trees(
+    bundles: Sequence[Any], n_atoms: int
+) -> tuple[jax.Array, jax.Array, int, int]:
+    """Per-replica bond-graph unwrap trees for the batched MC barostat (host only).
+
+    Replicas may differ in topology, so each gets its own tree. Padding atoms are
+    their own root and therefore never move relative to themselves.
+
+    Args:
+        bundles: One ``MolecularBundle`` per replica.
+        n_atoms: Padded atom count ``N`` of the integration prefix.
+
+    Returns:
+        ``(parent, root, n_doublings, n_molecules)`` with ``parent`` and ``root`` of
+        shape ``(B, N)``; ``n_molecules`` counts the first replica's real molecules.
+
+    Raises:
+        ValueError: If a ``molecule_id`` group is not connected by bonds, constraints
+            or rigid water, so it could not be moved as one whole molecule.
+    """
+    trees = [build_unwrap_tree(n_atoms, bundle_edges(b, n_atoms)) for b in bundles]
+    for rep, (bundle, tree) in enumerate(zip(bundles, trees, strict=True)):
+        mol_id = getattr(bundle, "molecule_id", None)
+        if mol_id is None:
+            continue
+        real = np.flatnonzero(np.asarray(bundle.atom_mask[:n_atoms]).astype(bool))
+        ids = np.asarray(mol_id)
+        real = real[real < ids.shape[0]]
+        # Negative ids mean "no molecule assigned" (``cosolvent_mol_id`` marks solute -1).
+        real = real[ids[real] >= 0]
+        pairs = np.unique(np.stack([ids[real], tree.molecule[real]], axis=1), axis=0)
+        if len(np.unique(pairs[:, 0])) != len(pairs):
+            msg = (
+                f"MC barostat: replica {rep} has a molecule_id group that bonds, constraints "
+                "and water_indices do not connect, so it cannot be kept whole."
+            )
+            raise ValueError(msg)
+    real0 = np.flatnonzero(np.asarray(bundles[0].atom_mask[:n_atoms]).astype(bool))
+    n_molecules = max(1, len(np.unique(trees[0].root[real0])))
+    return (
+        jnp.asarray(np.stack([t.parent for t in trees]), dtype=jnp.int32),
+        jnp.asarray(np.stack([t.root for t in trees]), dtype=jnp.int32),
+        max(t.n_doublings for t in trees),
+        n_molecules,
+    )
+
+
+def _mc_barostat_proposal(
+    pos: jax.Array,
+    box_b: jax.Array,
+    mu: jax.Array,
+    parent_b: jax.Array,
+    root_b: jax.Array,
+    n_doublings: int,
+    is_triclinic: bool,
+) -> tuple[jax.Array, jax.Array]:
+    """Scale the box by ``mu`` and translate each whole molecule with its root atom.
+
+    Args:
+        pos: ``(B, N, 3)`` positions, possibly wrapped per atom.
+        box_b: ``(B, 3)`` or ``(B, 3, 3)`` boxes.
+        mu: ``(B,)`` linear scale factors.
+        parent_b: ``(B, N)`` unwrap-tree parents.
+        root_b: ``(B, N)`` unwrap-tree roots.
+        n_doublings: Static pointer-doubling count.
+        is_triclinic: Whether ``box_b`` holds matrices.
+
+    Returns:
+        ``(positions, boxes)``; positions are wrapped per atom into the new boxes.
+    """
+    # ``n_doublings`` is closed over: it must stay a static Python int.
+    whole = jax.vmap(lambda p, b, t: unwrap_along_tree(p, b, t, n_doublings))(pos, box_b, parent_b)
+    anc = jnp.take_along_axis(pos, root_b[:, :, None], axis=1)
+    intra = whole - anc
+    if is_triclinic:
+        bx_prop = box_b * mu[:, None, None]
+        return _wrap_triclinic_ep(anc * mu[:, None, None] + intra, bx_prop), bx_prop
+    bx_prop = box_b * mu[:, None]
+    return jnp.mod(anc * mu[:, None, None] + intra, bx_prop[:, None, :]), bx_prop
 
 
 def _spread_and_gather_ljpme_order5_soa(
@@ -1213,6 +1311,11 @@ class EnsemblePlan(Generic[_TrajT_co]):
             bundles = [bundles]
         self.bundles = list(bundles)
         self.knob_surface = knob_surface
+        self.water_position_solver: str = (
+            str(knob_surface.constraints.water_position_solver)
+            if knob_surface is not None
+            else "horn"
+        )
         ks_pallas = knob_surface.pallas if knob_surface is not None else None
         ks_thermo = knob_surface.thermostat if knob_surface is not None else None
         ks_baro = knob_surface.barostat if knob_surface is not None else None
@@ -2070,30 +2173,9 @@ class EnsemblePlan(Generic[_TrajT_co]):
         lam_flat = jnp.ones((1,), dtype=jnp.float32)
         in_b_pre = (True,) * (12 + (3 if has_cons else 0))
 
-        # Molecular anchor map for rigid-safe isotropic MC barostat (MK-74)
-        mol_id_0 = getattr(bundles[0], "molecule_id", None)
-        if mol_id_0 is not None and int(mol_id_0.shape[0]) >= N:
-            mid_np = np.asarray(mol_id_0[:N], dtype=np.int32)
-            first_atom_by_mol: dict[int, int] = {}
-            anchor_np = np.arange(N, dtype=np.int32)
-            for ai in range(n_act):
-                m_val = int(mid_np[ai])
-                if m_val not in first_atom_by_mol:
-                    first_atom_by_mol[m_val] = ai
-                anchor_np[ai] = first_atom_by_mol[m_val]
-            n_mols_baro = max(1, len(first_atom_by_mol))
-        else:
-            anchor_np = np.arange(N, dtype=np.int32)
-            if wi_b.shape[1] > 0:
-                w0_np = np.asarray(wi_b[0])
-                wm0_np = np.asarray(wm_b[0])
-                for wi_k in range(w0_np.shape[0]):
-                    if wm0_np[wi_k] > 0:
-                        o_i, h1_i, h2_i = int(w0_np[wi_k, 0]), int(w0_np[wi_k, 1]), int(w0_np[wi_k, 2])
-                        anchor_np[h1_i] = o_i
-                        anchor_np[h2_i] = o_i
-            n_mols_baro = max(1, len(set(anchor_np[:n_act].tolist())))
-        anchor_idx_j = jnp.asarray(anchor_np, dtype=jnp.int32)
+        # Bond-graph trees so the isotropic MC barostat moves molecules whole (MK-74)
+        if press_atm is not None:
+            parent_b, root_b, baro_n_doublings, n_mols_baro = _build_mc_barostat_trees(bundles, N)
         box_flat_elems = 9 if is_triclinic else 3
 
         def _inv_for_n(inv_pad: Any) -> Any:
@@ -2609,6 +2691,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
                             morton_inv_perm=inv_n, morton_pad=n_act_pad,
                             prebuilt_soa=(px_f, py_f, pz_f, mxh_f, myh_f, mzh_f, fx_f, fy_f, fz_f, soa_plan),
                             **_pre_tri_kw,
+                            water_position_solver=self.water_position_solver,
                         )
 
                     def _unfused_with_cmm(op: Any) -> tuple[Any, ...]:
@@ -2628,6 +2711,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
                             morton_inv_perm=inv_n, morton_pad=n_act_pad,
                             prebuilt_soa=(px_u, py_u, pz_u, mx_c, my_c, mz_c, fx_u, fy_u, fz_u, soa_plan),
                             **_pre_tri_kw,
+                            water_position_solver=self.water_position_solver,
                         )
 
                     state_tuple = (px_s, py_s, pz_s, mxh_s, myh_s, mzh_s, fx_s, fy_s, fz_s, seeds_s)
@@ -2658,6 +2742,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
                     morton_inv_perm=inv_n, morton_pad=n_act_pad,
                     prebuilt_soa=(px, py, pz, mx, my, mz, fx_m, fy_m, fz_m, soa_plan),
                     **_pre_tri_kw,
+                    water_position_solver=self.water_position_solver,
                 )
                 if press_atm is None:
                     _, fx_m, fy_m, fz_m = _eval_morton_forces(px_m, py_m, pz_m, tp_c, box_c, G_c, G6_c, False)
@@ -2727,18 +2812,13 @@ class EnsemblePlan(Generic[_TrajT_co]):
                         dlnv = (u_pair[:, 0] - 0.5) * 0.004
                         dlnv_st = dlnv.astype(state_dtype)
                         mu = jnp.exp(dlnv_st / 3.0)
-                        anc = pos_cur[:, anchor_idx_j, :]
-                        intra = pos_cur - anc
+                        pos_wrapped, bx_prop = _mc_barostat_proposal(
+                            pos_cur, bx_b, mu, parent_b, root_b, baro_n_doublings, is_triclinic
+                        )
                         if is_triclinic:
-                            bx_prop = bx_b * mu[:, None, None]
-                            intra = _seq_mic_triclinic_ep(intra, bx_b)
-                            pos_wrapped = _wrap_triclinic_ep(anc * mu[:, None, None] + intra, bx_prop)
                             v_old = bx_b[:, 0, 0] * bx_b[:, 1, 1] * bx_b[:, 2, 2]
                             v_new = bx_prop[:, 0, 0] * bx_prop[:, 1, 1] * bx_prop[:, 2, 2]
                         else:
-                            bx_prop = bx_b * mu[:, None]
-                            intra = intra - bx_b[:, None, :] * jnp.round(intra / bx_b[:, None, :])
-                            pos_wrapped = jnp.mod(anc * mu[:, None, None] + intra, bx_prop[:, None, :])
                             v_old = jnp.prod(bx_b, axis=-1)
                             v_new = jnp.prod(bx_prop, axis=-1)
                         pos_prop = jnp.where(am_b[:, :, None], pos_wrapped, pos_cur)
@@ -2915,6 +2995,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
                 ks_hash = id(self.knob_surface)
             cache_key = (
                 "morton_soa_v36",
+                self.water_position_solver,
                 tuple(id(b) for b in bundles),
                 integration_prefix,
                 float(gamma),
@@ -3479,6 +3560,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
                     n_active_waters=n_waters_real, f64_accumulators=f64_acc, accumulator_mode=eff_acc_mode_rk, fuse_prev_post=False,
                     morton_inv_perm=ident_inv, morton_pad=N,
                     prebuilt_soa=(px, py, pz, mx, my, mz, fx, fy, fz, soa_plan),
+                    water_position_solver=self.water_position_solver,
                 )
                 f_cur = _eval_ragged_forces(
                     jnp.stack([px_f32.reshape(B, N), py_f32.reshape(B, N), pz_f32.reshape(B, N)], axis=-1),
@@ -3497,6 +3579,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
                         n_active_waters=n_waters_real, f64_accumulators=f64_acc, accumulator_mode=eff_acc_mode_rk, fuse_prev_post=True,
                         morton_inv_perm=ident_inv, morton_pad=N,
                         prebuilt_soa=(px_s, py_s, pz_s, mxh_s, myh_s, mzh_s, fx_s, fy_s, fz_s, soa_plan),
+                        water_position_solver=self.water_position_solver,
                     )
                     fs = _eval_ragged_forces(
                         jnp.stack([pxf_s.reshape(B, N), pyf_s.reshape(B, N), pzf_s.reshape(B, N)], axis=-1),
@@ -3578,6 +3661,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
         if can_cache:
             cache_key = (
                 "ragged_mk68_v35",
+                self.water_position_solver,
                 tuple(id(b) for b in bundles),
                 integration_prefix,
                 float(gamma),
@@ -3775,7 +3859,11 @@ class EnsemblePlan(Generic[_TrajT_co]):
         barostat_interval: int | None = None,
         knob_surface: KnobSurface | None = None,
     ) -> EnsemblePlan:
-        """Construct an ``EnsemblePlan`` directly from a sequence of OpenMM ``System``s."""
+        """Construct an ``EnsemblePlan`` directly from a sequence of OpenMM ``System``s.
+
+        ``positions_list`` entries are ``openmm.unit.Quantity`` lengths or bare arrays in
+        OpenMM units (nm), as in ``ProlixBatchSimulation.setPositions``.
+        """
         if _from_openmm_system is None or _to_akma is None:
             raise ImportError("openmm is required for EnsemblePlan.from_openmm_systems")
         if not systems:
@@ -3791,20 +3879,26 @@ class EnsemblePlan(Generic[_TrajT_co]):
         for idx, sys_obj in enumerate(systems):
             pos_raw = positions_list[idx] if positions_list is not None else None
             sys_key = id(sys_obj) if not isinstance(sys_obj, str) else None
+            # Convert once, so a first-seen and a repeated System read the same units.
+            # `from_openmm_system` takes bare arrays as Angstrom, not nm.
+            pos_ang = (
+                None
+                if pos_raw is None
+                else np.asarray(_to_akma(pos_raw, "length"), dtype=np.float64)
+            )
             if sys_key is not None and sys_key in converted_by_id:
                 base_bundle = converted_by_id[sys_key]
-                if pos_raw is not None:
-                    pos_akma = np.asarray(_to_akma(pos_raw, "length"), dtype=np.float64)
-                    n_real = int(pos_akma.shape[0])
+                if pos_ang is not None:
+                    n_real = int(pos_ang.shape[0])
                     new_pos = jnp.asarray(base_bundle.positions).at[:n_real].set(
-                        jnp.asarray(pos_akma, dtype=base_bundle.positions.dtype)
+                        jnp.asarray(pos_ang, dtype=base_bundle.positions.dtype)
                     )
                     bundles.append(dataclasses.replace(base_bundle, positions=new_pos))
                 else:
                     bundles.append(base_bundle)
             else:
                 conv = _from_openmm_system(
-                    sys_obj, integrator=integrator, config=config, positions=pos_raw
+                    sys_obj, integrator=integrator, config=config, positions=pos_ang
                 )
                 if first_conv is None:
                     first_conv = conv
@@ -3817,6 +3911,16 @@ class EnsemblePlan(Generic[_TrajT_co]):
             if len(set(specs)) > 1:
                 union_spec = _union_shape_spec(specs)
                 bundles = [_re_pad_bundle_to_spec(b, union_spec) for b in bundles]
+
+        cfg_solver = str(getattr(config, "water_position_solver", "horn"))
+        if (
+            knob_surface is not None
+            and cfg_solver not in {"horn", knob_surface.constraints.water_position_solver}
+        ):
+            raise ValueError(
+                f"config.water_position_solver={cfg_solver!r} disagrees with knob_surface "
+                f"({knob_surface.constraints.water_position_solver!r})."
+            )
 
         eff_ks = knob_surface
         if eff_ks is None and first_conv is not None:
@@ -3850,6 +3954,11 @@ class EnsemblePlan(Generic[_TrajT_co]):
             else:
                 eff_cmm_omm = 0
             eff_ks = KnobSurface(
+                constraints=ConstraintControls(
+                    water_position_solver=str(
+                        getattr(config, "water_position_solver", "horn")
+                    ),
+                ),
                 thermostat=ThermostatControls(
                     cmm_frequency=(
                         int(cmm_frequency) if cmm_frequency is not None else eff_cmm_omm
@@ -4002,6 +4111,88 @@ class EnsemblePlan(Generic[_TrajT_co]):
             return True, False
         return False, True
 
+    def _require_barostat_path(
+        self,
+        n_steps: int | Any,
+        *,
+        run_mode: RunMode,
+        use_neighbor_list: bool,
+        use_flash_forces: bool,
+        xtc_path: str | Any | None,
+        use_pallas: bool | None,
+        use_pallas_pme: bool | None,
+    ) -> None:
+        """Refuse a requested pressure that the selected path would ignore.
+
+        Only the Morton SoA runner has a barostat. This mirrors the dispatch in
+        ``_run_inference`` / ``_run_grouped`` / ``_run_stacked_dispatch`` /
+        ``_run_single_inference`` so that a batch is refused before any bundle
+        is simulated. Keep it in step with those methods.
+
+        Raises:
+            ValueError: A pressure is set and some bundle would run without it.
+        """
+        pressure = self._current_v35_knobs().get("pressure_atm")
+        if pressure is None:
+            return
+
+        def _morton(group: list[Any]) -> bool:
+            return self._can_use_morton_soa_runner(
+                group,
+                use_neighbor_list=use_neighbor_list,
+                use_flash_forces=use_flash_forces,
+                xtc_path=xtc_path,
+                use_pallas=use_pallas,
+                use_pallas_pme=use_pallas_pme,
+            )
+
+        def _morton_single(bundle: Any) -> bool:
+            concrete = not isinstance(n_steps, jax.core.Tracer)
+            return concrete and int(n_steps) >= 1 and _morton([bundle])
+
+        def _ragged_takes_batch() -> bool:
+            # Mixed-shape batches try the ragged runner before any Morton runner.
+            return self._can_use_ragged_mk68_runner(
+                self.bundles,
+                use_neighbor_list=use_neighbor_list,
+                use_flash_forces=use_flash_forces,
+                use_pallas=use_pallas,
+                use_pallas_pme=use_pallas_pme,
+            ) and can_jit_vmap_n_mols(_align_bundles_for_stacking(self.bundles))
+
+        reason = None
+        if run_mode != "inference":
+            reason = f"run_mode={run_mode!r} selects the trajectory path"
+        elif len(self.bundles) == 1:
+            if not _morton_single(self.bundles[0]):
+                reason = "this configuration cannot use the Morton SoA runner"
+        else:
+            groups = [
+                [self.bundles[i] for i in indices]
+                for indices in partition_bundles_by_shape(self.bundles)
+            ]
+            if len(groups) > 1 and _ragged_takes_batch():
+                reason = "this mixed-shape batch selects the ragged tile-pair runner"
+            else:
+                for group in groups:
+                    if len(group) > 1 and can_jit_vmap_n_mols(group):
+                        applied = _morton(group)
+                    else:
+                        applied = all(_morton_single(b) for b in group)
+                    if not applied:
+                        reason = "at least one shape group cannot use the Morton SoA runner"
+                        break
+        if reason is not None:
+            raise ValueError(
+                f"pressure_atm={pressure} was requested, but {reason}, which has no "
+                "barostat: the run would be constant-volume. Use run_mode='inference' "
+                "with a Morton SoA eligible setup (periodic explicit solvent, "
+                "nonbonded_engine='morton_tile_pairs', or 'auto' with a neighbor list "
+                "on a non-CPU backend; single or mixed precision), or remove the "
+                "pressure setting (run(), EnsemblePlan() or KnobSurface.barostat)."
+            )
+
+    @_raise_on_unconverged_water
     def run(  # noqa: PLR0913
         self,
         n_steps: int,
@@ -4096,6 +4287,14 @@ class EnsemblePlan(Generic[_TrajT_co]):
                 direct-space nonbonded). Defaults to ``self.use_pallas``.
             use_pallas_pme: Optional override for Pallas PME charge spread/gather.
                 Defaults to ``self.use_pallas_pme`` (which falls back to ``use_pallas``).
+            pressure_atm: Target pressure in atm (alias ``target_pressure``). Only
+                the Morton SoA runner (``run_mode='inference'``) applies it.
+            barostat_interval: Steps between Monte Carlo barostat trials (alias
+                ``barostat_every``).
+
+        Raises:
+            ValueError: A pressure is set (here, on the constructor or through
+                ``KnobSurface.barostat``) and the selected path has no barostat.
 
         Returns:
             Trajectory for a single bundle, or list[Trajectory] when
@@ -4290,6 +4489,15 @@ class EnsemblePlan(Generic[_TrajT_co]):
         prev_knobs = getattr(self, "_active_v35_knobs", None)
         self._active_v35_knobs = active_knobs
         try:
+            self._require_barostat_path(
+                n_steps,
+                run_mode=run_mode,
+                use_neighbor_list=use_neighbor_list,
+                use_flash_forces=use_flash_forces,
+                xtc_path=xtc_path,
+                use_pallas=eff_use_pallas,
+                use_pallas_pme=eff_use_pallas_pme,
+            )
             if run_mode == "inference":
                 return cast(
                     "_TrajT_co",
@@ -4830,6 +5038,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
                         int(nl_update_every),
                         bool(use_flash_forces),
                         nb_cfg,
+                        self.water_position_solver,
                         use_pallas,
                         use_pallas_pme,
                         bool(jax.config.read("jax_enable_x64")),
@@ -5852,6 +6061,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
             max_shake_iter=max_shake_si,
             f64_accumulators=f64_acc,
             accumulator_mode=eff_acc_si,
+            water_position_solver=self.water_position_solver,
         )
 
         key = jax.random.PRNGKey(jnp.asarray(seed, dtype=jnp.uint32))
@@ -5945,6 +6155,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
             is_force_shaped=True,
             f64_accumulators=f64_acc,
             accumulator_mode=eff_acc_fr,
+            water_position_solver=self.water_position_solver,
         )
 
         @jax.jit
@@ -6135,6 +6346,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
                     int(nl_update_every),
                     bool(use_flash_forces),
                     nb_cfg,
+                    self.water_position_solver,
                     use_pallas,
                     use_pallas_pme,
                     bool(jax.config.read("jax_enable_x64")),

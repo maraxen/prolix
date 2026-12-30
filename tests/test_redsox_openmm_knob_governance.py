@@ -166,14 +166,14 @@ def test_unimplemented_fail_closed_knobs_raise() -> None:
 
 
 def test_openmm_platform_property_roundtrip() -> None:
-    """All 49 `ProlixOpenMMConfig` fields and OpenMM platform aliases round-trip cleanly."""
+    """All 50 `ProlixOpenMMConfig` fields and OpenMM platform aliases round-trip cleanly."""
     field_names = [f.name for f in dataclasses.fields(ProlixOpenMMConfig)]
-    assert len(field_names) == 49
+    assert len(field_names) == 50
     assert set(field_names) == set(_CANONICAL_NAMES.keys())
 
     plat = ProlixPlatform()
     prop_names = plat.getPropertyNames()
-    assert len(prop_names) == 49
+    assert len(prop_names) == 50
     assert set(prop_names) == set(_CANONICAL_NAMES.values())
 
     roundtrip_props = {

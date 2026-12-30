@@ -38,7 +38,7 @@ from prolix.simulate import SimulationSpec, run_simulation
 
 ## SETTLE and constraints
 
-Rigid water (**SETTLE**) and related constraints for explicit batched MD are implemented on the **batched** explicit path (`batched_simulate.make_langevin_step_explicit` and related helpers). See `batched_simulate` docstrings for SETTLE and constraint wiring.
+Rigid water (**SETTLE**) and related constraints for explicit batched MD are implemented on the **batched** explicit path (`batched_simulate`, deprecated, removal v2.0; `make_langevin_step_explicit` has been removed). Use `EnsemblePlan` or `ProlixSimulation` for new work.
 
 OpenMM comparisons that use `HBonds` / `rigidWater` are **not** step-by-step trajectory matches to Prolix SETTLE; treat dynamics checks as **smoke or distribution-level** (temperature bands, finiteness), and reserve tight thermostat targets for long runs or manual benchmarks (see [openmm_comparison_protocol](openmm_comparison_protocol.md) § Constraints).
 

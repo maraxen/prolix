@@ -1616,7 +1616,9 @@ class CompiledCustomExternalForce(CompiledLeptonForce):
         if box is not None:
             env["_box_vectors"] = box
         u_per_particle = self.eval_fn(env, box)
-        return jnp.sum(u_per_particle)
+        # Evaluated with float64 parameters, returned in the dtype positions and globals imply.
+        out_dtype = jnp.result_type(positions_nm.dtype, jnp.float32, *global_params.values())
+        return jnp.sum(u_per_particle).astype(out_dtype)
 
 
 class CompiledCustomCompoundBondForce(CompiledLeptonForce):
@@ -2525,9 +2527,12 @@ def compile_custom_force(
                 p_params[p_name].append(params[param_i])
 
         particle_idx_arr = jnp.asarray(p_indices, dtype=jnp.int32)
-        per_particle_arrs = {
-            k: jnp.asarray(v, dtype=jnp.float32) for k, v in p_params.items()
-        }
+        # Restraint anchors are per-particle parameters here: float64 outside single mode (D-17).
+        ext_dtype = jnp.float32
+        if str(config.precision) in ("mixed", "double"):
+            jax.config.update("jax_enable_x64", True)
+            ext_dtype = jnp.float64
+        per_particle_arrs = {k: jnp.asarray(v, dtype=ext_dtype) for k, v in p_params.items()}
 
         return cast(
             "CompiledLeptonForce",

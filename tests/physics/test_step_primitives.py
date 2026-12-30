@@ -216,8 +216,8 @@ def test_o_step_stochastic(base_params):
   force = jnp.zeros((9, 3))
   mass = jnp.ones((9, 1))
 
-  state1 = IntegratorState(position=positions, momentum=momentum, force=force, mass=mass, rng=jax.random.key(0))
-  state2 = IntegratorState(position=positions, momentum=momentum, force=force, mass=mass, rng=jax.random.key(1))
+  state1 = IntegratorState(positions=positions, momentum=momentum, force=force, mass=mass, rng=jax.random.key(0))
+  state2 = IntegratorState(positions=positions, momentum=momentum, force=force, mass=mass, rng=jax.random.key(1))
 
   result1 = step.apply(state1, base_params)
   result2 = step.apply(state2, base_params)

@@ -1201,7 +1201,8 @@ def from_openmm_system(
         omm_system: An openmm.System instance or OpenMM XML string.
         integrator: Optional openmm.Integrator (or XML string) to inspect for simulation defaults.
         config: Prolix configuration instance; defaults to ProlixOpenMMConfig().
-        positions: Optional coordinates (OpenMM Quantity or NumPy array) to populate.
+        positions: Optional coordinates to populate: an OpenMM length Quantity, or a bare
+            array already in Angstrom (NOT the OpenMM default of nm).
 
     Returns:
         ConvertedOpenMMSystem containing MolecularBundle, custom forces, and metadata.
@@ -2388,15 +2389,19 @@ def from_openmm_system(
                     z0 = matched.params[:, 2]
                     k = matched.params[:, 3]
                     idx_arr = matched.indices.flatten()
+                    # Anchors are float64 outside single mode (D-17).
+                    anchor_dtype = (
+                        jnp.float64 if str(config.precision) in ("mixed", "double") else jnp.float32
+                    )
                     pr = _as_eqx(
                         PositionRestraints(
                             indices=jnp.asarray(idx_arr, dtype=jnp.int32),
                             k_x=jnp.asarray(k, dtype=jnp.float32),
                             k_y=jnp.asarray(k, dtype=jnp.float32),
                             k_z=jnp.asarray(k, dtype=jnp.float32),
-                            x0=jnp.asarray(x0, dtype=jnp.float32),
-                            y0=jnp.asarray(y0, dtype=jnp.float32),
-                            z0=jnp.asarray(z0, dtype=jnp.float32),
+                            x0=jnp.asarray(x0, dtype=anchor_dtype),
+                            y0=jnp.asarray(y0, dtype=anchor_dtype),
+                            z0=jnp.asarray(z0, dtype=anchor_dtype),
                             force_group=f.getForceGroup(),
                         ),
                         PositionRestraints,

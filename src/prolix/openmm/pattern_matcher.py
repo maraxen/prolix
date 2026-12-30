@@ -1049,7 +1049,8 @@ def _match_position_restraint(force: openmm.CustomExternalForce, ast: ASTNode) -
         pattern_name="harmonic_position_restraint",
         target_term="position_restraint",
         indices=np.asarray(indices_list, dtype=np.int32),
-        params=np.asarray(params_list, dtype=np.float32),
+        # float64: the anchors must not be rounded before the converter picks a dtype (D-17).
+        params=np.asarray(params_list, dtype=np.float64),
     )
 
 

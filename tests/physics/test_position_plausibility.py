@@ -36,10 +36,12 @@ def _load_parameterized_protein(pdb_name: str = "1UAO.pdb"):
   if not pdb_path.exists():
     pytest.skip(f"{pdb_name} not found")
 
+  # 1UAO is already fully protonated. proxide 0.1.0a9 adds a second set of H on top of the
+  # existing ones when add_hydrogens=True (see test_trustworthy_gates_6182.py).
   spec = OutputSpec(
     parameterize_md=True,
     force_field=str(FF_PATH),
-    add_hydrogens=True,
+    add_hydrogens=False,
     coord_format=CoordFormat.Full,
   )
   return parse_structure(str(pdb_path), spec)

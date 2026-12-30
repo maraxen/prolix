@@ -1,0 +1,89 @@
+[experiment]
+hypothesis = """
+The -8.599 kcal/mol reciprocal-energy difference between Prolix (-155788.842957) and OpenMM 8.3.1
+Reference (-155780.243770) on the 1vii gold arrays at a 32^3 grid is the difference in B-spline
+order: a textbook NumPy smooth PME reproduces Prolix at order 4 and OpenMM at order 5.
+"""
+
+# Written before this script has seen the gold arrays. The two reference values are inputs, from run
+# 29d1497c (job 34166883, sidecar nl_1vii_term_decomp.bth.toml). They are copied from that run's
+# report; the JSON was not available to hash-check here.
+#
+# Compared quantity, both engines: mesh + self energy + neutralising background, kcal/mol, with
+# COULOMB_CONSTANT = 332.06371329919216. The -erf exclusion term is in coulomb_direct, not here.
+# Prolix: make_spme_energy_fn defaults order=4, deconv_mode="euler" (src/prolix/physics/pme.py).
+# OpenMM: order 5 (ReferenceLJCoulombIxn.cpp, pme_init(..., 5, 1)), self + plasma terms in the same
+# file, and replacement of a squared modulus < 1e-7 by the mean of its neighbours (ReferencePME.cpp).
+# Read from the source at tag 8.3.1, not from the binary that produced the reference value.
+#
+# NumPy only; prolix, JAX and OpenMM are not imported. B-splines are built by recursion for a
+# general order, not copied from pme.py, so a Prolix spread/deconvolution defect is not reproduced.
+#
+# Tolerances (kcal/mol), with reasons:
+#   OPENMM_TOL = 0.02        same algorithm, double against double; twice the 0.01 rebuild control.
+#   PROLIX_TOL = 0.2         the reference is the production path. Its arrays may be partly float32
+#                            (the earlier sidecar says float32, its JSON reportedly records float64
+#                            positions); float32 charges and a float32 sum of q^2 at |E| = 1.6e5
+#                            (ulp 0.016) can cost about 0.1. 43x below the 8.6 to be explained.
+#   PROLIX_SUSPECT_MIN = 1.0 five times PROLIX_TOL, so rounding is never reported as a defect.
+#                            0.2 < d4 < 1.0 is inconclusive.
+#   KSUM_CONV_TOL = 1e-3     change of the k-sum from |n| <= 28 to 32; at n = 28 the Gaussian factor
+#                            exp(-(pi n / (alpha L))^2) is about 3e-16.
+#   FINE_GRID_TOL = 0.25     SPME minus k-sum at 128^3, each order. Calibrated on a synthetic 1/64
+#                            box (same alpha and spacing, 8 seeds, errors scaled by 64): order 4
+#                            0.05 to 0.10, order 5 below 0.002. Errors must also shrink 32->64->128
+#                            (not required once inside the tolerance).
+#   MADELUNG_TOL, ALPHA_INVARIANCE_TOL = 1e-6; FACTORIZATION_TOL = 1e-7; observed 3e-13 or less.
+#
+# controls_ok is the AND of: rocksalt Madelung constant from real + k-sum + self; total Ewald energy
+# independent of alpha on random neutral and charged systems; factorized k-sum equals a naive one;
+# k-sum converged; SPME orders 4 and 5 converge to the k-sum on the gold arrays; gold sha256 equals
+# the MANIFEST; alpha, grid and atom count as expected; |sum q| <= 1e-8; Coulomb constant equals
+# src/prolix/constants.py.
+#
+# The task's wording of the second outcome was "order 4 does not reproduce Prolix". It is narrowed
+# here: it also needs OpenMM reproduced at order 5 (otherwise the NumPy reference itself is not
+# trusted on these arrays) and a miss of at least 1.0.
+#
+# Diagnostics, gating nothing: order 4 with float32-rounded inputs; order 4 minus order 5 at 64^3
+# beside the earlier Prolix-OpenMM -0.286; each engine value minus the exact k-sum.
+#
+# What this run does NOT establish: force accuracy; anything about the Pallas, GPU or triclinic
+# paths; the spline order inside the installed OpenMM binary; which defect exists if order 4 misses
+# Prolix; parity, or that the strict xfail in test_1vii_nl_nonbonded_parity.py may be removed. The
+# exact k-sum says what both 32^3 values approximate, not that either grid setting is acceptable.
+#
+# Runtime: seconds. One production-shaped unit on random data (N = 7507, same box, all k-sum cutoffs
+# and grids) took 0.6 s and 130 MB with 8 BLAS threads on the development box; k-sum is about
+# 1.1e9 complex multiply-adds, the largest grid 128^3. Allow under 5 minutes on a cluster CPU
+# including environment start. No resume: one short unit, rerun from scratch.
+
+[outcomes.spline_order]
+condition = "COALESCE(run_complete = 1 AND controls_ok = 1 AND abs_spme5_minus_openmm_kcal <= 0.02 AND abs_spme4_minus_prolix_kcal <= 0.2, FALSE)"
+decision = "The 32^3 difference is spline order. It is a protocol mismatch, not a Prolix spread or deconvolution defect. Parity still needs matched order or a registered tolerance."
+reasoning = "Controls pass; NumPy order 4 reproduces Prolix and order 5 reproduces OpenMM."
+is_residual = false
+
+[outcomes.prolix_suspect]
+condition = "COALESCE(run_complete = 1 AND controls_ok = 1 AND abs_spme5_minus_openmm_kcal <= 0.02 AND abs_spme4_minus_prolix_kcal >= 1.0, FALSE)"
+decision = "Prolix spread/deconvolution (or its inputs on the production path) is suspect. Probe the Prolix mesh and influence function against this NumPy reference."
+reasoning = "Controls pass and the NumPy reference reproduces OpenMM, but textbook order 4 misses Prolix by at least 1 kcal/mol."
+is_residual = false
+
+[outcomes.fail]
+condition = "NOT COALESCE(run_complete = 1 AND controls_ok = 1 AND abs_spme5_minus_openmm_kcal <= 0.02 AND (abs_spme4_minus_prolix_kcal <= 0.2 OR abs_spme4_minus_prolix_kcal >= 1.0), FALSE)"
+decision = "No answer. If run_complete = 0 or controls_ok = 0 no number from this run may be cited; otherwise OpenMM is not reproduced or the Prolix miss is in the 0.2 to 1.0 band."
+reasoning = "Residual: partial run, failed control, or inconclusive comparison."
+is_residual = true
+
+[result_schema]
+run_complete = "int"
+controls_ok = "int"
+verdict = "str"
+error = "str"
+abs_spme4_minus_prolix_kcal = "float"
+abs_spme5_minus_openmm_kcal = "float"
+
+[metadata]
+campaign_slug = "nonbonded-omm-parity"
+tags = ["nonbonded-omm-parity", "confirmation", "nl", "debt-5703"]

@@ -89,6 +89,7 @@ from prolix.physics.lj_pme import (
     lj_pme_self_energy,
     resolve_ljpme_parameters,
 )
+from prolix.physics.molecule_unwrap import build_unwrap_tree, unwrap_along_tree
 from prolix.physics.neighbor_list import (
     get_neighbor_exclusion_scales,
     make_neighbor_list_fn,
@@ -132,6 +133,7 @@ from prolix.physics.settle import (
     _pallas_baoab_post_soa,
     _pallas_baoab_pre_force_batch,
     build_baoab_soa_static_plan,
+    check_water_positions_finite,
     validate_precision_accumulator_mode,
 )
 from prolix.types.bundles import MolecularBundle
@@ -1735,7 +1737,8 @@ def _eval_system_potential_energy(  # noqa: PLR0913
             dy = pos[idx_s, 1] - pr.y0
             dz = pos[idx_s, 2] - pr.z0
             e_pr = pr.k_x * dx**2 + pr.k_y * dy**2 + pr.k_z * dz**2
-            e = e + jnp.sum(jnp.where(valid, e_pr, 0.0))
+            # float64 anchors must not change the energy dtype callers and minimizers see.
+            e = e + jnp.sum(jnp.where(valid, e_pr, 0.0)).astype(e.dtype)
 
     # Custom Forces
     for cf in custom_forces:
@@ -2267,16 +2270,15 @@ def _is_same_openmm_force(f1: Any, f2: Any) -> bool:
 def _unwrap_molecules_and_com_jax(
     pos: jnp.ndarray,
     box: jnp.ndarray | None,
-    anchor_of_atom: jnp.ndarray,
+    unwrap_parent: jnp.ndarray,
+    n_doublings: int,
     mol_of_atom: jnp.ndarray,
     inv_mol_size: jnp.ndarray,
     has_pbc: bool,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """O(N) GPU-resident molecular PBC unwrap and per-atom molecular COM computation."""
-    anchors = pos[anchor_of_atom]
     if has_pbc and box is not None:
-        dr_intra = _minimum_image_dr(pos - anchors, box, True)
-        pos_unwrapped = anchors + dr_intra
+        pos_unwrapped = unwrap_along_tree(pos, box, unwrap_parent, n_doublings)
     else:
         pos_unwrapped = pos
     n_mols = int(inv_mol_size.shape[0])
@@ -2359,9 +2361,10 @@ def _pack_position_restraints(
         kx_parts.append(jnp.asarray(pr.k_x, dtype=jnp.float32).reshape(-1))
         ky_parts.append(jnp.asarray(pr.k_y, dtype=jnp.float32).reshape(-1))
         kz_parts.append(jnp.asarray(pr.k_z, dtype=jnp.float32).reshape(-1))
-        x0_parts.append(jnp.asarray(pr.x0, dtype=jnp.float32).reshape(-1))
-        y0_parts.append(jnp.asarray(pr.y0, dtype=jnp.float32).reshape(-1))
-        z0_parts.append(jnp.asarray(pr.z0, dtype=jnp.float32).reshape(-1))
+        # Anchors keep their stored dtype (float64 outside single mode, D-17).
+        x0_parts.append(jnp.asarray(pr.x0).reshape(-1))
+        y0_parts.append(jnp.asarray(pr.y0).reshape(-1))
+        z0_parts.append(jnp.asarray(pr.z0).reshape(-1))
     if not idx_parts:
         z_i = jnp.zeros((0,), dtype=jnp.int32)
         z_f = jnp.zeros((0,), dtype=jnp.float32)
@@ -2469,7 +2472,8 @@ def _build_context_morton_runner(  # noqa: PLR0913
     r_hh_akma: float,
     m_o_akma: float,
     m_h_akma: float,
-    anchor_jnp: jnp.ndarray,
+    unwrap_parent_jnp: jnp.ndarray,
+    unwrap_n_doublings: int,
     mol_jnp: jnp.ndarray,
     inv_mol_size_jnp: jnp.ndarray,
     host_box0_np: np.ndarray,
@@ -2497,6 +2501,7 @@ def _build_context_morton_runner(  # noqa: PLR0913
     cutoff_elec: float | None = None,
     split_coulomb_only_tiles: bool = False,
     predictive_skin: bool = False,
+    water_position_solver: str = "horn",
 ) -> dict[str, Any]:
     """Build a persistent B=1 GPU-resident BAOAB + Morton 32x32 tile-pair + SPME/LJPME/RF + VS/PR/CF + NPT runner."""
     validate_precision_accumulator_mode(precision, accumulator_mode)
@@ -2770,9 +2775,9 @@ def _build_context_morton_runner(  # noqa: PLR0913
     def _unwrap_whole_and_reconstruct_vs(
         pos_any: jax.Array, box_d0: jax.Array
     ) -> jax.Array:
-        anc = pos_any[anchor_jnp]
-        intra = _mic_dr(pos_any - anc, box_d0)
-        whole = anc + intra
+        whole = unwrap_along_tree(
+            pos_any, box_d0, unwrap_parent_jnp, unwrap_n_doublings
+        )
         if has_vs and virtual_sites is not None:
             whole = virtual_sites.reconstruct_positions(whole)
         return whole
@@ -3528,6 +3533,7 @@ def _build_context_morton_runner(  # noqa: PLR0913
                 morton_pad=n_act_pad,
                 prebuilt_soa=(px, py, pz, mx, my, mz, fx_m, fy_m, fz_m, soa_plan),
                 is_triclinic=bool(is_triclinic and pre_has_tri_kw),
+                water_position_solver=water_position_solver,
             )
             pos_wr_next0 = jnp.stack([px[:n_act], py[:n_act], pz[:n_act]], axis=-1)
             dr_step0 = _mic_dr(pos_wr_next0 - pos_wr_prev0, bx_d0)
@@ -3625,6 +3631,7 @@ def _build_context_morton_runner(  # noqa: PLR0913
                         soa_plan,
                     ),
                     is_triclinic=bool(is_triclinic and pre_has_tri_kw),
+                    water_position_solver=water_position_solver,
                 )
                 pos_wr_next_s = jnp.stack(
                     [px_s[:n_act], py_s[:n_act], pz_s[:n_act]], axis=-1
@@ -4549,6 +4556,7 @@ def _build_context_gbsa_runner(  # noqa: PLR0913
     param_names: tuple[str, ...] = (),
     init_positions: jnp.ndarray,
     accumulator_mode: str = "auto",
+    water_position_solver: str = "horn",
 ) -> dict[str, Any]:
     """Build a persistent B=1 GPU-resident BAOAB + 2-pass OBC2 GBSA + bonded + VS/PR runner."""
     validate_precision_accumulator_mode(precision, accumulator_mode)
@@ -4950,6 +4958,7 @@ def _build_context_gbsa_runner(  # noqa: PLR0913
                 morton_inv_perm=None,
                 morton_pad=0,
                 prebuilt_soa=(px, py, pz, mx, my, mz, fx_c, fy_c, fz_c, soa_plan),
+                water_position_solver=water_position_solver,
             )
             px, py, pz, fx_c, fy_c, fz_c = _eval_gbsa_forces(px, py, pz)
 
@@ -5000,6 +5009,7 @@ def _build_context_gbsa_runner(  # noqa: PLR0913
                         fz_s,
                         soa_plan,
                     ),
+                    water_position_solver=water_position_solver,
                 )
                 px_s, py_s, pz_s, fx_s, fy_s, fz_s = _eval_gbsa_forces(px_s, py_s, pz_s)
                 return (px_s, py_s, pz_s, mxh_s, myh_s, mzh_s, fx_s, fy_s, fz_s)
@@ -5464,6 +5474,23 @@ class ProlixContext:
             settle_velocity_tol=self._config.settle_velocity_tol,
             shake_iterations=self._config.shake_iterations,
             constraint_tolerance=self._config.constraint_tolerance,
+            water_position_solver=self._config.water_position_solver,
+        )
+        # applyConstraints snaps possibly non-rigid positions onto themselves. The
+        # reference-direction solve needs a near-rigid reference, so the snap keeps Horn.
+        self._snap_constraints: ConstraintAlgorithm = (
+            self._constraints
+            if self._config.water_position_solver == "horn"
+            else make_constraint(
+                water_indices=water_indices,
+                constraint_pairs=constraint_pairs,
+                constraint_lengths=constraint_lengths,
+                r_OH=self._converted_system.system_metadata.get("water_r_OH_akma"),
+                r_HH=self._converted_system.system_metadata.get("water_r_HH_akma"),
+                settle_velocity_tol=self._config.settle_velocity_tol,
+                shake_iterations=self._config.shake_iterations,
+                constraint_tolerance=self._config.constraint_tolerance,
+            )
         )
 
         # Molecular topology graph & flat-CSR arrays for O(N) wrap/unwrap
@@ -5932,7 +5959,9 @@ class ProlixContext:
                 "use_pallas": self._use_pallas,
                 "use_pallas_pme": self._use_pallas_pme,
             }
-        return plan_cls.from_bundle(bnd, **candidate_kwargs)
+        plan = plan_cls.from_bundle(bnd, **candidate_kwargs)
+        plan.water_position_solver = str(self._config.water_position_solver)
+        return plan
 
     # --- Core Getters ---
     def getSystem(self) -> openmm.System:
@@ -6449,6 +6478,7 @@ class ProlixContext:
             bool(self._predictive_skin),
             cf_sig,
             param_names,
+            str(self._config.water_position_solver),
         )
         if self._morton_runner is None or self._morton_runner_key != r_key:
             self._sync_bundle_box()
@@ -6520,7 +6550,8 @@ class ProlixContext:
                     r_hh_akma=r_hh,
                     m_o_akma=self._water_m_O,
                     m_h_akma=self._water_m_H,
-                    anchor_jnp=self._anchor_of_atom_jnp,
+                    unwrap_parent_jnp=self._unwrap_parent_jnp,
+                    unwrap_n_doublings=self._unwrap_n_doublings,
                     mol_jnp=self._mol_of_atom_jnp,
                     inv_mol_size_jnp=self._inv_mol_size_jnp,
                     host_box0_np=bv0_np,
@@ -6542,6 +6573,7 @@ class ProlixContext:
                     cutoff_elec=self._cutoff_elec,
                     split_coulomb_only_tiles=self._split_coulomb_only_tiles,
                     predictive_skin=self._predictive_skin,
+                    water_position_solver=self._config.water_position_solver,
                 )
                 if len(_MORTON_RUNNER_CACHE) >= 16:
                     _MORTON_RUNNER_CACHE.pop(next(iter(_MORTON_RUNNER_CACHE)))
@@ -6564,9 +6596,25 @@ class ProlixContext:
 
     # --- Step Rollout ---
     def step(self, steps: int) -> None:
-        """Advance simulation rollout by `steps` steps."""
+        """Advance simulation rollout by `steps` steps.
+
+        With ``water_position_solver="reference_shake"`` this raises ``FloatingPointError`` if a
+        water solve failed (checked once on the returned positions), and ``ValueError`` for the
+        Brownian scheme.
+        """
         if steps <= 0:
             return
+        shake = self._config.water_position_solver != "horn"
+        if shake and self._effective_integrator_scheme() == "brownian":
+            raise ValueError(
+                "water_position_solver='reference_shake' is not supported with the brownian "
+                "scheme: its unprojected noise displaces waters too far for the constraint solve."
+            )
+        self._step_impl(steps)
+        if shake:
+            check_water_positions_finite(self._positions)
+
+    def _step_impl(self, steps: int) -> None:
 
         # Extract integrator properties in AKMA
         ig_any = cast("Any", self._integrator)
@@ -6776,6 +6824,7 @@ class ProlixContext:
                 str(self._accumulator_mode),
                 cf_sig_gb,
                 param_names_gb,
+                str(self._config.water_position_solver),
             )
             if self._gbsa_runner is None or self._gbsa_runner_key != gb_key:
                 r_oh = float(
@@ -6815,6 +6864,7 @@ class ProlixContext:
                     param_names=param_names_gb,
                     init_positions=self._positions[: self._n_particles],
                     accumulator_mode=self._accumulator_mode,
+                    water_position_solver=self._config.water_position_solver,
                 )
                 self._gbsa_runner = gb_runner
                 self._gbsa_runner_key = gb_key
@@ -6984,7 +7034,13 @@ class ProlixContext:
                     self._rebuild_gbsa_tile_list(pos_f32)
 
             # Reconstruct virtual sites & apply constraints
-            self.applyConstraints()
+            if self._config.water_position_solver == "horn":
+                self.applyConstraints()
+            else:
+                # applyConstraints is a Horn snap: do not mix it into a reference_shake run.
+                self._sync_bundle_box()
+                self.computeVirtualSites()
+                self._gbsa_forces_dirty = True
 
             # Attempt barostat volume move at frequency boundary
             if (
@@ -7025,7 +7081,8 @@ class ProlixContext:
         pos_u_jnp, com_jnp = _unwrap_molecules_and_com_jax(
             pos_jnp,
             box_jnp,
-            self._anchor_of_atom_jnp,
+            self._unwrap_parent_jnp,
+            self._unwrap_n_doublings,
             self._mol_of_atom_jnp,
             self._inv_mol_size_jnp,
             bool(self._converted_system.has_pbc),
@@ -7134,18 +7191,18 @@ class ProlixContext:
         vol_new = vol_current * scale
         delta_v_val = vol_new - vol_current
 
-        _, com_per_atom_jnp = _unwrap_molecules_and_com_jax(
+        pos_whole_jnp, com_per_atom_jnp = _unwrap_molecules_and_com_jax(
             self._positions[: self._n_particles],
             self._box_vectors,
-            self._anchor_of_atom_jnp,
+            self._unwrap_parent_jnp,
+            self._unwrap_n_doublings,
             self._mol_of_atom_jnp,
             self._inv_mol_size_jnp,
             bool(self._converted_system.has_pbc),
         )
         axis_scales_jnp = jnp.asarray(axis_scales, dtype=self._positions.dtype)
         new_pos_jnp = (
-            self._positions[: self._n_particles]
-            + (axis_scales_jnp[None, :] - 1.0) * com_per_atom_jnp
+            pos_whole_jnp + (axis_scales_jnp[None, :] - 1.0) * com_per_atom_jnp
         ).astype(self._positions.dtype)
         if self._converted_system.virtual_sites is not None:
             new_pos_jnp = self._converted_system.compute_virtual_sites(new_pos_jnp)
@@ -7312,7 +7369,8 @@ class ProlixContext:
             pos_u, com_u = _unwrap_molecules_and_com_jax(
                 self._positions[: self._n_particles],
                 self._box_vectors,
-                self._anchor_of_atom_jnp,
+                self._unwrap_parent_jnp,
+                self._unwrap_n_doublings,
                 self._mol_of_atom_jnp,
                 self._inv_mol_size_jnp,
                 bool(self._converted_system.has_pbc),
@@ -7441,11 +7499,15 @@ class ProlixContext:
             forces_arr = jnp.asarray(forces)
 
         if self._converted_system.has_pbc and self._box_vectors is not None:
-            rel_anchor = _minimum_image_dr(
-                self._positions - self._positions[0],
+            whole = unwrap_along_tree(
+                self._positions,
                 self._box_vectors,
-                self._converted_system.has_pbc,
+                self._unwrap_parent_jnp,
+                self._unwrap_n_doublings,
             )
+            from_ref = whole[self._unwrap_root_jnp] - whole[self._unwrap_root_jnp[0]]
+            mol_shift = _minimum_image_dr(from_ref, self._box_vectors, True) - from_ref
+            rel_anchor = whole + mol_shift - whole[self._unwrap_root_jnp[0]]
             com = jnp.mean(rel_anchor, axis=0)
             rel_pos = rel_anchor - com
             return float(jnp.sum(rel_pos * forces_arr))
@@ -7487,10 +7549,11 @@ class ProlixContext:
         depsilon = depsilon_det + depsilon_stoch
         mu = float(np.clip(np.exp(depsilon / 3.0), 0.99, 1.01))
 
-        _, com_jnp = _unwrap_molecules_and_com_jax(
+        pos_whole_jnp, com_jnp = _unwrap_molecules_and_com_jax(
             self._positions[: self._n_particles],
             self._box_vectors,
-            self._anchor_of_atom_jnp,
+            self._unwrap_parent_jnp,
+            self._unwrap_n_doublings,
             self._mol_of_atom_jnp,
             self._inv_mol_size_jnp,
             bool(self._converted_system.has_pbc),
@@ -7504,7 +7567,7 @@ class ProlixContext:
         )
         self._refresh_box_caches_from_vectors()
         self._positions = (
-            self._positions[: self._n_particles] + (mu - 1.0) * com_jnp
+            pos_whole_jnp + (mu - 1.0) * com_jnp
         ).astype(self._positions.dtype)
         self._velocities = self._velocities / mu
         self._morton_nl_dirty = True
@@ -8021,10 +8084,14 @@ class ProlixContext:
             self._positions = self._converted_system.compute_virtual_sites(self._positions)
 
     def applyConstraints(self, tolerance: float = 1e-5) -> None:
-        """Apply distance constraints on current positions (SETTLE and SHAKE)."""
+        """Apply distance constraints on current positions (SETTLE and SHAKE).
+
+        This is a self-referenced snap and always uses the Horn water fit, whatever
+        ``water_position_solver`` says.
+        """
         self._sync_bundle_box()
         masses = self._bundle.masses[: self._n_particles]
-        self._positions = self._constraints.apply_positions(
+        self._positions = self._snap_constraints.apply_positions(
             self._positions, self._positions, masses[:, None], self._box_vectors
         ).astype(self._positions.dtype)
         self.computeVirtualSites()
@@ -8570,7 +8637,10 @@ class ProlixContext:
                     updated_cf[cf_idx] = eqx.tree_at(
                         lambda c: c.per_particle_params,
                         cf,
-                        {k: jnp.asarray(v, dtype=jnp.float32) for k, v in new_params.items()},
+                        {
+                            k: jnp.asarray(v, dtype=cf.per_particle_params[k].dtype)
+                            for k, v in new_params.items()
+                        },
                     )
                 elif isinstance(cf, CompiledCustomCompoundBondForce):
                     num_params = f_cf.getNumPerBondParameters()
@@ -8646,15 +8716,9 @@ class ProlixContext:
                                 k_x=jnp.asarray(k_col, dtype=jnp.float32),
                                 k_y=jnp.asarray(k_col, dtype=jnp.float32),
                                 k_z=jnp.asarray(k_col, dtype=jnp.float32),
-                                x0=jnp.asarray(
-                                    m_pr.params[:, 0], dtype=jnp.float32
-                                ),
-                                y0=jnp.asarray(
-                                    m_pr.params[:, 1], dtype=jnp.float32
-                                ),
-                                z0=jnp.asarray(
-                                    m_pr.params[:, 2], dtype=jnp.float32
-                                ),
+                                x0=jnp.asarray(m_pr.params[:, 0], dtype=self._dtype),
+                                y0=jnp.asarray(m_pr.params[:, 1], dtype=self._dtype),
+                                z0=jnp.asarray(m_pr.params[:, 2], dtype=self._dtype),
                                 force_group=f_scan.getForceGroup(),
                             )
                         )
@@ -8911,42 +8975,30 @@ class ProlixContext:
                                     adj[v_i].append(p_k)
                                     adj[p_k].append(v_i)
 
-        visited: set[int] = set()
-        molecules: list[tuple[int, ...]] = []
-        for i in range(n_p):
-            if i not in visited:
-                comp = []
-                stack = [i]
-                visited.add(i)
-                while stack:
-                    curr = stack.pop()
-                    comp.append(curr)
-                    for nbr in adj[curr]:
-                        if nbr not in visited:
-                            visited.add(nbr)
-                            stack.append(nbr)
-                molecules.append(tuple(sorted(comp)))
+        vs_parents: dict[int, list[int]] = {v_i: [] for v_i in vs_set}
+        edges: list[tuple[int, int]] = []
+        for i, nbrs in adj.items():
+            for j in nbrs:
+                if i in vs_set:
+                    vs_parents[i].append(j)
+                elif j not in vs_set:
+                    edges.append((i, j))
+        tree = build_unwrap_tree(n_p, edges, vs_parents)
 
-        n_mols = len(molecules)
-        mol_of_atom = np.zeros((n_p,), dtype=np.int32)
-        anchor_of_atom = np.zeros((n_p,), dtype=np.int32)
-        inv_mol_size = np.ones((max(n_mols, 1),), dtype=np.float64)
-        for m_idx, mol in enumerate(molecules):
-            if not mol:
-                continue
-            anchor = next((int(a) for a in mol if int(a) not in vs_set), int(mol[0]))
-            idx_arr = np.asarray(mol, dtype=np.int32)
-            mol_of_atom[idx_arr] = m_idx
-            anchor_of_atom[idx_arr] = anchor
-            inv_mol_size[m_idx] = 1.0 / float(len(mol))
-        if n_mols == 0:
-            inv_mol_size = np.zeros((0,), dtype=np.float64)
+        n_mols = tree.n_molecules
+        members: list[list[int]] = [[] for _ in range(n_mols)]
+        for i, m_idx in enumerate(tree.molecule.tolist()):
+            members[m_idx].append(i)
+        molecules = [tuple(mol) for mol in members]
+        mol_of_atom = tree.molecule
+        inv_mol_size = np.asarray([1.0 / len(mol) for mol in molecules], dtype=np.float64)
 
         self._mol_of_atom_np = mol_of_atom
-        self._anchor_of_atom_np = anchor_of_atom
         self._inv_mol_size_np = inv_mol_size
         self._mol_of_atom_jnp = jnp.asarray(mol_of_atom, dtype=jnp.int32)
-        self._anchor_of_atom_jnp = jnp.asarray(anchor_of_atom, dtype=jnp.int32)
+        self._unwrap_parent_jnp = jnp.asarray(tree.parent, dtype=jnp.int32)
+        self._unwrap_root_jnp = jnp.asarray(tree.root, dtype=jnp.int32)
+        self._unwrap_n_doublings = tree.n_doublings
         self._inv_mol_size_jnp = jnp.asarray(inv_mol_size, dtype=jnp.float32)
 
         masses_np = (

@@ -90,7 +90,7 @@ The migration from `batched_produce`/`pad_protein`/`collate_batch` to `EnsembleP
 - `PaddedSystem` triggers a warning only when imported from `prolix` top-level (via `__getattr__`); importing from `prolix.padding` or `prolix.typing` does NOT warn.
 - `LangevinState` is deprecated as a re-export from `prolix.batched_simulate` but the underlying `prolix.typing.IntegratorState` is NOT deprecated.
 - `run_simulation` / `simulate_frames` / `batched_simulate_frames` are legacy but have no deprecation warnings — retained because `EnsemblePlan` does not yet cover explicit solvent / NPT barostat / FIRE minimization.
-- `batched_equilibrate_nl` and `batched_equilibrate_nl_dynamic` are NOT deprecated — they are the current NL equilibration paths.
+- `batched_equilibrate_nl` and `batched_equilibrate_nl_dynamic` were not deprecated under this policy. Superseded 2026-12-22 by D-05 (`.praxia/docs/decisions/2026-12-22_tier-c-gates-decisions.md`): both now warn, removal v2.0.
 
 ---
 
