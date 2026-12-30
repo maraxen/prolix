@@ -34,11 +34,16 @@ def workload(order: int, cpu: bool = False) -> None:
     import jax.numpy as jnp
     import numpy as np
     import openmm as mm
+    from jax._src.interpreters import mlir
     from openmm import app, unit
     from prolix.openmm import ProlixContext, ProlixOpenMMConfig
     from prolix.physics.pme import spme_energy_with_forces, spme_reciprocal_energy
     from prolix.physics.pme_pallas import gather_pallas, spread_charges_pallas
     from test_ensemble_plan_skin_rebuild import _make_test_bundle
+
+    # Triton modules are embedded as bytecode carrying file and line, which text stripping cannot
+    # reach; lower every tree without source locations.
+    mlir.source_info_to_location = lambda *a, **k: mlir.ir.Location.unknown()
 
     ff = app.ForceField("amber14/tip3p.xml")
     for shape in ("cubic", "dodecahedron"):
@@ -181,9 +186,8 @@ def main() -> int:
         head = run_tree(ROOT, order, work / f"head_{order}", args.cpu)
         if order == 4:
             head4 = head
-        pallas_modules += sum(
-            1 for p in (work / f"head_{order}").glob("*.mlir") if "pme_charge_spread" in p.read_text()
-        )
+        texts = (p.read_text() for p in (work / f"head_{order}").glob("*.mlir"))
+        pallas_modules += sum(1 for t in texts if "xla.gpu.triton" in t and '"pme_' in t)
         result["orders"][str(order)] = {
             "n_modules": sum(head.values()),
             "only_in_base": sorted((base - head).elements()),

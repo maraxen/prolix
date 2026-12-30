@@ -7,6 +7,10 @@ runner; the GPU comparison (check_pme_programs_unchanged.bth.toml) covers those.
 
 Controls: a second copy of the base tree hashes identically (A/A), and order-5 modules differ from
 order-4 modules.
+
+Source locations are switched off while lowering (Triton bytecode otherwise carries file and line),
+and the second base copy has comment lines added at the top of pme.py and pme_pallas.py, so the A/A
+control also covers shifted line numbers. Both added before any GPU run; outcomes unchanged.
 """
 stage_name = "validation"
 novel = true
