@@ -661,7 +661,9 @@ def regime_restraints(work: Path, args: Any) -> tuple[Probe, list, dict]:
         de = abs(e - float(out["e_0"])) / abs(float(out["e_0"]))
         df = float(np.linalg.norm(f - out["f_0"]) / np.linalg.norm(out["f_0"]))
         checks.append(check(f"{label}_energy_rel_err_group_query", de, "step0", threshold=1e-6, path="host"))
-        checks.append(check(f"{label}_force_rel_l2_group_query", df, "step0", threshold=1e-6, path="host"))
+        # flat_bottom force limit raised from 1e-6 by decision D-32 (see the sidecar).
+        f_limit = 1e-5 if label == "flat_bottom" else 1e-6
+        checks.append(check(f"{label}_force_rel_l2_group_query", df, "step0", threshold=f_limit, path="host"))
     ctx.step(5 if args.cpu_smoke else 100)
     checks.append(finite_after_stepping(ctx, "finite_state_after_steps"))
     return probe, checks, {"system": f"tip3p_{edge}nm_restrained"}

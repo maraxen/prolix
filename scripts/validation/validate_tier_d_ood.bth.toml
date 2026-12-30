@@ -64,6 +64,13 @@ frame and grid. No limit, check, regime or outcome condition changed. The reques
 contexts that are not compared with OpenMM (finite-difference, resume, control and fine-grid
 contexts).
 
+Flat-bottom restraint force limit (decision D-32, 2026-12-30), changed AFTER the failing result:
+flat_bottom_force_rel_l2_group_query is now < 1e-5 (was 1e-6). Run 1a977326 gave 1.41e-6. Run
+dc0b4a52 (branch diag/261230-flat-bottom-precision) attributed it to float32 rounding: Prolix
+positions, over a floor of 8.9e-7 from the OpenMM CUDA reference. A 1e-6 nm anchor shift scored
+3.3e-5 there, so the new limit still fails it. One frame was tested. No other limit changed; the
+harmonic force and both restraint energy limits stay at 1e-6.
+
 Checks labelled scope=blowup_only (finite state, finite NPT means) or scope=sanity_guard (NVT volume
 after resume) still gate but show little.
 
