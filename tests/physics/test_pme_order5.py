@@ -369,6 +369,58 @@ def test_ensemble_plan_runner_without_order5_raises(run_mode_pinned):
             plan.run(2, 0.5, 0.6, run_mode="inference", nonbonded_engine="ragged_tile_pairs")
 
 
+@pytest.mark.parametrize("run_mode_pinned", ["jax", "ragged_tile_pairs"])
+def test_ensemble_plan_runner_without_order3_raises(run_mode_pinned):
+    """Order 3 is guarded like order 5: non-Morton runners compute order 4 and must refuse.
+
+    Args:
+        run_mode_pinned: Runner to pin, ``"jax"`` for the default path or ``"ragged_tile_pairs"``.
+
+    Returns:
+        None. Asserts that the run raises ``NotImplementedError`` or ``ValueError``.
+    """
+    bundle = _make_test_bundle(cutoff=9.0, seed=1)
+    ks = KnobSurface(nonbonded=NonbondedControls(pme_order=3, pme_grid_dims=(24, 24, 24)))
+    plan = EnsemblePlan.from_bundle(bundle, knob_surface=ks, use_pallas=False)
+    with pytest.raises((NotImplementedError, ValueError), match="pme_order=3|ragged"):
+        if run_mode_pinned == "jax":
+            plan.run(2, 0.5, 0.6, run_mode="inference")
+        else:
+            plan.run(2, 0.5, 0.6, run_mode="inference", nonbonded_engine="ragged_tile_pairs")
+
+
+@pytest.mark.parametrize("pme_order", [3, 5])
+def test_pme_order_guard_rejects_non_default_orders(pme_order):
+    """The guard refuses every order other than the default 4 on a periodic explicit bundle.
+
+    Args:
+        pme_order: Requested PME order, 3 or 5.
+
+    Returns:
+        None. Asserts that the guard raises ``NotImplementedError``.
+    """
+    bundle = _make_test_bundle(cutoff=9.0, seed=1)
+    ks = KnobSurface(nonbonded=NonbondedControls(pme_order=pme_order, pme_grid_dims=(24, 24, 24)))
+    plan = EnsemblePlan.from_bundle(bundle, knob_surface=ks, use_pallas=False)
+    with pytest.raises(NotImplementedError, match=f"pme_order={pme_order} is not supported"):
+        plan._require_pme_order_path([bundle], "ragged tile-pair")
+
+
+def test_pme_order_guard_accepts_default_order4():
+    """Order 4 (the default) must pass the guard on the same periodic explicit bundle.
+
+    Args:
+        None.
+
+    Returns:
+        None. Asserts that the guard returns without raising.
+    """
+    bundle = _make_test_bundle(cutoff=9.0, seed=1)
+    ks = KnobSurface(nonbonded=NonbondedControls(pme_order=4, pme_grid_dims=(24, 24, 24)))
+    plan = EnsemblePlan.from_bundle(bundle, knob_surface=ks, use_pallas=False)
+    plan._require_pme_order_path([bundle], "ragged tile-pair")
+
+
 @pytest.mark.skipif(not _triton_gpu_available(), reason="needs a Triton GPU")
 def test_ensemble_plan_morton_runner_uses_requested_order():
     """The Morton SoA runner must build different forces for orders 4 and 5."""

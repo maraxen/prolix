@@ -1453,21 +1453,24 @@ class EnsemblePlan(Generic[_TrajT_co]):
         return knobs
 
     def _require_pme_order_path(self, bundles: Sequence[Any], path: str) -> None:
-        """Raise when PME order 5 is requested on a runner that only computes the default order.
+        """Raise when a PME order other than the default 4 is requested on a non-Morton runner.
 
-        Only the Morton SoA runner passes ``pme_order`` to its PME kernels. The other runners build
-        their energy from ``bundle_md``, which has no order input, so they would run order 4.
+        Only the Morton SoA runner passes ``pme_order`` to its PME kernels (orders 3, 4 and 5). The
+        other runners build their energy from ``bundle_md``, whose SPME uses the default order 4,
+        so any other requested order would silently run order 4.
         """
         nb = self.knob_surface.nonbonded if self.knob_surface is not None else None
-        if nb is None or getattr(nb, "pme_order", 4) != 5:
+        requested = int(getattr(nb, "pme_order", 4)) if nb is not None else 4
+        if requested == 4:
             return
         for b in bundles:
             sp = getattr(b, "shape_spec", None)
             if sp is not None and sp.has_pbc and not sp.has_implicit_solvent:
                 raise NotImplementedError(
-                    f"pme_order=5 is not supported by the {path} runner; it is supported by the "
-                    "Morton tile-pair SoA runner (GPU, nonbonded_engine='auto' or "
-                    "'morton_tile_pairs', use_neighbor_list=True)."
+                    f"pme_order={requested} is not supported by the {path} runner; it runs only "
+                    "the default order 4. Orders 3 and 5 are supported by the Morton tile-pair "
+                    "SoA runner (GPU, nonbonded_engine='auto' or 'morton_tile_pairs', "
+                    "use_neighbor_list=True)."
                 )
 
     def _current_v35_knobs(self) -> dict[str, Any]:
