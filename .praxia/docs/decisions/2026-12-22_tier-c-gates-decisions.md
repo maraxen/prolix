@@ -399,6 +399,16 @@ No full text read; no published eps equivalence tolerance; no same-protocol tabl
 - status: active
 - tags: ["water", "prereg"]
 
+- id: D-31
+- date: 2026-12-30
+- decision: Add PME interpolation order 5 to Prolix, keep order 4 the default, and have the Tier D gate request the same order as its OpenMM reference. The 5e-4 force limit is unchanged.
+- owner_quote: Add order 5 support (Recommended)
+- source: AskUserQuestion, 2026-12-30
+- premises: ["Run 3dbf1a29 (job 35205545) recorded confirmed: the triclinic gap is the order 4 vs 5 difference on one frame and grid", "Prolix rejects pme_order 5", "The cluster OpenMM uses order 5"]
+- implemented_by: []
+- status: active
+- tags: ["pme", "tier-d"]
+
 Note (2026-12-24, not a decision): `bth sync` does not carry campaigns to Engaging, so equivalents were created
 there. Water: 254e7c7b-af69-4fe6-8896-2b38389813af (replaces 7507be9e). Parity ladder:
 4c8e9468-eaa2-4c2d-89de-0dfaa6c2ae3a (replaces 38a11f98). The older local ids have no completed runs.
