@@ -38,7 +38,6 @@ from xtrax.intent import Context
 from prolix.constants import PROLATE_P1_BETAS
 from prolix.export import in_export_context
 from prolix.physics.lj_pme import (
-    _bspline5,
     _bspline_moduli_sq_1d,
     _combine_lj_pair,
     dispersion_charges,
@@ -52,6 +51,8 @@ from prolix.physics.pme import (
     DeconvMode,
     _bspline4,
     _bspline4_deriv,
+    _bspline5,
+    _bspline5_deriv,
     _bspline_modulation,
     _gather_reference,
     _is_ortho_box,
@@ -1588,20 +1589,6 @@ def prolate_spme_electrostatics(  # noqa: PLR0913
         )
 
     return (e_rec_self + e_bg + e_de).astype(dtype)
-
-
-def _bspline5_deriv(u: jnp.ndarray) -> jnp.ndarray:
-    """Analytical derivative ``d M_5(u + k) / du`` for 5th-order cardinal B-splines."""
-    m4 = _bspline4(u)
-    return jnp.stack(
-        [
-            -m4[0],
-            m4[0] - m4[1],
-            m4[1] - m4[2],
-            m4[2] - m4[3],
-            m4[3],
-        ]
-    )
 
 
 def _gather_dispersion_reference(

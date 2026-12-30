@@ -184,8 +184,18 @@ def can_use_ffi_spme(
         or _in_export_context()
         or jnp.dtype(dtype) != jnp.float32
         or is_triclinic
-        or int(order) not in (3, 4)
     ):
+        return False
+    if int(order) not in (3, 4):
+        # The CUDA FFI kernel has no order-5 stencil. Say so when the caller would otherwise have
+        # used it; the Pallas kernels then run the same order.
+        if backend == "cuda_ffi" or ffi_spme_enabled():
+            warnings.warn(
+                f"CUDA FFI SPME does not support pme_order={int(order)}; using the Pallas SPME "
+                "kernels at the same order.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         return False
     if backend == "auto" and not ffi_spme_enabled():
         return False

@@ -389,11 +389,19 @@ def make_energy_fn(
     box_diag = jnp.diag(box_arr) if box_arr.ndim == 2 else box_arr
     pme_grid = kwargs.get("pme_grid_points", 64)
     gs = kwargs.get("pme_grid_spacing") or float(jnp.mean(box_diag.astype(jnp.float64))) / float(max(int(pme_grid), 1))
+    # This legacy builder has always run PME at the default order 4; an order-5 request is
+    # honoured here rather than silently dropped.
+    order_kw = (
+        {"order": 5}
+        if int(kwargs.get("pme_order", getattr(system, "pme_order", 4))) == 5
+        else {}
+    )
     _spme = pme.make_spme_energy_fn(
         box_arr,
         alpha=float(pme_alpha),
         grid_spacing=gs,
         use_pallas_pme=kwargs.get("use_pallas_pme", use_pallas),
+        **order_kw,
     )
 
   _lj_sw = float(kwargs.get("lj_switch_width") or 0.0)
@@ -616,8 +624,8 @@ def make_energy_fn_pure(
   pme_alpha_static = float(pme_alpha)
 
   pme_order = int(kwargs.get("pme_order", getattr(physics_system, "pme_order", 4)))
-  if pme_order not in (3, 4):
-    raise ValueError(f"pme_order must be 3 or 4, got {pme_order!r}")
+  if pme_order not in (3, 4, 5):
+    raise ValueError(f"pme_order must be 3, 4 or 5, got {pme_order!r}")
   comb_rule = _normalize_lj_combining_rule(
     kwargs.get(
       "lj_combining_rule",

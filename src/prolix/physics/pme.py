@@ -180,10 +180,16 @@ def _gather_reference(
             dwx = _c2ospline3_deriv(u[:, 0])
             dwy = _c2ospline3_deriv(u[:, 1])
             dwz = _c2ospline3_deriv(u[:, 2])
-        else:
+        elif order == 4:
             dwx = _bspline4_deriv(u[:, 0])
             dwy = _bspline4_deriv(u[:, 1])
             dwz = _bspline4_deriv(u[:, 2])
+        elif order == 5:
+            dwx = _bspline5_deriv(u[:, 0])
+            dwy = _bspline5_deriv(u[:, 1])
+            dwz = _bspline5_deriv(u[:, 2])
+        else:
+            raise NotImplementedError(f"SPME gather supports order in (3, 4, 5), got {order}")
         q_masked = st["q"].astype(dtype)
         f_scale = jnp.asarray(f_scale_f, dtype=dtype)
         q_scale = jnp.asarray(q_scale_f, dtype=dtype)
@@ -276,6 +282,32 @@ def _bspline4_deriv(u: jnp.ndarray) -> jnp.ndarray:
     dw2 = (3.0 + 6.0*u - 9.0*u2) / 6.0
     dw3 = (3.0*u2) / 6.0
     return jnp.stack([dw0, dw1, dw2, dw3])
+
+
+def _bspline5(u: jnp.ndarray) -> jnp.ndarray:
+    """Evaluate 5th-order cardinal B-spline basis at fractional offsets ``u`` in ``[0, 1)``."""
+    m4 = _bspline4(u)
+    m4_0, m4_1, m4_2, m4_3 = m4[0], m4[1], m4[2], m4[3]
+    w0 = (1.0 - u) * m4_0 * 0.25
+    w1 = ((u + 3.0) * m4_0 + (2.0 - u) * m4_1) * 0.25
+    w2 = ((u + 2.0) * m4_1 + (3.0 - u) * m4_2) * 0.25
+    w3 = ((u + 1.0) * m4_2 + (4.0 - u) * m4_3) * 0.25
+    w4 = u * m4_3 * 0.25
+    return jnp.stack([w0, w1, w2, w3, w4])
+
+
+def _bspline5_deriv(u: jnp.ndarray) -> jnp.ndarray:
+    """Analytical derivative ``d M_5(u + k) / du`` for 5th-order cardinal B-splines."""
+    m4 = _bspline4(u)
+    return jnp.stack(
+        [
+            -m4[0],
+            m4[0] - m4[1],
+            m4[1] - m4[2],
+            m4[2] - m4[3],
+            m4[3],
+        ]
+    )
 
 
 def _c2ospline3(u: jnp.ndarray) -> jnp.ndarray:
@@ -422,12 +454,16 @@ def compute_pme_grid_dims(
 # ===========================================================================
 
 def _bspline_stencil(positions, charges, atom_mask, box_size, grid_dims, order: int = 4):
-    """Order-3 (C2OSpline<3>) or order-4 B-spline stencil with shape (N, order**3).
+    """Order-3 (C2OSpline<3>), order-4 or order-5 B-spline stencil with shape (N, order**3).
 
-    Shared by charge spread (scatter-add) and the custom VJP gather.
+    Shared by charge spread (scatter-add) and the custom VJP gather. Orders 4 and 5 use the same
+    index offset (``floor(frac) - 1 + k``); a uniform grid shift does not change the reciprocal
+    energy or forces.
     """
-    if order not in (3, 4):
-        raise NotImplementedError(f"vectorized SPME stencil supports order in (3, 4), got {order}")
+    if order not in (3, 4, 5):
+        raise NotImplementedError(
+            f"vectorized SPME stencil supports order in (3, 4, 5), got {order}"
+        )
     Kx, Ky, Kz = grid_dims
     work_dtype = positions.dtype
     K_arr = jnp.array([Kx, Ky, Kz], dtype=work_dtype)
@@ -449,9 +485,10 @@ def _bspline_stencil(positions, charges, atom_mask, box_size, grid_dims, order: 
     else:
         grid_idx = jnp.floor(frac).astype(jnp.int32)
         u = frac - grid_idx.astype(work_dtype)
-        wx = _bspline4(u[:, 0])
-        wy = _bspline4(u[:, 1])
-        wz = _bspline4(u[:, 2])
+        spline = _bspline4 if order == 4 else _bspline5
+        wx = spline(u[:, 0])
+        wy = spline(u[:, 1])
+        wz = spline(u[:, 2])
     q = charges * atom_mask.astype(charges.dtype)
     ox, oy, oz = jnp.meshgrid(
         jnp.arange(order), jnp.arange(order), jnp.arange(order), indexing="ij"
@@ -602,10 +639,30 @@ def _bspline_modulation(
     order: int,
     deconv_mode: DeconvMode = "euler",
 ) -> jnp.ndarray:
-    if order not in (3, 4):
+    if order not in (3, 4, 5):
         raise NotImplementedError(
-            f"SPME B-spline modulation supports order in (3, 4), got {order}"
+            f"SPME B-spline modulation supports order in (3, 4, 5), got {order}"
         )
+    if order == 5:
+        if deconv_mode != "euler":
+            raise NotImplementedError(
+                f"SPME order 5 supports deconv_mode='euler' only, got {deconv_mode!r}"
+            )
+        # M_5 at the integer nodes 1..5.
+        m_vals = jnp.array(
+            [1.0 / 24.0, 11.0 / 24.0, 11.0 / 24.0, 1.0 / 24.0, 0.0], dtype=freq_frac.dtype
+        )
+        k_indices = jnp.arange(order, dtype=freq_frac.dtype)
+        phases = jnp.exp(2j * jnp.pi * freq_frac[:, None] * k_indices[None, :])
+        mod = jnp.maximum(
+            jnp.abs(jnp.sum(m_vals[None, :] * phases, axis=-1)),
+            jnp.asarray(1e-6, dtype=freq_frac.dtype),
+        )
+        # An odd-order Euler sum vanishes at K/2 on an even grid: use the neighbouring value
+        # (the two neighbours are equal by symmetry; OpenMM averages them).
+        if K % 2 == 0 and freq_frac.shape[0] > K // 2:
+            mod = mod.at[K // 2].set(mod[K // 2 - 1])
+        return mod
     if order == 3:
         if deconv_mode == "euler":
             m_vals = _c2ospline3(jnp.asarray([0.5], dtype=freq_frac.dtype))[:, 0]

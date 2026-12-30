@@ -102,8 +102,8 @@ def lower_knob_surface(
     )
     is_lj_pme_out = eff_nb_method.strip().lower() in ("lj_pme", "ljpme")
     pme_order = getattr(nonbonded, "pme_order", 4)
-    if isinstance(pme_order, bool) or not isinstance(pme_order, int) or pme_order not in (3, 4):
-        raise ValueError(f"pme_order must be 3 or 4, got {pme_order!r}.")
+    if isinstance(pme_order, bool) or not isinstance(pme_order, int) or pme_order not in (3, 4, 5):
+        raise ValueError(f"pme_order must be 3, 4 or 5, got {pme_order!r}.")
 
     return {
         # ThermostatControls

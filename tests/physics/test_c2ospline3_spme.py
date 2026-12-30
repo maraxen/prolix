@@ -342,7 +342,7 @@ def test_order_validation_rejects_unsupported_orders() -> None:
     box = jnp.array([10.0, 10.0, 10.0], dtype=jnp.float32)
     theta = jnp.zeros((8, 8, 8), dtype=jnp.float32)
 
-    for bad_order in (2, 5):
+    for bad_order in (2, 6):
         with pytest.raises(NotImplementedError):
             _bspline_stencil(pos, q, mask, box, (8, 8, 8), order=bad_order)
         with pytest.raises(NotImplementedError):
@@ -543,7 +543,7 @@ def test_pme_order_config_and_knob_surface_wiring() -> None:
     assert cfg2.pme_order == 3
     assert ProlixOpenMMConfig().pme_order == 4
 
-    for bad in (2, 5, True):
+    for bad in (2, 6, True):
         with pytest.raises(ValueError):
             ProlixOpenMMConfig(pme_order=bad)  # type: ignore[arg-type]
 

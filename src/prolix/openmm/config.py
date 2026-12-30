@@ -285,9 +285,9 @@ class ProlixOpenMMConfig:
             raise ValueError(
                 f"pme_grid_spacing must be positive and finite, got {self.pme_grid_spacing} Å."
             )
-        if isinstance(self.pme_order, bool) or self.pme_order not in (3, 4):
+        if isinstance(self.pme_order, bool) or self.pme_order not in (3, 4, 5):
             raise ValueError(
-                f"pme_order must be 3 or 4, got {self.pme_order!r}."
+                f"pme_order must be 3, 4 or 5, got {self.pme_order!r}."
             )
         if (
             not isinstance(self.ewald_error_tolerance, (int, float))

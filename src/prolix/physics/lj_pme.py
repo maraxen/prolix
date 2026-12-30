@@ -36,6 +36,7 @@ from prolix.physics.pbc import box_volume, invert_box_lower_triangular
 from prolix.physics.pme import (
     DeconvMode,
     _bspline4,
+    _bspline5,
     _bspline_modulation,
     _is_ortho_box,
     _is_triclinic_box_array,
@@ -251,18 +252,6 @@ def resolve_ljpme_parameters(
         )
         return alpha_lj, dims
     return alpha_lj, default_dims
-
-
-def _bspline5(u: jnp.ndarray) -> jnp.ndarray:
-    """Evaluate 5th-order cardinal B-spline basis at fractional offsets ``u`` in ``[0, 1)``."""
-    m4 = _bspline4(u)
-    m4_0, m4_1, m4_2, m4_3 = m4[0], m4[1], m4[2], m4[3]
-    w0 = (1.0 - u) * m4_0 * 0.25
-    w1 = ((u + 3.0) * m4_0 + (2.0 - u) * m4_1) * 0.25
-    w2 = ((u + 2.0) * m4_1 + (3.0 - u) * m4_2) * 0.25
-    w3 = ((u + 1.0) * m4_2 + (4.0 - u) * m4_3) * 0.25
-    w4 = u * m4_3 * 0.25
-    return jnp.stack([w0, w1, w2, w3, w4])
 
 
 def _bspline_moduli_sq_1d(

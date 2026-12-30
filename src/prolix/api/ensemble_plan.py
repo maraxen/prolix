@@ -1452,6 +1452,24 @@ class EnsemblePlan(Generic[_TrajT_co]):
                     knobs[k] = v
         return knobs
 
+    def _require_pme_order_path(self, bundles: Sequence[Any], path: str) -> None:
+        """Raise when PME order 5 is requested on a runner that only computes the default order.
+
+        Only the Morton SoA runner passes ``pme_order`` to its PME kernels. The other runners build
+        their energy from ``bundle_md``, which has no order input, so they would run order 4.
+        """
+        nb = self.knob_surface.nonbonded if self.knob_surface is not None else None
+        if nb is None or getattr(nb, "pme_order", 4) != 5:
+            return
+        for b in bundles:
+            sp = getattr(b, "shape_spec", None)
+            if sp is not None and sp.has_pbc and not sp.has_implicit_solvent:
+                raise NotImplementedError(
+                    f"pme_order=5 is not supported by the {path} runner; it is supported by the "
+                    "Morton tile-pair SoA runner (GPU, nonbonded_engine='auto' or "
+                    "'morton_tile_pairs', use_neighbor_list=True)."
+                )
+
     def _current_v35_knobs(self) -> dict[str, Any]:
         active = getattr(self, "_active_v35_knobs", None)
         return dict(active) if active is not None else self._default_v35_knobs()
@@ -2068,8 +2086,8 @@ class EnsemblePlan(Generic[_TrajT_co]):
                 if ks_nb is not None
                 else getattr(bundles[0], "pme_order", getattr(bundles[0], "order", 4))
             )
-            if pme_order not in (3, 4):
-                raise ValueError(f"pme_order must be 3 or 4, got {pme_order!r}")
+            if pme_order not in (3, 4, 5):
+                raise ValueError(f"pme_order must be 3, 4 or 5, got {pme_order!r}")
             if is_prolate_pme:
                 G_init = jnp.broadcast_to(
                     jnp.asarray(
@@ -3637,6 +3655,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
         use_pallas: bool | None = None,
         use_pallas_pme: bool | None = None,
     ) -> list[Trajectory]:
+        self._require_pme_order_path(bundles, "ragged tile-pair")
         B = len(bundles)
         knobs = self._current_v35_knobs()
         prec = str(knobs.get("precision") or "").strip().lower()
@@ -5000,6 +5019,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
                 raise ValueError(
                     "nonbonded_engine='ragged_tile_pairs' cannot execute this stacked batch configuration."
                 )
+            self._require_pme_order_path(bundles, "stacked dispatch")
 
             can_cache_stacked = (
                 observables is None
@@ -6188,6 +6208,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
         host_box_vec: Any = None,
     ) -> Trajectory:
 
+        self._require_pme_order_path([bundle], "single-bundle trajectory")
         state, apply_fn, dt_s, kT_s = self._setup_integrator(
             bundle,
             dt,
@@ -6304,6 +6325,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
             raise ValueError(
                 "nonbonded_engine='ragged_tile_pairs' requires a multi-bundle batch runner."
             )
+        self._require_pme_order_path([bundle], "single-bundle inference")
 
         can_cache = (
             xtc_path is None
