@@ -56,6 +56,14 @@ group queries, softcore dU/dlambda, and by D-22 the custom_vjp gradient); they s
 host_only_checks. Main energy and force parity must be on the fast path, else it is unmeasured; a
 failure counts on either path.
 
+PME interpolation order (decision D-31, 2026-12-30), changed AFTER the first failing result: every
+ProlixContext in this harness now requests pme_order = 5, the order of the OpenMM reference; Prolix's
+default stays 4. The triclinic force error of run 1a977326 (9.87e-4 > 5e-4) was seen first, and run
+3dbf1a29 (branch diag/261228-triclinic-pme-order) attributed it to order 4 against order 5 on that
+frame and grid. No limit, check, regime or outcome condition changed. The request also applies to the
+contexts that are not compared with OpenMM (finite-difference, resume, control and fine-grid
+contexts).
+
 Checks labelled scope=blowup_only (finite state, finite NPT means) or scope=sanity_guard (NVT volume
 after resume) still gate but show little.
 

@@ -190,7 +190,10 @@ def integrator() -> mm.LangevinMiddleIntegrator:
 
 
 def make_context(system: mm.System, pos_nm: np.ndarray, **config: Any) -> Any:
-    cfg = ProlixOpenMMConfig(**{"precision": "mixed", "virtual_site_mode": "auto", **config})
+    # pme_order 5 is the order of the OpenMM reference (decision D-31); Prolix defaults to 4.
+    cfg = ProlixOpenMMConfig(
+        **{"precision": "mixed", "virtual_site_mode": "auto", "pme_order": 5, **config}
+    )
     ctx = ProlixContext(system, integrator(), config=cfg)
     ctx.setPositions(pos_nm * unit.nanometer)
     return ctx
