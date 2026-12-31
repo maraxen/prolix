@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import tempfile
 from typing import Any
 
 # Try importing py2Dmol
@@ -27,19 +29,14 @@ def view_structure(pdb_path: str, style: str = "cartoon") -> Any:
   """View a single structure using py2Dmol.
 
   Args:
-      pdb_path: Path to PDB file
-      style: Visualization style ('cartoon', 'stick', 'line', 'sphere')
+      pdb_path: Path to PDB file.
+      style: Retained for API compatibility; ignored by py2Dmol.
 
   """
   _require_py2dmol()
 
-  with open(pdb_path) as f:
-    pdb_data = f.read()
-
   view = py2Dmol.view()
-  view.addModel(pdb_data, "pdb")
-  view.setStyle({style: {"color": "spectrum"}})
-  view.zoomTo()
+  view.add_pdb(pdb_path)
   return view
 
 
@@ -49,10 +46,10 @@ def view_trajectory(
   """View trajectory using py2Dmol.
 
   Args:
-      trajectory: TrajectoryReader instance or path
-      pdb_path: Topology PDB file
-      stride: Frame stride
-      style: Visualization style ('cartoon', 'stick', 'line', 'sphere')
+      trajectory: TrajectoryReader instance or path.
+      pdb_path: Topology PDB file.
+      stride: Frame stride.
+      style: Retained for API compatibility; ignored by py2Dmol.
 
   """
   _require_py2dmol()
@@ -60,7 +57,6 @@ def view_trajectory(
   if isinstance(trajectory, str):
     trajectory = TrajectoryReader(trajectory)
 
-  # We need to construct a multi-model PDB or similar format.
   # Reading the PDB template
   with open(pdb_path) as f:
     pdb_lines = f.readlines()
@@ -83,7 +79,7 @@ def view_trajectory(
   out_lines = []
 
   for i in range(n_frames):
-    out_lines.append(f"MODEL     {i + 1}\n")
+    out_lines.append(f"MODEL     {i + 1:4d}\n")
     frame_pos = positions[i]
 
     for j, line in enumerate(atom_lines):
@@ -92,20 +88,29 @@ def view_trajectory(
       # Formatted %8.3f
       if j < len(frame_pos):
         x, y, z = frame_pos[j]
-        new_line = line[:30] + f"{x:8.3f}{y:8.3f}{z:8.3f}" + line[54:]
+        tail = line[54:]
+        if not tail.endswith("\n"):
+          tail += "\n"
+        new_line = line[:30] + f"{x:8.3f}{y:8.3f}{z:8.3f}" + tail
         out_lines.append(new_line)
       else:
-        out_lines.append(line)
+        out_lines.append(line if line.endswith("\n") else line + "\n")
 
     out_lines.append("ENDMDL\n")
 
   pdb_data = "".join(out_lines)
 
-  view = py2Dmol.view()
-  view.addModelsAsFrames(pdb_data, "pdb")
-  view.setStyle({style: {"color": "spectrum"}})
-  view.animate({"loop": "forward"})
-  view.zoomTo()
+  tmp_path: str | None = None
+  try:
+    with tempfile.NamedTemporaryFile(suffix=".pdb", mode="w", delete=False) as tmp:
+      tmp.write(pdb_data)
+      tmp_path = tmp.name
+
+    view = py2Dmol.view(autoplay=True)
+    view.add_pdb(tmp_path)
+  finally:
+    if tmp_path is not None and os.path.exists(tmp_path):
+      os.unlink(tmp_path)
 
   return view
 
