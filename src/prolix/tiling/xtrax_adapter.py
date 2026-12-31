@@ -77,14 +77,12 @@ def _strategy_to_batch_size(
         return 0
     if isinstance(strategy, ChunkedMap):
         return max(1, strategy.batch_size)
-    if isinstance(strategy, Bucket):
+    if isinstance(strategy, Bucket) or axis.heterogeneous:
         return max(1, decision.batch_size or axis.tile_granularity)
     if isinstance(strategy, Scan):
         return max(1, decision.batch_size or 1)
     if isinstance(strategy, DedupGather):
         return max(1, getattr(strategy, "k_bucket", None) or decision.batch_size or 1)
-    if axis.heterogeneous:
-        return max(1, decision.batch_size or axis.tile_granularity)
     return max(1, decision.batch_size)
 
 

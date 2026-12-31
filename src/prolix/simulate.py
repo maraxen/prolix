@@ -21,11 +21,17 @@ from prolix.compat import system_params_to_protein
 from prolix.constants import DEFAULT_MASS, masses_from_elements
 from prolix.physics import neighbor_list as nl
 from prolix.physics import pbc
+from prolix.physics import simulate as physics_simulate
+from prolix.physics import system as physics_system
 from prolix.physics.constraints import make_constraint
 from prolix.physics.electrostatic_methods import ElectrostaticMethod
 from prolix.physics.settle import langevin_with_constraints
+from prolix.physics.spec import PhysicsSpec
+from prolix.typing import SimulationState
 
 if TYPE_CHECKING:
+  from collections.abc import Sequence
+
   from proxide.core.atomic_system import (
     AtomicConstants,
     AtomicState,
@@ -34,22 +40,14 @@ if TYPE_CHECKING:
   )
   from proxide.core.containers import Protein
 
+  from prolix.typing import SystemParams
+
 ArrayRecordWriter: Any
 
 try:
   from array_record.python.array_record_module import ArrayRecordWriter
 except ImportError:
   ArrayRecordWriter = None
-
-
-from prolix.physics import simulate as physics_simulate
-from prolix.physics import system as physics_system
-from prolix.physics.spec import PhysicsSpec
-
-if TYPE_CHECKING:
-  from collections.abc import Sequence
-
-  from prolix.typing import SystemParams
 
 m.patch()
 
@@ -170,9 +168,6 @@ class SimulationSpec:
       else:
         msg = f"SimulationSpec.box must have shape (3,) or (3, 3), got {box_np.shape}"
         raise ValueError(msg)
-
-
-from prolix.typing import SimulationState
 
 
 class TrajectoryWriter:

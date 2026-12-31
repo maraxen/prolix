@@ -15,6 +15,7 @@ from proxide.physics.constants import BOLTZMANN_KCAL
 from prolix.compat import system_params_to_protein
 from prolix.physics import system
 from prolix.physics.constraints import project_momenta, project_positions
+from prolix.typing import NVTLangevinState
 
 if TYPE_CHECKING:
   from collections.abc import Callable
@@ -51,9 +52,6 @@ class SimulationSpec:
   def steps(self) -> int:
     """Total number of steps."""
     return int(self.total_time_ns * 1000.0 / self.dt)
-
-
-from prolix.typing import NVTLangevinState
 
 
 def rattle_langevin(
@@ -178,15 +176,22 @@ def run_minimization(
     max_force = jnp.max(jnp.linalg.norm(forces, axis=-1)) + 1e-8
     dt = jnp.minimum(max_displacement_per_step / max_force, dt_max)
 
-    r1 = r + 1.00 * dt * forces;  E1 = energy_fn(r1)
-    r2 = r + 0.50 * dt * forces;  E2 = energy_fn(r2)
-    r3 = r + 0.25 * dt * forces;  E3 = energy_fn(r3)
-    r4 = r + 0.10 * dt * forces;  E4 = energy_fn(r4)
+    r1 = r + 1.00 * dt * forces
+    E1 = energy_fn(r1)
+    r2 = r + 0.50 * dt * forces
+    E2 = energy_fn(r2)
+    r3 = r + 0.25 * dt * forces
+    E3 = energy_fn(r3)
+    r4 = r + 0.10 * dt * forces
+    E4 = energy_fn(r4)
 
     best_r, best_E = r4, E4
-    best_r = jnp.where(E3 < best_E, r3, best_r); best_E = jnp.where(E3 < best_E, E3, best_E)
-    best_r = jnp.where(E2 < best_E, r2, best_r); best_E = jnp.where(E2 < best_E, E2, best_E)
-    best_r = jnp.where(E1 < best_E, r1, best_r); best_E = jnp.where(E1 < best_E, E1, best_E)
+    best_r = jnp.where(E3 < best_E, r3, best_r)
+    best_E = jnp.where(E3 < best_E, E3, best_E)
+    best_r = jnp.where(E2 < best_E, r2, best_r)
+    best_E = jnp.where(E2 < best_E, E2, best_E)
+    best_r = jnp.where(E1 < best_E, r1, best_r)
+    best_E = jnp.where(E1 < best_E, E1, best_E)
 
     return jnp.where(best_E < E0, best_r, r), max_force
 

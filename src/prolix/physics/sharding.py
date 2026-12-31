@@ -8,14 +8,30 @@ from __future__ import annotations
 
 import dataclasses
 import math
+from functools import partial
 
+import jax
 import jax.numpy as jnp
 from jax_md import util
 
 Array = util.Array
+COULOMB_CONSTANT = 332.0637  # kcal*A/(mol*e^2), vacuum dielectric
 
 
-from prolix.typing import PaddedSystem
+@dataclasses.dataclass(frozen=True)
+class ShardedPaddedSystem:
+    """System arrays padded so N_atoms is divisible by num_devices."""
+
+    positions: Array
+    charges: Array
+    atom_mask: Array
+    n_real: int
+    n_padded: int
+    sigmas: Array | None = None
+    epsilons: Array | None = None
+    radii: Array | None = None
+    scaled_radii: Array | None = None
+    exclusion_mask: Array | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -50,7 +66,7 @@ def pad_system_for_pmap(
     radii: Array | None = None,
     scaled_radii: Array | None = None,
     exclusion_mask: Array | None = None,
-) -> PaddedSystem:
+) -> ShardedPaddedSystem:
     """Pad a system so N_atoms is divisible by num_devices.
 
     Ghost atoms are placed far away (9999 A) with zero charge and zero
@@ -83,7 +99,7 @@ def pad_system_for_pmap(
     pad_count = n_padded - n_real
 
     if pad_count == 0:
-        return PaddedSystem(
+        return ShardedPaddedSystem(
             positions=positions,
             charges=charges,
             atom_mask=atom_mask,
@@ -138,7 +154,7 @@ def pad_system_for_pmap(
             constant_values=False,
         )
 
-    return PaddedSystem(
+    return ShardedPaddedSystem(
         positions=padded_positions,
         charges=padded_charges,
         atom_mask=padded_mask,
@@ -233,13 +249,6 @@ def unshard_from_pmap(
     num_devices = arr.shape[0]
     shard_size = arr.shape[1]
     return arr.reshape(num_devices * shard_size, *arr.shape[2:])
-
-
-from functools import partial
-
-import jax
-
-COULOMB_CONSTANT = 332.0637  # kcal*A/(mol*e^2), vacuum dielectric
 
 
 def sharded_coulomb_energy(
