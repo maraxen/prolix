@@ -113,6 +113,31 @@ def compute_dihedral_angles(
     return jnp.where(is_deg, jnp.zeros_like(x), jnp.arctan2(safe_y, safe_x))
 
 
+def normalize_dihedral_params(dihedral_params: Array) -> Array:
+    """Normalize dihedral parameters to canonical rank-3 shape ``(N_dihedrals, N_terms, 3)``.
+
+    Promotes rank-2 ``(N_dihedrals, 3)`` arrays to ``(N_dihedrals, 1, 3)``.
+    Raises ``ValueError`` for any rank outside ``{2, 3}`` or trailing dimension ``!= 3``.
+    """
+    arr = jnp.asarray(dihedral_params)
+    if arr.ndim == 2:
+        if arr.shape[-1] != 3:
+            raise ValueError(
+                f"dihedral_params must have trailing dimension 3 ([n, phase, k]), got shape {arr.shape}"
+            )
+        return arr[:, jnp.newaxis, :]
+    if arr.ndim == 3:
+        if arr.shape[-1] != 3:
+            raise ValueError(
+                f"dihedral_params must have trailing dimension 3 ([n, phase, k]), got shape {arr.shape}"
+            )
+        return arr
+    raise ValueError(
+        "dihedral_params must be rank 2 (N_dihedrals, 3) or rank 3 "
+        f"(N_dihedrals, N_terms, 3), got shape {arr.shape}"
+    )
+
+
 def make_dihedral_energy_fn(
     displacement_fn: space.DisplacementFn,
     dihedral_indices: Array,
@@ -124,16 +149,19 @@ def make_dihedral_energy_fn(
         dihedral_indices: (N_dihedrals, 4) array of atom indices.
 
     Returns:
-        A function energy(R, dihedral_params) -> energy_scalar.
+        A function energy(R, dihedral_params) -> energy_scalar where
+        ``dihedral_params`` has canonical rank-3 shape ``(N_dihedrals, N_terms, 3)``
+        (rank-2 ``(N_dihedrals, 3)`` is promoted to ``(N_dihedrals, 1, 3)``).
     """
     def energy_fn(r: Array, dihedral_params: Array, **kwargs) -> Array:
         if dihedral_indices.shape[0] == 0:
             return jnp.asarray(0.0)
 
-        # components: periodicity (0), phase (1), k (2)
-        n = dihedral_params[:, :, 0]
-        phase = dihedral_params[:, :, 1]
-        k = dihedral_params[:, :, 2]
+        # Canonical rank-3 layout: (N_dihedrals, N_terms, 3) -> [periodicity, phase, k]
+        params = normalize_dihedral_params(dihedral_params)
+        n = params[:, :, 0]
+        phase = params[:, :, 1]
+        k = params[:, :, 2]
 
         phi = compute_dihedral_angles(r, dihedral_indices, displacement_fn)
         # phi is (N_dih,) -> broadcast to (N_dih, 1)

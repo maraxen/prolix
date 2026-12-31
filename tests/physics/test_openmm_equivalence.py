@@ -59,6 +59,7 @@ def extract_omm_params(omm_system):
             'dihedrals': [], 'dihedral_params': [], 'impropers': [], 'improper_params': [],
             'exclusion_mask_vdw': np.ones((n, n), dtype=np.float32),
             'exclusion_mask_elec': np.ones((n, n), dtype=np.float32)}
+    atom_excls: list[list[tuple[int, float, float]]] = [[] for _ in range(n)]
     
     for f in omm_system.getForces():
         if isinstance(f, openmm.NonbondedForce):
@@ -78,6 +79,8 @@ def extract_omm_params(omm_system):
                 sv = e_exc / e_full if e_full > 1e-10 else 0.0
                 data['exclusion_mask_vdw'][p1, p2] = data['exclusion_mask_vdw'][p2, p1] = sv
                 data['exclusion_mask_elec'][p1, p2] = data['exclusion_mask_elec'][p2, p1] = se
+                atom_excls[p1].append((p2, float(sv), float(se)))
+                atom_excls[p2].append((p1, float(sv), float(se)))
         elif isinstance(f, openmm.HarmonicBondForce):
             for i in range(f.getNumBonds()):
                 p1, p2, l, k = f.getBondParameters(i)
@@ -95,6 +98,18 @@ def extract_omm_params(omm_system):
                 data['dihedral_params'].append([float(per), phase.value_in_unit(unit.radian), k.value_in_unit(unit.kilocalorie_per_mole)])
     for k in ['bonds', 'bond_params', 'angles', 'angle_params', 'dihedrals', 'dihedral_params']:
         data[k] = np.array(data[k]) if len(data[k]) > 0 else np.zeros((0, 2 if 'bond' in k else (3 if 'angle' in k else 4)))
+    max_excl = max((len(e) for e in atom_excls), default=0)
+    excl_idx = np.full((n, max_excl), -1, dtype=np.int32)
+    excl_sv = np.ones((n, max_excl), dtype=np.float32)
+    excl_se = np.ones((n, max_excl), dtype=np.float32)
+    for i, entries in enumerate(atom_excls):
+        for slot, (j, sv, se) in enumerate(entries):
+            excl_idx[i, slot] = j
+            excl_sv[i, slot] = sv
+            excl_se[i, slot] = se
+    data['excl_indices'] = excl_idx
+    data['excl_scales_vdw'] = excl_sv
+    data['excl_scales_elec'] = excl_se
     return data
 
 @pytest.mark.slow
@@ -118,6 +133,9 @@ def test_openmm_energy_force_parity(openmm_1uao_system):
             'bonds': params['bonds'], 'bond_params': params['bond_params'],
             'angles': params['angles'], 'angle_params': params['angle_params'],
             'proper_dihedrals': params['dihedrals'], 'dihedral_params': params['dihedral_params'],
+            'excl_indices': jnp.array(params['excl_indices']),
+            'excl_scales_vdw': jnp.array(params['excl_scales_vdw']),
+            'excl_scales_elec': jnp.array(params['excl_scales_elec']),
             'exclusion_mask': params['exclusion_mask_vdw'],
         }, positions=jnp.array(pos_A), box_size=jnp.array(box_A), cutoff_distance=9.0)
     
