@@ -16,6 +16,7 @@ import jax.numpy as jnp
 from proxide.physics import constants
 from proxide.physics.constants import COULOMB_CONSTANT
 
+from prolix.physics.bonded import normalize_dihedral_params
 from prolix.physics.generalized_born import (
     compute_ace_nonpolar_energy,
     compute_born_radii,
@@ -489,13 +490,17 @@ def dihedral_forces_analytical(
     Args:
         positions: Atom positions (N, 3).
         dihedral_indices: Dihedral quadruplets (D, 4) — [i, j, k, l].
-        dihedral_params: Dihedral parameters (D, N_terms, 3) — [n, phase, k] per term.
+        dihedral_params: Dihedral parameters in canonical rank-3 shape
+            ``(D, N_terms, 3)`` — ``[n, phase, k]`` per term. Rank-2 ``(D, 3)``
+            inputs are promoted to ``(D, 1, 3)``.
         displacement_fn: PBC-aware displacement function from jax_md.space.
         dihedral_mask: Optional mask (D,) — 1.0 for real, 0.0 for padding.
 
     Returns:
         Force array (N, 3) in kcal/mol/Å.
     """
+    dihedral_params = normalize_dihedral_params(dihedral_params)
+
     if dihedral_mask is None:
         dihedral_mask = jnp.ones(dihedral_indices.shape[0])
 

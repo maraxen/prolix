@@ -593,6 +593,10 @@ def _pme_reciprocal_and_corrections(
     if sys.box_size is None:
         return e_elec, e_lj
 
+    pme_order = int(getattr(sys, "pme_order", 4))
+    if pme_order not in (3, 4):
+        raise ValueError(f"pme_order must be 3 or 4, got {pme_order!r}")
+
     try:
         box_np = np.asarray(sys.box_size, dtype=np.float64)
         diag_np = np.diag(box_np) if box_np.ndim == 2 else box_np
@@ -605,6 +609,7 @@ def _pme_reciprocal_and_corrections(
                 box_size=sys.box_size,
                 alpha=float(sys.pme_alpha),
                 grid_spacing=grid_spacing,
+                order=pme_order,
                 use_pallas_pme=eff_pallas_pme,
                 n_atoms=int(N),
             )
@@ -614,6 +619,7 @@ def _pme_reciprocal_and_corrections(
                 box_size=sys.box_size,
                 alpha=float(sys.pme_alpha),
                 grid_spacing=grid_spacing,
+                order=pme_order,
                 use_pallas_pme=False,
                 n_atoms=int(N),
             )
@@ -958,6 +964,9 @@ def single_padded_energy(
                 f_pme_val = pme_force_fn(r, sys.charges, sys.atom_mask)
                 f_total = f_total + f_pme_val
             elif sys.box_size is not None and sys.pme_alpha > 0.0 and is_pme:
+                pme_order = int(getattr(sys, "pme_order", 4))
+                if pme_order not in (3, 4):
+                    raise ValueError(f"pme_order must be 3 or 4, got {pme_order!r}")
                 try:
                     box_np = np.asarray(sys.box_size, dtype=np.float64)
                     diag_np = np.diag(box_np) if box_np.ndim == 2 else box_np
@@ -969,6 +978,7 @@ def single_padded_energy(
                         box_size=sys.box_size,
                         alpha=float(sys.pme_alpha),
                         grid_spacing=grid_spacing,
+                        order=pme_order,
                         use_pallas_pme=eff_pallas_pme,
                         n_atoms=int(N),
                         return_forces=True,

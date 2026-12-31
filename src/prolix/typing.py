@@ -75,6 +75,9 @@ BOND_IDX_K = 1
 ANGLE_IDX_THETA0 = 0
 ANGLE_IDX_K = 1
 
+# Dihedral Parameter Layout: canonical rank-3 (N_dihedrals, N_terms, 3)
+# Last-axis column indices for each Fourier term [periodicity, phase, k]
+# (rank-2 (N_dihedrals, 3) inputs are promoted to (N_dihedrals, 1, 3) at entry).
 DIHEDRAL_IDX_PERIODICITY = 0
 DIHEDRAL_IDX_PHASE = 1
 DIHEDRAL_IDX_K = 2

@@ -86,6 +86,24 @@ else:
       return False, False
 
 
+def _has_nonempty_bonds(bonds: Any) -> bool:
+  if bonds is None:
+    return False
+  shape = getattr(bonds, "shape", None)
+  if shape is not None:
+    return int(shape[0]) > 0 if len(shape) > 0 else False
+  return len(bonds) > 0
+
+
+def _validate_missing_exclusions(fn_name: str, bonds: Any, allow_no_exclusions: bool) -> None:
+  if _has_nonempty_bonds(bonds) and not allow_no_exclusions:
+    raise ValueError(
+      f"{fn_name}: system has non-empty bonds but neither excl_indices nor "
+      "exclusion_spec was provided. Pass exclusion_spec, set system.excl_indices, "
+      "or pass allow_no_exclusions=True to intentionally disable exclusions."
+    )
+
+
 @overload
 def make_energy_fn(
   displacement_fn: space.DisplacementFn,
@@ -96,6 +114,7 @@ def make_energy_fn(
   exclusion_spec: Any = None,
   use_pallas: bool | None = None,
   gb_use_neighbor_list: bool = False,
+  allow_no_exclusions: bool = False,
   **kwargs: Any,
 ) -> Callable[..., Any]: ...
 
@@ -110,6 +129,7 @@ def make_energy_fn(
   exclusion_spec: Any = None,
   use_pallas: bool | None = None,
   gb_use_neighbor_list: bool = False,
+  allow_no_exclusions: bool = False,
   **kwargs: Any,
 ) -> dict[str, Any]: ...
 
@@ -124,6 +144,7 @@ def make_energy_fn(
   exclusion_spec: Any = None,
   use_pallas: bool | None = None,
   gb_use_neighbor_list: bool = False,
+  allow_no_exclusions: bool = False,
   **kwargs: Any,
 ) -> Callable[..., Any] | dict[str, Any]: ...
 
@@ -137,6 +158,7 @@ def make_energy_fn(
   exclusion_spec: Any = None,
   use_pallas: bool | None = None,
   gb_use_neighbor_list: bool = False,
+  allow_no_exclusions: bool = False,
   **kwargs: Any,
 ) -> Callable[..., Any] | dict[str, Any]:
   """Standard factory for non-pure energy functions."""
@@ -358,6 +380,7 @@ def make_energy_fn(
       excl_sv = getattr(system, "excl_scales_vdw", None)
       excl_se = getattr(system, "excl_scales_elec", None)
       if excl_idx is None:
+          _validate_missing_exclusions("make_energy_fn", getattr(sys_obj, "bonds", None), allow_no_exclusions)
           excl_idx = jnp.zeros((n_atoms, 0), dtype=jnp.int32)
       if excl_sv is None:
           excl_sv = jnp.zeros_like(excl_idx, dtype=jnp.float32)
@@ -371,11 +394,15 @@ def make_energy_fn(
     box_arr = jnp.asarray(box)
     box_diag = jnp.diag(box_arr) if box_arr.ndim == 2 else box_arr
     pme_grid = kwargs.get("pme_grid_points", 64)
+    pme_order = int(kwargs.get("pme_order", getattr(sys_obj, "pme_order", 4)))
+    if pme_order not in (3, 4):
+      raise ValueError(f"pme_order must be 3 or 4, got {pme_order!r}")
     gs = kwargs.get("pme_grid_spacing") or float(jnp.mean(box_diag.astype(jnp.float64))) / float(max(int(pme_grid), 1))
     _spme = pme.make_spme_energy_fn(
         box_arr,
         alpha=float(pme_alpha),
         grid_spacing=gs,
+        order=pme_order,
         use_pallas_pme=kwargs.get("use_pallas_pme", use_pallas),
     )
 
@@ -581,6 +608,7 @@ def make_energy_fn_pure(
   gb_use_neighbor_list: bool = False,
   implicit_solvent: bool | None = None,
   exclusion_spec: Any = None,
+  allow_no_exclusions: bool = False,
   **kwargs
 ) -> tuple[DifferentiableParams, Callable]:
   """Exportable energy factory with memory-efficient kernels."""
@@ -678,6 +706,7 @@ def make_energy_fn_pure(
       excl_sv = getattr(physics_system, "excl_scales_vdw", None)
       excl_se = getattr(physics_system, "excl_scales_elec", None)
       if excl_idx is None:
+          _validate_missing_exclusions("make_energy_fn_pure", getattr(physics_system, "bonds", None), allow_no_exclusions)
           excl_idx = jnp.zeros((n_atoms, 0), dtype=jnp.int32)
       if excl_sv is None:
           excl_sv = jnp.zeros_like(excl_idx, dtype=jnp.float32)
