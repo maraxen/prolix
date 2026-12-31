@@ -1,142 +1,186 @@
+from __future__ import annotations
+
+import importlib.util
+import os
 import sys
 import types
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 
-# XA-CI: API drift / heavy compile — deselect from GitHub-faithful suite; tracked under XA-DRIFT.
-pytestmark = pytest.mark.slow
+from prolix.visualization import viewer as real_viewer
+
+_SAMPLE_PDB = """\
+ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00  0.00           N
+ATOM      2  CA  ALA A   1       1.458   0.000   0.000  1.00 50.00           C
+ATOM      3  C   ALA A   1       2.009   1.420   0.000  1.00  0.00           C
+ATOM      4  N   GLY A   2       3.310   1.520   0.000  1.00  0.00           N
+ATOM      5  CA  GLY A   2       3.960   2.820   0.000  1.00 60.00           C
+END
+"""
+
+_VIEWER_PATH = os.path.abspath(
+  os.path.join(os.path.dirname(__file__), "..", "src", "prolix", "visualization", "viewer.py")
+)
 
 
-# Helper to setup mocks before module import
+class _StrictPy2DmolView:
+  """Mock matching the real py2Dmol.view contract (no py3Dmol methods)."""
+
+  def __init__(self, *args, **kwargs):
+    if "height" in kwargs:
+      raise TypeError("view.__init__() got an unexpected keyword argument 'height'")
+    self.config = dict(kwargs)
+    self.objects: list[dict] = []
+    self.add_pdb_calls: list[tuple[tuple, dict]] = []
+    self.add_calls: list[tuple[tuple, dict]] = []
+
+  def add_pdb(self, filepath, *args, **kwargs):
+    self.add_pdb_calls.append(((filepath, *args), dict(kwargs)))
+    with open(filepath) as f:
+      content = f.read()
+    n_models = max(1, content.count("MODEL"))
+    self.objects.append({"name": kwargs.get("name", "0"), "frames": [{}] * n_models})
+
+  def add(self, *args, **kwargs):
+    self.add_calls.append((args, dict(kwargs)))
+
+  def new_obj(self, name=None):
+    self.objects.append({"name": name or str(len(self.objects)), "frames": []})
+
+  def clear(self):
+    self.objects = []
+
+  def show(self):
+    pass
+
+
 @pytest.fixture
-def mock_dependencies():
-  """Mock py2Dmol, jax, numpy, and logging to test viewer.py in isolation."""
-  # Mock py2Dmol
+def mock_viewer_module():
+  """Load prolix.visualization.viewer with a strict py2Dmol.view mock."""
   mock_py2dmol = types.ModuleType("py2Dmol")
-  mock_py2dmol.view = MagicMock()
+  mock_py2dmol.view = MagicMock(side_effect=_StrictPy2DmolView)
 
-  # Crucial assertion: view() should not accept width/height in its constructor (as per bug report)
-  # We will enforce this via side_effect
-  class StrictMockView:
-    def __init__(self, *args, **kwargs):
-      if "width" in kwargs or "height" in kwargs:
-        raise TypeError("view.__init__() got an unexpected keyword argument 'height'")
-
-    def addModel(self, *args):
-      pass
-
-    def setStyle(self, *args):
-      pass
-
-    def zoomTo(self):
-      pass
-
-    def addModelsAsFrames(self, *args):
-      pass
-
-    def animate(self, *args):
-      pass
-
-  mock_py2dmol.view.side_effect = StrictMockView
-
-  # Mock other deps
-  mock_numpy = types.ModuleType("numpy")
-  mock_jax = types.ModuleType("jax")
-  mock_traj_mod = types.ModuleType("proxide.visualization.trajectory")
+  mock_traj_mod = types.ModuleType("prolix.visualization.trajectory")
   mock_traj_mod.TrajectoryReader = MagicMock()
 
-  # Setup sys.modules
+  parent_pkg = types.ModuleType("prolix.visualization")
+  parent_pkg.__path__ = [os.path.dirname(_VIEWER_PATH)]
+  parent_pkg.trajectory = mock_traj_mod
+
   with patch.dict(
     sys.modules,
     {
       "py2Dmol": mock_py2dmol,
-      "numpy": mock_numpy,
-      "jax": mock_jax,
-      "proxide.visualization.trajectory": mock_traj_mod,
-      "proxide.visualization": types.ModuleType("proxide.visualization"),  # Ensure parent exists
+      "prolix.visualization": parent_pkg,
+      "prolix.visualization.trajectory": mock_traj_mod,
     },
   ):
-    # We need to make sure proxide.visualization.trajectory is importable as that
-    sys.modules["proxide.visualization"].trajectory = mock_traj_mod
-
-    # Now import/reload viewer
-    # If it was already imported, we need to reload it to use the new mocks?
-    # Since this runs in a new process usually for pytest, or we can use importlib
-
-    # We'll use import_module. If it's already there, we reload it.
-    # But since we patched sys.modules, normal import might find the real file but
-    # resolve dependencies from our patched sys.modules.
-
-    # Load the viewer module from source file to ensure we get the real code
-    # while dependencies are mocked in sys.modules
-    import importlib.util
-    import os
-
-    # Assume running from repo root
-    file_path = os.path.join(os.path.dirname(__file__), "..", "src", "proxide", "visualization", "viewer.py")
-    file_path = os.path.abspath(file_path)
-    spec = importlib.util.spec_from_file_location("proxide.visualization.viewer", file_path)
-    if spec is None:
-      raise ImportError(f"Could not find viewer.py at {file_path}")
-    viewer = importlib.util.module_from_spec(spec)
-
-    # Helper to allow relative imports within the loaded module if needed
-    # We mocked proxide.visualization in sys.modules, so it should be fine.
-    spec.loader.exec_module(viewer)
-
-    yield viewer
+    spec = importlib.util.spec_from_file_location("prolix.visualization.viewer", _VIEWER_PATH)
+    if spec is None or spec.loader is None:
+      raise ImportError(f"Could not find viewer.py at {_VIEWER_PATH}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    yield mod, mock_py2dmol
 
 
-def test_view_structure_no_args(mock_dependencies):
-  """Test that view_structure calls py2Dmol.view() without width/height."""
-  viewer = mock_dependencies
+def test_view_structure_uses_py2dmol_add_pdb(mock_viewer_module, tmp_path):
+  viewer, mock_py2dmol = mock_viewer_module
+  pdb_file = tmp_path / "sample.pdb"
+  pdb_file.write_text(_SAMPLE_PDB)
 
-  # Create dummy PDB
-  with patch("builtins.open", new_callable=MagicMock) as mock_open:
-    mock_open.return_value.__enter__.return_value.read.return_value = "ATOM..."
+  view = viewer.view_structure(str(pdb_file))
 
-    # Should not raise TypeError
-    view = viewer.view_structure("dummy.pdb")
-
-    # Verify py2Dmol.view was called
-    import py2Dmol
-
-    assert py2Dmol.view.called
+  assert mock_py2dmol.view.called
+  assert len(view.add_pdb_calls) == 1
+  assert view.add_pdb_calls[0][0][0] == str(pdb_file)
 
 
-def test_view_trajectory_no_args(mock_dependencies):
-  """Test that view_trajectory calls py2Dmol.view() without width/height."""
-  viewer = mock_dependencies
+def test_view_trajectory_uses_py2dmol_add_pdb(mock_viewer_module, tmp_path):
+  viewer, mock_py2dmol = mock_viewer_module
+  pdb_file = tmp_path / "sample.pdb"
+  pdb_file.write_text(_SAMPLE_PDB)
 
-  # Mock TrajectoryReader behavior
+  coords = np.zeros((4, 5, 3), dtype=np.float32)
+  coords[:, 1, 0] = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+  coords[:, 4, 0] = np.array([5.0, 6.0, 7.0, 8.0], dtype=np.float32)
+
   mock_reader = MagicMock()
-  # Mock return value of get_positions() to be a MagicMock (simulating numpy array)
-  mock_positions = MagicMock()
-  mock_positions.__getitem__.return_value = [[0, 0, 0]]  # One frame
-  mock_positions.shape = (10, 1, 3)  # (T, N, 3) - fake shape for validation
-  mock_reader.get_positions.return_value = mock_positions
+  mock_reader.get_positions.return_value = coords
 
-  # Also the sliced result needs to have shape? No, code uses positions.shape[1] from the sliced array if it slices first?
-  # Code: positions = trajectory.get_positions()[::stride]
-  # So __getitem__ returns the positions array.
-  # The result of slicing also needs .shape.
+  view = viewer.view_trajectory(mock_reader, str(pdb_file), stride=2)
 
-  sliced_positions = MagicMock()
-  sliced_positions.__iter__.return_value = [[[0, 0, 0]]]  # Iterating yields frames
-  sliced_positions.__getitem__.return_value = [[0, 0, 0]]  # Indexing yields frame
-  sliced_positions.shape = (1, 1, 3)  # 1 frame, 1 atom
-  sliced_positions.__len__.return_value = 1
+  assert mock_py2dmol.view.called
+  assert len(view.add_pdb_calls) == 1
+  assert view.config.get("autoplay") is True
+  # Stride 2 over 4 frames yields 2 frames in the multi-model PDB
+  assert len(view.objects) == 1
+  assert len(view.objects[0]["frames"]) == 2
+  # Temp PDB passed to add_pdb should be cleaned up afterwards
+  tmp_pdb_path = view.add_pdb_calls[0][0][0]
+  assert not os.path.exists(tmp_pdb_path)
 
-  mock_positions.__getitem__.return_value = sliced_positions
 
-  # Mock file read
-  with patch("builtins.open", new_callable=MagicMock) as mock_open:
-    mock_open.return_value.__enter__.return_value.readlines.return_value = ["ATOM  1..."]
+def test_require_py2dmol_raises_when_missing(monkeypatch):
+  monkeypatch.setattr(real_viewer, "py2Dmol", None)
+  with pytest.raises(ImportError, match="py2Dmol is required"):
+    real_viewer.view_structure("dummy.pdb")
+  with pytest.raises(ImportError, match="py2Dmol is required"):
+    real_viewer.view_trajectory(MagicMock(), "dummy.pdb")
 
-    # Should not raise TypeError
-    view = viewer.view_trajectory(mock_reader, "dummy.pdb")
 
-    import py2Dmol
+class TestRealPy2DmolViewer:
+  """Integration tests against the real installed py2Dmol package."""
 
-    assert py2Dmol.view.called
+  @pytest.fixture(autouse=True)
+  def _require_real_py2dmol(self):
+    self.py2Dmol = pytest.importorskip("py2Dmol", reason="py2Dmol not installed")
+
+  def test_py2dmol_has_no_py3dmol_methods(self):
+    v = self.py2Dmol.view()
+    assert not hasattr(v, "addModel")
+    assert not hasattr(v, "addModelsAsFrames")
+    assert not hasattr(v, "setStyle")
+    assert hasattr(v, "add_pdb")
+    assert hasattr(v, "add")
+
+  def test_view_structure_real_py2dmol(self, tmp_path):
+    pdb_file = tmp_path / "ala_gly.pdb"
+    pdb_file.write_text(_SAMPLE_PDB)
+
+    v = real_viewer.view_structure(str(pdb_file))
+
+    assert isinstance(v, self.py2Dmol.view)
+    assert len(v.objects) == 1
+    assert len(v.objects[0]["frames"]) == 1
+    # ALA CA and GLY CA -> 2 positions
+    assert len(v.objects[0]["frames"][0]["coords"]) == 2
+
+  def test_view_trajectory_real_py2dmol(self, tmp_path):
+    pdb_file = tmp_path / "ala_gly.pdb"
+    pdb_file.write_text(_SAMPLE_PDB)
+
+    base = np.array(
+      [
+        [0.0, 0.0, 0.0],
+        [1.458, 0.0, 0.0],
+        [2.009, 1.420, 0.0],
+        [3.310, 1.520, 0.0],
+        [3.960, 2.820, 0.0],
+      ],
+      dtype=np.float32,
+    )
+    traj_coords = np.stack([base + i for i in range(6)], axis=0)
+
+    mock_reader = MagicMock()
+    mock_reader.get_positions.return_value = traj_coords
+
+    v = real_viewer.view_trajectory(mock_reader, str(pdb_file), stride=2)
+
+    assert isinstance(v, self.py2Dmol.view)
+    assert v.config.get("autoplay") is True
+    assert len(v.objects) == 1
+    # 6 frames with stride=2 -> 3 frames
+    assert len(v.objects[0]["frames"]) == 3
+    assert len(v.objects[0]["frames"][0]["coords"]) == 2
