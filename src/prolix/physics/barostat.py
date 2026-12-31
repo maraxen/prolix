@@ -1,15 +1,196 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Callable, Sequence
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from prolix.physics import explicit_corrections, pbc
 from prolix.physics.step_base import Step
 from prolix.physics.units import AKMA_PRESSURE_PER_BAR, BAR_PER_AKMA_PRESSURE
-from prolix.typing import IntegratorParams, IntegratorState
+from prolix.typing import Array, IntegratorParams, IntegratorState
+
+
+def build_molecule_spanning_forest(
+    n_atoms: int,
+    bonds: np.ndarray | Sequence[tuple[int, int]] | None = None,
+    molecule_indices: np.ndarray | Sequence[int] | None = None,
+    *,
+    roots: Sequence[int] | None = None,
+    check_components: bool = True,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build a host-side BFS spanning forest for PBC-safe molecular unwrapping.
+
+    Runs strictly on the host (never inside ``jax.jit``) and returns
+    depth-ordered tree edges ``(parent_idx, child_idx)`` grouped by BFS level
+    via ``level_offsets``, along with connected-component IDs.
+
+    When ``check_components=True`` and ``molecule_indices`` is provided, raises
+    ``ValueError`` if bond-graph connected components disagree with
+    ``molecule_indices`` (either splitting a component across labels or merging
+    disconnected components under the same label).
+
+    Args:
+        n_atoms: Total number of atoms in the system.
+        bonds: Optional ``(M, 2)`` sequence/array of undirected bond edges.
+        molecule_indices: Optional ``(N,)`` integer molecule label per atom.
+        roots: Optional preferred BFS root atom indices (tried before remaining atoms).
+        check_components: Whether to verify component <-> ``molecule_indices`` bijection.
+
+    Returns:
+        ``(parent_idx, child_idx, level_offsets, component_ids)`` as ``int32`` NumPy arrays.
+        For unbonded systems (0 edges), returns empty ``parent_idx`` / ``child_idx``
+        and ``level_offsets = array([0], dtype=int32)``.
+    """
+    n = int(n_atoms)
+    if n < 0:
+        raise ValueError(f"n_atoms must be non-negative, got {n}")
+
+    adj: list[list[int]] = [[] for _ in range(n)]
+    if bonds is not None:
+        bonds_arr = np.asarray(bonds, dtype=np.int64)
+        if bonds_arr.size > 0:
+            if bonds_arr.ndim != 2 or bonds_arr.shape[1] != 2:
+                raise ValueError(f"bonds must have shape (M, 2), got {bonds_arr.shape}")
+            for u_raw, v_raw in bonds_arr:
+                u = int(u_raw)
+                v = int(v_raw)
+                if 0 <= u < n and 0 <= v < n and u != v:
+                    adj[u].append(v)
+                    adj[v].append(u)
+
+    visit_order: list[int] = []
+    if roots is not None:
+        seen_roots: set[int] = set()
+        for r in roots:
+            ri = int(r)
+            if 0 <= ri < n and ri not in seen_roots:
+                seen_roots.add(ri)
+                visit_order.append(ri)
+    visit_order.extend(range(n))
+
+    component_ids = np.full((n,), -1, dtype=np.int32)
+    edges_by_level: list[list[tuple[int, int]]] = []
+    comp_id = 0
+
+    for start in visit_order:
+        if component_ids[start] != -1:
+            continue
+        component_ids[start] = comp_id
+        queue: deque[tuple[int, int]] = deque([(start, 0)])
+        while queue:
+            curr, depth = queue.popleft()
+            for nbr in adj[curr]:
+                if component_ids[nbr] == -1:
+                    component_ids[nbr] = comp_id
+                    while len(edges_by_level) <= depth:
+                        edges_by_level.append([])
+                    edges_by_level[depth].append((curr, nbr))
+                    queue.append((nbr, depth + 1))
+        comp_id += 1
+
+    if check_components and molecule_indices is not None:
+        mol_arr = np.asarray(molecule_indices, dtype=np.int64).reshape(-1)
+        if mol_arr.shape[0] != n:
+            raise ValueError(
+                f"molecule_indices length ({mol_arr.shape[0]}) does not match n_atoms ({n})."
+            )
+        comp_to_mol: dict[int, int] = {}
+        mol_to_comp: dict[int, int] = {}
+        for atom_i in range(n):
+            c_id = int(component_ids[atom_i])
+            m_id = int(mol_arr[atom_i])
+            prev_m = comp_to_mol.get(c_id)
+            if prev_m is not None and prev_m != m_id:
+                raise ValueError(
+                    f"Connected bond-graph component {c_id} is split across "
+                    f"molecule_indices labels {prev_m} and {m_id} (atom {atom_i})."
+                )
+            prev_c = mol_to_comp.get(m_id)
+            if prev_c is not None and prev_c != c_id:
+                raise ValueError(
+                    f"molecule_indices label {m_id} spans multiple disconnected "
+                    f"bond-graph components ({prev_c} and {c_id}, atom {atom_i})."
+                )
+            comp_to_mol[c_id] = m_id
+            mol_to_comp[m_id] = c_id
+
+    parents: list[int] = []
+    children: list[int] = []
+    offsets: list[int] = [0]
+    for level_edges in edges_by_level:
+        for p_i, c_i in level_edges:
+            parents.append(p_i)
+            children.append(c_i)
+        offsets.append(len(parents))
+
+    parent_idx = np.asarray(parents, dtype=np.int32)
+    child_idx = np.asarray(children, dtype=np.int32)
+    level_offsets = np.asarray(offsets, dtype=np.int32)
+    return parent_idx, child_idx, level_offsets, component_ids
+
+
+def unwrap_positions_by_forest(
+    pos: Array,
+    box: Array | None,
+    parent_idx: Array,
+    child_idx: Array,
+    level_offsets: Array | None = None,
+    has_pbc: bool = True,
+) -> Array:
+    """Unwrap positions along a precomputed BFS spanning forest using ``jax.lax.fori_loop``.
+
+    Every edge ``(parent_idx[e], child_idx[e])`` is in BFS depth order so each
+    parent's unwrapped coordinate is finalized before any of its children are
+    displaced by minimum image. Uses a static-bound ``jax.lax.fori_loop`` so
+    it supports ``jax.jit``, ``jax.vmap``, reverse-mode ``jax.grad``, and
+    StableHLO export.
+
+    Args:
+        pos: Atomic coordinates of shape ``(N, 3)`` or ``(B, N, 3)``.
+        box: ``(3,)`` orthorhombic lengths or ``(3, 3)`` lower-triangular triclinic matrix.
+        parent_idx: ``(E,)`` int32 parent atom indices in BFS depth order.
+        child_idx: ``(E,)`` int32 child atom indices in BFS depth order.
+        level_offsets: Optional ``(D + 1,)`` int32 BFS level boundary offsets (accepted
+            for API symmetry with :func:`build_molecule_spanning_forest`).
+        has_pbc: If False or ``box is None``, returns ``pos`` unchanged.
+
+    Returns:
+        Unwrapped positions with the same shape and dtype as ``pos``.
+    """
+    del level_offsets  # BFS-ordered flat edges execute identically in one AD-safe fori_loop.
+    pos_arr = jnp.asarray(pos)
+    if box is None:
+        return pos_arr
+    box_arr = jnp.asarray(box, dtype=pos_arr.dtype)
+    p_idx = jnp.asarray(parent_idx, dtype=jnp.int32)
+    c_idx = jnp.asarray(child_idx, dtype=jnp.int32)
+    n_edges = int(p_idx.shape[0])
+    if n_edges == 0:
+        return pos_arr
+
+    def _run_unwrap(p_in: Array) -> Array:
+        def _edge_body(e_i: jax.Array, cur_pos: Array) -> Array:
+            parent = p_idx[e_i]
+            child = c_idx[e_i]
+            p_pos = cur_pos[..., parent, :]
+            c_pos = cur_pos[..., child, :]
+            dr = pbc.minimum_image_displacement(c_pos, p_pos, box_arr)
+            return cur_pos.at[..., child, :].set(p_pos + dr)
+
+        return jax.lax.fori_loop(0, n_edges, _edge_body, p_in)
+
+    if isinstance(has_pbc, (bool, np.bool_)):
+        return _run_unwrap(pos_arr) if bool(has_pbc) else pos_arr
+    return jax.lax.cond(
+        jnp.asarray(has_pbc, dtype=jnp.bool_),
+        _run_unwrap,
+        lambda p: p,
+        pos_arr,
+    )
 
 
 def _mask_converter(x: object) -> tuple[bool, ...] | None:
@@ -106,17 +287,32 @@ class MC_Barostat_Step(Step):
                 mask_bool = jnp.ones((n_atoms,), dtype=jnp.bool_)
             mask_col = mask_bool[:, None].astype(current_pos.dtype)
 
-            # Anchor atom index per molecule (smallest real atom index in each molecule)
-            atom_ids = jnp.where(mask_bool, jnp.arange(n_atoms, dtype=jnp.int32), n_atoms - 1)
-            anchor_per_mol = jax.ops.segment_min(
-                atom_ids, molecule_indices_flat, num_segments=num_segments
-            )
-            anchor_per_mol = jnp.clip(anchor_per_mol, 0, max(n_atoms - 1, 0))
-            anchor_pos = current_pos[anchor_per_mol[molecule_indices_flat]]
+            # Unwrap molecules: prefer precomputed BFS spanning forest (debt:4433),
+            # falling back to anchor-atom MIC only when forest arrays are absent.
+            if (
+                params.forest_parent_idx is not None
+                and params.forest_child_idx is not None
+            ):
+                unwrapped_pos = unwrap_positions_by_forest(
+                    current_pos,
+                    current_box,
+                    params.forest_parent_idx,
+                    params.forest_child_idx,
+                    params.forest_level_offsets,
+                    has_pbc=True,
+                )
+            else:
+                # Anchor atom index per molecule (smallest real atom index in each molecule)
+                atom_ids = jnp.where(mask_bool, jnp.arange(n_atoms, dtype=jnp.int32), n_atoms - 1)
+                anchor_per_mol = jax.ops.segment_min(
+                    atom_ids, molecule_indices_flat, num_segments=num_segments
+                )
+                anchor_per_mol = jnp.clip(anchor_per_mol, 0, max(n_atoms - 1, 0))
+                anchor_pos = current_pos[anchor_per_mol[molecule_indices_flat]]
 
-            # Unwrap each atom relative to its molecule's anchor atom via minimum image
-            rel_disp = pbc.minimum_image_displacement(current_pos, anchor_pos, current_box)
-            unwrapped_pos = anchor_pos + rel_disp
+                # Unwrap each atom relative to its molecule's anchor atom via minimum image
+                rel_disp = pbc.minimum_image_displacement(current_pos, anchor_pos, current_box)
+                unwrapped_pos = anchor_pos + rel_disp
 
             # Sum unwrapped positions and count real atoms for each molecule
             molecule_sums = jax.ops.segment_sum(

@@ -590,6 +590,9 @@ class IntegratorParams(eqx.Module):
     compressibility: float = 4.5e-5  # bar^-1 (isothermal compressibility of water)
     tau_barostat: float = 2000.0  # AKMA (~0.1 ps)
     virtual_site_params: Any = None
+    forest_parent_idx: Array | None = None
+    forest_child_idx: Array | None = None
+    forest_level_offsets: Array | None = None
 
 
 class IntegratorState(eqx.Module):
