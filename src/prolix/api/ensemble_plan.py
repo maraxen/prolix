@@ -86,6 +86,10 @@ from prolix.pallas_kernels import _infer_first_pure_water_block, pallas_bonded_a
 from prolix.physics import explicit_corrections
 from prolix.physics import neighbor_list as nl_mod
 from prolix.physics import pme_pallas as pme_pallas_mod
+from prolix.physics.barostat import (
+    build_molecule_spanning_forest,
+    unwrap_positions_by_forest,
+)
 from prolix.physics.kups_adapter import AKMA_TIME_UNIT_FS, gamma_ps_to_akma
 from prolix.physics.lj_pme import (
     _bspline5,
@@ -1088,6 +1092,109 @@ def _cached_host_prolate_p1_influence_function_np(
         return np.asarray(g)
 
 
+def _build_bundle_barostat_forest_and_n_mols(
+    bundles: Sequence[Any],
+    n_reals: Sequence[int],
+    n_atoms_pad: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build per-replica BFS spanning forests, anchor indices, and molecule counts.
+
+    Reuses :func:`prolix.physics.barostat.build_molecule_spanning_forest` host-side
+    so Morton NPT barostat moves unwrap molecules longer than ``L/2`` without
+    tearing covalent bonds across PBC, and counts molecules per replica rather than
+    reusing replica 0 only (debt:4433, debt:4434 #2).
+    """
+    batch_size = len(bundles)
+    forest_parents: list[np.ndarray] = []
+    forest_children: list[np.ndarray] = []
+    anchor_rows = np.zeros((batch_size, n_atoms_pad), dtype=np.int32)
+    n_mols_b = np.ones((batch_size,), dtype=np.float32)
+
+    for b_idx, bun in enumerate(bundles):
+        n_r = max(0, min(int(n_reals[b_idx]), n_atoms_pad))
+        edges: list[tuple[int, int]] = []
+
+        for idx_attr, mask_attr in (("bond_idx", "bond_mask"), ("constraint_pairs", "constraint_mask")):
+            pairs_raw = getattr(bun, idx_attr, None)
+            if pairs_raw is None:
+                continue
+            pairs_np = np.asarray(pairs_raw, dtype=np.int32)
+            if pairs_np.ndim != 2 or pairs_np.shape[1] != 2 or pairs_np.shape[0] == 0:
+                continue
+            mask_raw = getattr(bun, mask_attr, None)
+            if mask_raw is not None:
+                mask_np = np.asarray(mask_raw).reshape(-1) > 0
+                pairs_np = pairs_np[mask_np[: pairs_np.shape[0]]]
+            for u_raw, v_raw in pairs_np:
+                u, v = int(u_raw), int(v_raw)
+                if 0 <= u < n_r and 0 <= v < n_r and u != v:
+                    edges.append((u, v))
+
+        wi_raw = getattr(bun, "water_indices", None)
+        if wi_raw is not None:
+            wi_np = np.asarray(wi_raw, dtype=np.int32)
+            if wi_np.ndim == 2 and wi_np.shape[1] == 3 and wi_np.shape[0] > 0:
+                wm_raw = getattr(bun, "water_mask", None)
+                wm_np = (
+                    np.asarray(wm_raw).reshape(-1) > 0
+                    if wm_raw is not None
+                    else np.ones((wi_np.shape[0],), dtype=bool)
+                )
+                for w_k in range(wi_np.shape[0]):
+                    if not wm_np[w_k]:
+                        continue
+                    o_i, h1_i, h2_i = int(wi_np[w_k, 0]), int(wi_np[w_k, 1]), int(wi_np[w_k, 2])
+                    if 0 <= o_i < n_r and 0 <= h1_i < n_r and o_i != h1_i:
+                        edges.append((o_i, h1_i))
+                    if 0 <= o_i < n_r and 0 <= h2_i < n_r and o_i != h2_i:
+                        edges.append((o_i, h2_i))
+
+        edges_arr = (
+            np.asarray(edges, dtype=np.int32)
+            if edges
+            else np.zeros((0, 2), dtype=np.int32)
+        )
+        p_idx, c_idx, _offsets, comp_ids = build_molecule_spanning_forest(
+            n_r,
+            edges_arr,
+            molecule_indices=None,
+            check_components=False,
+        )
+        forest_parents.append(p_idx)
+        forest_children.append(c_idx)
+
+        anchor_np = np.arange(n_atoms_pad, dtype=np.int32)
+        mol_id_raw = getattr(bun, "molecule_id", None)
+        if mol_id_raw is not None and int(mol_id_raw.shape[0]) >= n_r:
+            mid_np = np.asarray(mol_id_raw[:n_r], dtype=np.int32)
+            first_atom_by_mol: dict[int, int] = {}
+            for ai in range(n_r):
+                m_val = int(mid_np[ai])
+                if m_val not in first_atom_by_mol:
+                    first_atom_by_mol[m_val] = ai
+                anchor_np[ai] = first_atom_by_mol[m_val]
+            n_mols_b[b_idx] = float(max(1, len(first_atom_by_mol)))
+        else:
+            first_atom_by_comp: dict[int, int] = {}
+            for ai in range(n_r):
+                c_val = int(comp_ids[ai])
+                if c_val not in first_atom_by_comp:
+                    first_atom_by_comp[c_val] = ai
+                anchor_np[ai] = first_atom_by_comp[c_val]
+            n_mols_b[b_idx] = float(max(1, len(first_atom_by_comp)))
+        anchor_rows[b_idx] = anchor_np
+
+    max_edges = max((int(p.shape[0]) for p in forest_parents), default=0)
+    parent_b = np.zeros((batch_size, max_edges), dtype=np.int32)
+    child_b = np.zeros((batch_size, max_edges), dtype=np.int32)
+    for b_idx in range(batch_size):
+        e_len = int(forest_parents[b_idx].shape[0])
+        if e_len > 0:
+            parent_b[b_idx, :e_len] = forest_parents[b_idx]
+            child_b[b_idx, :e_len] = forest_children[b_idx]
+    return parent_b, child_b, anchor_rows, n_mols_b
+
+
 def _compute_mc_barostat_dh(
     e_old: jax.Array,
     e_new: jax.Array,
@@ -1327,6 +1434,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
         self._explicit_lj_pme_alpha: float | None = None
         self._lj_pme_grid_dims: tuple[int, int, int] | None = None
         self._explicit_pme_grid_dims: tuple[int, int, int] | None = None
+        self._global_step: int = 0
 
     def _default_v35_knobs(self, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
         knobs: dict[str, Any] = {
@@ -2108,30 +2216,15 @@ class EnsemblePlan(Generic[_TrajT_co]):
         lam_flat = jnp.ones((1,), dtype=jnp.float32)
         in_b_pre = (True,) * (12 + (3 if has_cons else 0))
 
-        # Molecular anchor map for rigid-safe isotropic MC barostat (MK-74)
-        mol_id_0 = getattr(bundles[0], "molecule_id", None)
-        if mol_id_0 is not None and int(mol_id_0.shape[0]) >= N:
-            mid_np = np.asarray(mol_id_0[:N], dtype=np.int32)
-            first_atom_by_mol: dict[int, int] = {}
-            anchor_np = np.arange(N, dtype=np.int32)
-            for ai in range(n_act):
-                m_val = int(mid_np[ai])
-                if m_val not in first_atom_by_mol:
-                    first_atom_by_mol[m_val] = ai
-                anchor_np[ai] = first_atom_by_mol[m_val]
-            n_mols_baro = max(1, len(first_atom_by_mol))
-        else:
-            anchor_np = np.arange(N, dtype=np.int32)
-            if wi_b.shape[1] > 0:
-                w0_np = np.asarray(wi_b[0])
-                wm0_np = np.asarray(wm_b[0])
-                for wi_k in range(w0_np.shape[0]):
-                    if wm0_np[wi_k] > 0:
-                        o_i, h1_i, h2_i = int(w0_np[wi_k, 0]), int(w0_np[wi_k, 1]), int(w0_np[wi_k, 2])
-                        anchor_np[h1_i] = o_i
-                        anchor_np[h2_i] = o_i
-            n_mols_baro = max(1, len(set(anchor_np[:n_act].tolist())))
-        anchor_idx_j = jnp.asarray(anchor_np, dtype=jnp.int32)
+        # Bond-graph spanning-forest unwrap & per-replica molecule counts for isotropic MC barostat (debt:4433, debt:4434 #2)
+        forest_parent_np, forest_child_np, anchor_idx_np, n_mols_baro_np = (
+            _build_bundle_barostat_forest_and_n_mols(bundles, n_reals, N)
+        )
+        max_forest_edges = int(forest_parent_np.shape[1])
+        forest_parent_j = jnp.asarray(forest_parent_np, dtype=jnp.int32)
+        forest_child_j = jnp.asarray(forest_child_np, dtype=jnp.int32)
+        anchor_idx_b_j = jnp.asarray(anchor_idx_np, dtype=jnp.int32)
+        n_mols_baro_j = jnp.asarray(n_mols_baro_np, dtype=jnp.float32)
         box_flat_elems = 9 if is_triclinic else 3
 
         def _inv_for_n(inv_pad: Any) -> Any:
@@ -2356,7 +2449,10 @@ class EnsemblePlan(Generic[_TrajT_co]):
         def _jit_run(
             seeds_u32: Any, n_steps_i32: Any, dt_s_in: Any, kT_s_in: Any,
             tp_in: Any, fx0_in: Any, fy0_in: Any, fz0_in: Any, box_in: Any, G_in: Any, G6_in: Any,
+            global_step_start: Any = 0,
         ) -> tuple[Any, Any, Any]:
+            step_start_i32 = jnp.asarray(global_step_start, dtype=jnp.int32)
+            end_step_i32 = step_start_i32 + n_steps_i32
             dt_b = jnp.broadcast_to(jnp.asarray(dt_s_in, dtype=state_dtype), (B,))
             kT_b = jnp.broadcast_to(jnp.asarray(kT_s_in, dtype=state_dtype), (B,))
             keys_b = jax.vmap(jax.random.PRNGKey)(seeds_u32.astype(jnp.uint32))
@@ -2379,7 +2475,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
             )
 
             def _chunk_cond(oc: Any) -> Any:
-                return oc[0] < n_steps_i32
+                return oc[0] < end_step_i32
 
             def _chunk_body(oc: Any) -> Any:
                 step_i, px, py, pz, mx, my, mz, fx_m, fy_m, fz_m, tp_c, box_c, G_c, G6_c = oc
@@ -2525,7 +2621,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
                     )
 
                 fx_m, fy_m, fz_m, tp_c = jax.lax.cond(
-                    step_i > jnp.int32(0),
+                    step_i > step_start_i32,
                     _check_and_rebuild,
                     _keep_reb,
                     (px, py, pz, fx_m, fy_m, fz_m, tp_c, box_c),
@@ -2587,9 +2683,9 @@ class EnsemblePlan(Generic[_TrajT_co]):
                         jnp.int32(1),
                         jnp.int32(chunk_k_max),
                     )
-                    k_cur = jnp.minimum(k_safe, n_steps_i32 - step_i)
+                    k_cur = jnp.minimum(k_safe, end_step_i32 - step_i)
                 else:
-                    k_cur = jnp.minimum(jnp.int32(chunk_k), n_steps_i32 - step_i)
+                    k_cur = jnp.minimum(jnp.int32(chunk_k), end_step_i32 - step_i)
                 if press_atm is not None:
                     next_baro = ((step_i // jnp.int32(baro_int)) + jnp.int32(1)) * jnp.int32(baro_int)
                     k_cur = jnp.minimum(k_cur, next_baro - step_i)
@@ -2765,17 +2861,28 @@ class EnsemblePlan(Generic[_TrajT_co]):
                         dlnv = (u_pair[:, 0] - 0.5) * 0.004
                         dlnv_st = dlnv.astype(state_dtype)
                         mu = jnp.exp(dlnv_st / 3.0)
-                        anc = pos_cur[:, anchor_idx_j, :]
-                        intra = pos_cur - anc
+                        if max_forest_edges > 0:
+                            unwrapped_cur = jax.vmap(
+                                lambda p_one, b_one, par_one, chi_one: unwrap_positions_by_forest(
+                                    p_one, b_one, par_one, chi_one, has_pbc=True
+                                )
+                            )(pos_cur, bx_b, forest_parent_j, forest_child_j)
+                            anc = jnp.take_along_axis(unwrapped_cur, anchor_idx_b_j[:, :, None], axis=1)
+                            intra = unwrapped_cur - anc
+                        else:
+                            anc = jnp.take_along_axis(pos_cur, anchor_idx_b_j[:, :, None], axis=1)
+                            intra = pos_cur - anc
+                            if is_triclinic:
+                                intra = _seq_mic_triclinic_ep(intra, bx_b)
+                            else:
+                                intra = intra - bx_b[:, None, :] * jnp.round(intra / bx_b[:, None, :])
                         if is_triclinic:
                             bx_prop = bx_b * mu[:, None, None]
-                            intra = _seq_mic_triclinic_ep(intra, bx_b)
                             pos_wrapped = _wrap_triclinic_ep(anc * mu[:, None, None] + intra, bx_prop)
                             v_old = bx_b[:, 0, 0] * bx_b[:, 1, 1] * bx_b[:, 2, 2]
                             v_new = bx_prop[:, 0, 0] * bx_prop[:, 1, 1] * bx_prop[:, 2, 2]
                         else:
                             bx_prop = bx_b * mu[:, None]
-                            intra = intra - bx_b[:, None, :] * jnp.round(intra / bx_b[:, None, :])
                             pos_wrapped = jnp.mod(anc * mu[:, None, None] + intra, bx_prop[:, None, :])
                             v_old = jnp.prod(bx_b, axis=-1)
                             v_new = jnp.prod(bx_prop, axis=-1)
@@ -2833,7 +2940,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
                             c_tail_b=c_tail_j,
                             c_net_q_b=c_net_q_j,
                             p0_akma=p0_akma,
-                            n_mols=n_mols_baro,
+                            n_mols=n_mols_baro_j,
                             kT=kT_f,
                             dlnv=dlnv_st,
                         )
@@ -2867,7 +2974,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
 
             _, pxf, pyf, pzf, mxf, myf, mzf, _, _, _, _, boxf, _, _ = jax.lax.while_loop(
                 _chunk_cond, _chunk_body,
-                (jnp.int32(0), px0, py0, pz0, mx0, my0, mz0, fx0_in, fy0_in, fz0_in, tp_in, box_in, G_in, G6_in),
+                (step_start_i32, px0, py0, pz0, mx0, my0, mz0, fx0_in, fy0_in, fz0_in, tp_in, box_in, G_in, G6_in),
             )
             pos_out = jnp.stack([pxf.reshape(B, N), pyf.reshape(B, N), pzf.reshape(B, N)], axis=-1)
             mom_out = jnp.stack([mxf.reshape(B, N), myf.reshape(B, N), mzf.reshape(B, N)], axis=-1)
@@ -2906,6 +3013,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
             "is_triclinic": is_triclinic,
             "electrostatic_splitting": electrostatic_splitting,
             "water_settle_params": (w_roh, w_rhh, w_mo, w_mh),
+            "n_mols_baro_b": n_mols_baro_np,
         }
 
     def _run_morton_soa_batch(
@@ -3007,6 +3115,7 @@ class EnsemblePlan(Generic[_TrajT_co]):
         seeds_u32 = jnp.arange(B, dtype=jnp.uint32) + jnp.asarray(seed, dtype=jnp.uint32)
         n_steps_i32 = jnp.asarray(n_steps, dtype=jnp.int32)
 
+        global_step_start = jnp.asarray(int(getattr(self, "_global_step", 0)), dtype=jnp.int32)
         pos_out, mom_out, _box_out = entry["jit_run"](
             seeds_u32,
             n_steps_i32,
@@ -3019,7 +3128,10 @@ class EnsemblePlan(Generic[_TrajT_co]):
             entry["box_init_b"],
             entry["G_init"],
             entry["G6_init"],
+            global_step_start,
         )
+        if not isinstance(n_steps, jax.core.Tracer):
+            self._global_step = int(getattr(self, "_global_step", 0)) + int(n_steps)
         if B == 1 and can_cache:
             if len(_JITTED_WHILE_CACHE) >= 128:
                 _JITTED_WHILE_CACHE.pop(next(iter(_JITTED_WHILE_CACHE)))
