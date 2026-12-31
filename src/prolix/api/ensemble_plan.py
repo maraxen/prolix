@@ -76,6 +76,7 @@ from prolix.constants import COULOMB_CONSTANT
 from prolix.export import in_export_context
 from prolix.ffi.spme import can_use_ffi_spme, ffi_spme_fused_f32, require_ffi_spme
 from prolix.knob_surface import (
+    BarostatControls,
     KnobSurface,
     NonbondedControls,
     PallasControls,
@@ -1353,7 +1354,127 @@ class EnsemblePlan(Generic[_TrajT_co]):
         active = getattr(self, "_active_v35_knobs", None)
         return dict(active) if active is not None else self._default_v35_knobs()
 
-    def _can_use_morton_soa_runner(  # noqa: PLR0911
+    def _morton_soa_ineligibility_reason(  # noqa: PLR0911
+        self,
+        bundles: Sequence[Any],
+        *,
+        use_neighbor_list: bool,
+        use_flash_forces: bool,
+        xtc_path: Any = None,
+        initial_neighbor: Any = None,
+        use_pallas: bool | None = None,
+        use_pallas_pme: bool | None = None,
+    ) -> str | None:
+        if not bundles:
+            return "no bundles provided"
+        if use_flash_forces:
+            return "use_flash_forces=True (flash forces do not support Morton SoA)"
+        if xtc_path is not None:
+            return "xtc_path is set (XTC streaming does not support Morton SoA)"
+        if initial_neighbor is not None:
+            return "initial_neighbor is set (custom neighbor list bypasses Morton SoA)"
+        if in_export_context():
+            return "export_context() is active"
+        knobs = self._current_v35_knobs()
+        prec = str(knobs.get("precision") or "").strip().lower()
+        eff_prec = prec if prec else (
+            "mixed" if bundles[0].positions.dtype == jnp.float64 else "single"
+        )
+        validate_precision_accumulator_mode(
+            eff_prec, _resolve_eff_accumulator_mode(knobs)
+        )
+        if prec == "double":
+            return "precision='double' is not supported by Morton SoA"
+        engine = str(knobs.get("nonbonded_engine", "auto")).strip().lower()
+        backend_val = str(knobs.get("backend", "auto")).strip().lower()
+        if backend_val == "jax":
+            return "backend='jax' disables Morton SoA"
+        if engine not in ("auto", "morton_tile_pairs"):
+            return f"nonbonded_engine={engine!r} is not supported by Morton SoA"
+        if use_pallas is False or use_pallas_pme is False:
+            return "use_pallas=False or use_pallas_pme=False disables Morton SoA"
+        env_up = os.environ.get("PROLIX_USE_PALLAS", "").strip().lower()
+        if env_up in ("0", "false", "no"):
+            return f"PROLIX_USE_PALLAS={env_up!r} disables Morton SoA"
+        if os.environ.get("PROLIX_PME_EVERY", "").strip() not in ("", "1"):
+            return "PROLIX_PME_EVERY != 1 disables Morton SoA"
+        if engine == "auto":
+            if not use_neighbor_list:
+                return "use_neighbor_list=False disables Morton SoA under nonbonded_engine='auto'"
+            if jax.default_backend() == "cpu":
+                return "CPU backend is not supported by Morton SoA under nonbonded_engine='auto'"
+            if self.knob_surface is not None and self.knob_surface.nonbonded is not None:
+                raw_comb = getattr(self.knob_surface.nonbonded, "lj_combining_rule", None)
+                comb_m = (
+                    str(raw_comb if raw_comb is not None else "lorentz_berthelot")
+                    .strip()
+                    .lower()
+                    .replace("-", "_")
+                )
+                if comb_m not in ("lorentz_berthelot", "geometric"):
+                    return f"lj_combining_rule={comb_m!r} is not supported by Morton SoA"
+            cur_pme_pallas = sys.modules.get("prolix.physics.pme_pallas", pme_pallas_mod)
+            if (
+                nl_mod.make_neighbor_list_fn is not _ORIG_MAKE_NL_FN
+                or _bundle_md_mod.single_padded_energy is not _ORIG_BMD_SINGLE_ENERGY
+                or _bundle_md_mod.pallas_bonded_all_fused is not _ORIG_BMD_BONDED_FUSED
+                or getattr(cur_pme_pallas._spread_charges_pallas_single, "__name__", "") != "_spread_charges_pallas_single"
+                or getattr(cur_pme_pallas._gather_pallas_single, "__name__", "") != "_gather_pallas_single"
+            ):
+                return "monkeypatched nonbonded/bonded/PME kernel disables Morton SoA"
+        n_reals: list[int] = []
+        norm_boxes: list[np.ndarray] = []
+        for b in bundles:
+            sp = getattr(b, "shape_spec", None)
+            if sp is None or not sp.has_pbc:
+                return "bundle lacks periodic boundary conditions (has_pbc=False)"
+            if sp.has_implicit_solvent:
+                return "implicit-solvent bundles are not supported by Morton SoA"
+            if getattr(sp, "has_real_cosolvents", False):
+                return "cosolvent bundles are not supported by Morton SoA"
+            if (
+                isinstance(b.positions, jax.core.Tracer)
+                or isinstance(b.charges, jax.core.Tracer)
+                or getattr(b, "box", None) is None
+                or isinstance(b.box, jax.core.Tracer)
+                or getattr(b, "excl_dense_indices", None) is None
+            ):
+                return "traced positions/charges/box or missing box/excl_dense_indices"
+            bx_np = np.asarray(b.box, dtype=np.float64)
+            if bx_np.ndim == 2:
+                if bx_np.shape != (3, 3) or np.any(np.diag(bx_np) <= 0.0):
+                    return "invalid 3x3 periodic box matrix"
+                upper_max = max(abs(float(bx_np[0, 1])), abs(float(bx_np[0, 2])), abs(float(bx_np[1, 2])))
+                if upper_max > 1e-5:
+                    return "upper-triangular box tilt is not supported by Morton SoA"
+                bx_can, _ = _canonical_box_mat_np(bx_np)
+                if np.any(np.diag(bx_can) <= 0.0):
+                    return "invalid canonicalized periodic box matrix"
+                norm_boxes.append(bx_can)
+            elif bx_np.ndim == 1 and bx_np.shape[0] == 3 and np.all(bx_np > 0.0):
+                norm_boxes.append(np.diag(bx_np))
+            else:
+                return "invalid periodic box shape or non-positive lengths"
+            n_reals.append(int(np.asarray(b.n_atoms)))
+        if len(bundles) > 1:
+            if min(n_reals) * 1.5 < max(n_reals):
+                return (
+                    f"ragged atom counts ({min(n_reals)}..{max(n_reals)}) "
+                    "exceed 1.5x ratio for Morton SoA"
+                )
+            if min(n_reals) != max(n_reals) and str(knobs.get("pme_tier_mode", "auto")).lower() != "auto":
+                return "non-uniform atom counts require pme_tier_mode='auto' for Morton SoA"
+            ei0 = bundles[0].excl_dense_indices
+            ei0_np = np.asarray(ei0)
+            bx0_can = norm_boxes[0]
+            for idx_b, b in enumerate(bundles[1:], start=1):
+                if b.excl_dense_indices is not ei0 and not np.array_equal(np.asarray(b.excl_dense_indices), ei0_np):
+                    return "bundles have different excl_dense_indices topologies"
+                if not np.allclose(norm_boxes[idx_b], bx0_can, atol=1e-5):
+                    return "bundles have non-identical periodic boxes"
+        return None
+
+    def _can_use_morton_soa_runner(
         self,
         bundles: Sequence[Any],
         *,
@@ -1364,101 +1485,18 @@ class EnsemblePlan(Generic[_TrajT_co]):
         use_pallas: bool | None = None,
         use_pallas_pme: bool | None = None,
     ) -> bool:
-        if not bundles or use_flash_forces or xtc_path is not None or initial_neighbor is not None:
-            return False
-        if in_export_context():
-            return False
-        knobs = self._current_v35_knobs()
-        prec = str(knobs.get("precision") or "").strip().lower()
-        eff_prec = prec if prec else (
-            "mixed" if bundles[0].positions.dtype == jnp.float64 else "single"
+        return (
+            self._morton_soa_ineligibility_reason(
+                bundles,
+                use_neighbor_list=use_neighbor_list,
+                use_flash_forces=use_flash_forces,
+                xtc_path=xtc_path,
+                initial_neighbor=initial_neighbor,
+                use_pallas=use_pallas,
+                use_pallas_pme=use_pallas_pme,
+            )
+            is None
         )
-        validate_precision_accumulator_mode(
-            eff_prec, _resolve_eff_accumulator_mode(knobs)
-        )
-        if prec == "double":
-            return False
-        engine = str(knobs.get("nonbonded_engine", "auto")).strip().lower()
-        backend_val = str(knobs.get("backend", "auto")).strip().lower()
-        if backend_val == "jax":
-            return False
-        if engine not in ("auto", "morton_tile_pairs"):
-            return False
-        if use_pallas is False or use_pallas_pme is False:
-            return False
-        env_up = os.environ.get("PROLIX_USE_PALLAS", "").strip().lower()
-        if env_up in ("0", "false", "no"):
-            return False
-        if os.environ.get("PROLIX_PME_EVERY", "").strip() not in ("", "1"):
-            return False
-        if engine == "auto":
-            if not use_neighbor_list or jax.default_backend() == "cpu":
-                return False
-            if self.knob_surface is not None and self.knob_surface.nonbonded is not None:
-                raw_comb = getattr(self.knob_surface.nonbonded, "lj_combining_rule", None)
-                comb_m = (
-                    str(raw_comb if raw_comb is not None else "lorentz_berthelot")
-                    .strip()
-                    .lower()
-                    .replace("-", "_")
-                )
-                if comb_m not in ("lorentz_berthelot", "geometric"):
-                    return False
-            cur_pme_pallas = sys.modules.get("prolix.physics.pme_pallas", pme_pallas_mod)
-            if (
-                nl_mod.make_neighbor_list_fn is not _ORIG_MAKE_NL_FN
-                or _bundle_md_mod.single_padded_energy is not _ORIG_BMD_SINGLE_ENERGY
-                or _bundle_md_mod.pallas_bonded_all_fused is not _ORIG_BMD_BONDED_FUSED
-                or getattr(cur_pme_pallas._spread_charges_pallas_single, "__name__", "") != "_spread_charges_pallas_single"
-                or getattr(cur_pme_pallas._gather_pallas_single, "__name__", "") != "_gather_pallas_single"
-            ):
-                return False
-        n_reals: list[int] = []
-        norm_boxes: list[np.ndarray] = []
-        for b in bundles:
-            sp = getattr(b, "shape_spec", None)
-            if sp is None or not sp.has_pbc or sp.has_implicit_solvent:
-                return False
-            if getattr(sp, "has_real_cosolvents", False):
-                return False
-            if (
-                isinstance(b.positions, jax.core.Tracer)
-                or isinstance(b.charges, jax.core.Tracer)
-                or getattr(b, "box", None) is None
-                or isinstance(b.box, jax.core.Tracer)
-                or getattr(b, "excl_dense_indices", None) is None
-            ):
-                return False
-            bx_np = np.asarray(b.box, dtype=np.float64)
-            if bx_np.ndim == 2:
-                if bx_np.shape != (3, 3) or np.any(np.diag(bx_np) <= 0.0):
-                    return False
-                upper_max = max(abs(float(bx_np[0, 1])), abs(float(bx_np[0, 2])), abs(float(bx_np[1, 2])))
-                if upper_max > 1e-5:
-                    return False
-                bx_can, _ = _canonical_box_mat_np(bx_np)
-                if np.any(np.diag(bx_can) <= 0.0):
-                    return False
-                norm_boxes.append(bx_can)
-            elif bx_np.ndim == 1 and bx_np.shape[0] == 3 and np.all(bx_np > 0.0):
-                norm_boxes.append(np.diag(bx_np))
-            else:
-                return False
-            n_reals.append(int(np.asarray(b.n_atoms)))
-        if len(bundles) > 1:
-            if min(n_reals) * 1.5 < max(n_reals):
-                return False
-            if min(n_reals) != max(n_reals) and str(knobs.get("pme_tier_mode", "auto")).lower() != "auto":
-                return False
-            ei0 = bundles[0].excl_dense_indices
-            ei0_np = np.asarray(ei0)
-            bx0_can = norm_boxes[0]
-            for idx_b, b in enumerate(bundles[1:], start=1):
-                if b.excl_dense_indices is not ei0 and not np.array_equal(np.asarray(b.excl_dense_indices), ei0_np):
-                    return False
-                if not np.allclose(norm_boxes[idx_b], bx0_can, atol=1e-5):
-                    return False
-        return True
 
     def _can_use_ragged_mk68_runner(  # noqa: PLR0911
         self,
@@ -3786,13 +3824,15 @@ class EnsemblePlan(Generic[_TrajT_co]):
             )
 
         converted_by_id: dict[int, Any] = {}
+        converted_list: list[Any] = []
         first_conv: Any = None
         bundles: list[Any] = []
         for idx, sys_obj in enumerate(systems):
             pos_raw = positions_list[idx] if positions_list is not None else None
             sys_key = id(sys_obj) if not isinstance(sys_obj, str) else None
             if sys_key is not None and sys_key in converted_by_id:
-                base_bundle = converted_by_id[sys_key]
+                conv = converted_by_id[sys_key]
+                base_bundle = conv.bundle
                 if pos_raw is not None:
                     pos_akma = np.asarray(_to_akma(pos_raw, "length"), dtype=np.float64)
                     n_real = int(pos_akma.shape[0])
@@ -3809,8 +3849,70 @@ class EnsemblePlan(Generic[_TrajT_co]):
                 if first_conv is None:
                     first_conv = conv
                 if sys_key is not None:
-                    converted_by_id[sys_key] = conv.bundle
+                    converted_by_id[sys_key] = conv
                 bundles.append(conv.bundle)
+            converted_list.append(conv)
+
+        # Propagate isotropic MonteCarloBarostat from OpenMM Systems (debt-4365).
+        derived_pressure_atm: float | None = None
+        derived_baro_interval: int | None = None
+        baro_list = [getattr(c, "barostat", None) for c in converted_list]
+        if any(b is not None for b in baro_list):
+            if not all(b is not None for b in baro_list):
+                raise ValueError(
+                    "from_openmm_systems received mixed barostat settings: "
+                    "some OpenMM Systems have a barostat and others do not."
+                )
+            baro_dicts = [cast("dict[str, Any]", b) for b in baro_list]
+            bad_types = sorted(
+                {str(bd.get("type")) for bd in baro_dicts if bd.get("type") != "MonteCarloBarostat"}
+            )
+            if bad_types:
+                raise ValueError(
+                    f"from_openmm_systems only supports isotropic MonteCarloBarostat, got {bad_types}."
+                )
+            p_bars = [float(bd["pressure_bar"]) for bd in baro_dicts]
+            if not np.allclose(p_bars, p_bars[0], rtol=1e-6, atol=1e-8):
+                raise ValueError(
+                    "from_openmm_systems requires identical MonteCarloBarostat pressures "
+                    f"across all Systems, got {p_bars} bar."
+                )
+            freq_override = (
+                getattr(config, "barostat_frequency_override", None)
+                if config is not None
+                else None
+            )
+            freqs = [
+                int(freq_override) if freq_override is not None else int(bd["frequency"])
+                for bd in baro_dicts
+            ]
+            if len(set(freqs)) != 1:
+                raise ValueError(
+                    "from_openmm_systems requires identical MonteCarloBarostat frequencies "
+                    f"across all Systems, got {freqs}."
+                )
+            if freqs[0] > 0:
+                derived_pressure_atm = float(p_bars[0]) / 1.01325
+                derived_baro_interval = int(freqs[0])
+
+        eff_pressure_atm = (
+            float(pressure_atm)
+            if pressure_atm is not None
+            else (
+                knob_surface.barostat.pressure_atm
+                if knob_surface is not None and knob_surface.barostat.pressure_atm is not None
+                else derived_pressure_atm
+            )
+        )
+        eff_baro_interval = (
+            int(barostat_interval)
+            if barostat_interval is not None
+            else (
+                knob_surface.barostat.barostat_interval
+                if knob_surface is not None
+                else derived_baro_interval
+            )
+        )
 
         if align_buckets and len(bundles) > 1:
             specs = [b.shape_spec for b in bundles]
@@ -3853,6 +3955,12 @@ class EnsemblePlan(Generic[_TrajT_co]):
                 thermostat=ThermostatControls(
                     cmm_frequency=(
                         int(cmm_frequency) if cmm_frequency is not None else eff_cmm_omm
+                    ),
+                ),
+                barostat=BarostatControls(
+                    pressure_atm=eff_pressure_atm,
+                    barostat_interval=(
+                        int(eff_baro_interval) if eff_baro_interval is not None else 25
                     ),
                 ),
                 nonbonded=NonbondedControls(
@@ -3955,8 +4063,8 @@ class EnsemblePlan(Generic[_TrajT_co]):
             deterministic_forces=deterministic_forces,
             gb_use_neighbor_list=gb_use_neighbor_list,
             pme_tier_mode=pme_tier_mode,
-            pressure_atm=pressure_atm,
-            barostat_interval=barostat_interval,
+            pressure_atm=eff_pressure_atm,
+            barostat_interval=eff_baro_interval,
             knob_surface=eff_ks,
         )
         if first_conv is not None:
@@ -4286,6 +4394,32 @@ class EnsemblePlan(Generic[_TrajT_co]):
                 "use_neighbor_list=True -- single_padded_force (debt 761's "
                 "FlashMD path) has no neighbor-list branch yet."
             )
+
+        if active_knobs.get("pressure_atm") is not None:
+            if run_mode != "inference":
+                raise ValueError(
+                    f"pressure_atm={active_knobs['pressure_atm']!r} is not supported with "
+                    f"run_mode={run_mode!r}; the barostat is only applied in the Morton SoA "
+                    "runner (run_mode='inference')."
+                )
+            prev_knobs_chk = getattr(self, "_active_v35_knobs", None)
+            self._active_v35_knobs = active_knobs
+            try:
+                baro_reason = self._morton_soa_ineligibility_reason(
+                    self.bundles,
+                    use_neighbor_list=use_neighbor_list,
+                    use_flash_forces=use_flash_forces,
+                    xtc_path=xtc_path,
+                    use_pallas=eff_use_pallas,
+                    use_pallas_pme=eff_use_pallas_pme,
+                )
+            finally:
+                self._active_v35_knobs = prev_knobs_chk
+            if baro_reason is not None:
+                raise ValueError(
+                    f"pressure_atm={active_knobs['pressure_atm']!r} cannot be applied because "
+                    f"no barostat runs on this path: {baro_reason}"
+                )
 
         prev_knobs = getattr(self, "_active_v35_knobs", None)
         self._active_v35_knobs = active_knobs
