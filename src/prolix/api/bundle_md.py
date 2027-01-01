@@ -503,7 +503,9 @@ def _host_float(x: object, default: float) -> float:
 _DEFAULT_PBC_BOX_SIZE = (30.0, 30.0, 30.0)
 
 
-def _host_box_size(bundle: MolecularBundle, default: tuple[float, float, float]) -> np.ndarray:
+def _host_box_size(
+    bundle: MolecularBundle, default: tuple[float, float, float]
+) -> tuple[float, float, float] | tuple[tuple[float, float, float], ...]:
     """Concrete (3,) box size for PhysicsSystem's static box_size field.
 
     ``MolecularBundle.box`` is deliberately a DYNAMIC field (see
@@ -543,38 +545,28 @@ def _host_box_size(bundle: MolecularBundle, default: tuple[float, float, float])
     if getattr(bundle.shape_spec, "is_triclinic", False):
         try:
             box_arr = np.asarray(bundle.box, dtype=np.float64)
-            return np.array(
-                [[float(box_arr[i, j]) for j in range(3)] for i in range(3)],
-                dtype=np.float64,
+            return (
+                (float(box_arr[0, 0]), float(box_arr[0, 1]), float(box_arr[0, 2])),
+                (float(box_arr[1, 0]), float(box_arr[1, 1]), float(box_arr[1, 2])),
+                (float(box_arr[2, 0]), float(box_arr[2, 1]), float(box_arr[2, 2])),
             )
         except (TypeError, ValueError, jax.errors.ConcretizationTypeError):
-            return np.diag(np.array(default, dtype=np.float64))
+            return (
+                (float(default[0]), 0.0, 0.0),
+                (0.0, float(default[1]), 0.0),
+                (0.0, 0.0, float(default[2])),
+            )
     try:
         box_np = np.asarray(bundle.box, dtype=np.float64)
         diag = np.diag(box_np) if box_np.ndim == 2 else box_np
-        # jnp.diag itself never raises under tracing (it's a normal traced op)
-        # -- force concretization per-element via float(), mirroring
-        # _host_float, so a traced bundle.box is actually detected here
-        # rather than silently propagating as a "static" tracer.
-        #
-        # Returns a plain numpy array, NOT jnp.array (debt 770 follow-up):
-        # constructing via jnp.array here still produces a DynamicJaxprTracer
-        # Python object whenever this runs inside an active trace (e.g. every
-        # single MD step, since physics_system_from_bundle -> _host_box_size
-        # is called fresh inside lax.while_loop's per-step body) -- even
-        # though its inputs (float(diag[i])) are genuinely concrete Python
-        # floats by this point. np.asarray()/float() calls downstream (the
-        # debt-770 PME-grid-sizing workaround) then fail with
-        # TracerArrayConversionError regardless of the underlying value's
-        # concreteness. A plain numpy array has no such tracer wrapping --
-        # jax arithmetic downstream (dr / sys.box_size etc.) accepts numpy
-        # operands transparently, and this matches box_size's actual intent
-        # as PhysicsSystem's eqx.field(static=True) value (a static Python/
-        # numpy value, not a live jax array -- exactly what equinox's own
-        # "A JAX array is being set as static!" warning was flagging).
-        return np.array([float(diag[0]), float(diag[1]), float(diag[2])])
+        # Return a plain Python tuple of floats (NOT jnp.array and NOT np.ndarray)
+        # because Equinox's is_array() treats both JAX arrays and NumPy arrays as
+        # array-like and emits "A JAX array is being set as static!" on static
+        # fields (backlog:4988). Downstream consumers wrap box_size via jnp.asarray
+        # / np.asarray transparently.
+        return (float(diag[0]), float(diag[1]), float(diag[2]))
     except (TypeError, ValueError, jax.errors.ConcretizationTypeError):
-        return np.array(default)
+        return (float(default[0]), float(default[1]), float(default[2]))
 
 
 def _dense_excl_matrices_from_bundle(
@@ -671,15 +663,6 @@ def physics_system_from_bundle(
     box_size = None
     if is_periodic:
         box_size = _host_box_size(bundle, _DEFAULT_PBC_BOX_SIZE)
-        # _host_box_size now returns plain numpy (debt 770 follow-up), so
-        # this dtype check/cast is host-side numpy, not a jax op -- it never
-        # re-taints box_size into a per-step tracer the way an unconditional
-        # jnp .astype() call used to (see _host_box_size's docstring). Kept
-        # only as a safety net for a bundle whose positions/box precision
-        # genuinely differ (bench_dhfr_parity.py's _build_bundle_from_sys_data
-        # now keeps them consistent, making this a no-op in practice).
-        if box_size.dtype != positions.dtype:
-            box_size = box_size.astype(positions.dtype)
 
     # Build O(N²) exclusion matrices only if requested. Flash and NL kernels
     # use sparse excl_indices; only dense direct-space path needs these.
@@ -814,7 +797,11 @@ def physics_system_from_bundle(
                 "deduplicate_interaction_groups": bool(
                     getattr(ks_cosolv_attr, "deduplicate_interaction_groups", False)
                 ),
-                "pme_grid_dims": getattr(ks_nb_attr, "pme_grid_dims", None),
+                "pme_grid_dims": (
+                    tuple(int(x) for x in ks_pme_grid_dims)
+                    if (ks_pme_grid_dims := getattr(ks_nb_attr, "pme_grid_dims", None)) is not None
+                    else None
+                ),
             }
         )
 
@@ -1036,6 +1023,10 @@ def energy_fn_from_bundle(
             )
         _elec_m = str(getattr(_base_sys, "electrostatic_method", "pme")).lower()
         if _base_sys.box_size is not None and _base_sys.pme_alpha > 0.0 and _elec_m == "pme":
+            _raw_pme_order = getattr(bundle, "pme_order", getattr(_base_sys, "pme_order", 4))
+            _pme_order = 4 if _raw_pme_order is None else int(_raw_pme_order)
+            if _pme_order not in (3, 4):
+                raise ValueError(f"pme_order must be 3 or 4, got {_raw_pme_order!r}")
             try:
                 _b_np = np.asarray(_base_sys.box_size, dtype=np.float64)
                 _d_np = np.diag(_b_np) if _b_np.ndim == 2 else _b_np
@@ -1047,6 +1038,7 @@ def energy_fn_from_bundle(
                     box_size=_base_sys.box_size,
                     alpha=float(_base_sys.pme_alpha),
                     grid_spacing=_gs,
+                    order=_pme_order,
                     use_pallas_pme=_eff_pme,
                     n_atoms=int(_base_sys.n_padded_atoms),
                     return_forces=True,
@@ -1069,7 +1061,7 @@ def energy_fn_from_bundle(
         use_base_exact = (
             _base_sys is not None
             and int(positions.shape[0]) == _base_sys.n_padded_atoms
-            and (_base_sys.box_size is None or _base_sys.box_size.dtype == positions.dtype)
+            and (_base_sys.box_size is None or _base_sys.positions.dtype == positions.dtype)
         )
         use_base_f32 = (
             not use_base_exact
