@@ -1812,15 +1812,26 @@ def compute_protein_replica_observables(
             r_N = sol_traj[:, don_s[di_idx, 0], :]
             r_H = sol_traj[:, don_s[di_idx, 1], :]
             r_O = sol_traj[:, acc_s[aj_idx], :]
-            d_NO = np.linalg.norm(r_O - r_N, axis=-1)
-            v_HN = r_N - r_H
-            v_HO = r_O - r_H
-            cos_nho = np.sum(v_HN * v_HO, axis=-1) / np.maximum(
-                np.linalg.norm(v_HN, axis=-1) * np.linalg.norm(v_HO, axis=-1), 1e-12
+            coords_finite = (
+                np.all(np.isfinite(r_N), axis=-1)
+                & np.all(np.isfinite(r_H), axis=-1)
+                & np.all(np.isfinite(r_O), axis=-1)
             )
-            intact = (d_NO < 3.5) & (cos_nho < -0.5)  # cos(120 deg) = -0.5 for angle(N-H-O) > 120
-            hbond_count_reps.append(float(np.mean(np.sum(intact, axis=1))))
-            hbond_pair_pers_reps.append(np.mean(intact, axis=0))
+            with np.errstate(invalid="ignore", over="ignore"):
+                d_NO = np.linalg.norm(r_O - r_N, axis=-1)
+                v_HN = r_N - r_H
+                v_HO = r_O - r_H
+                cos_nho = np.sum(v_HN * v_HO, axis=-1) / np.maximum(
+                    np.linalg.norm(v_HN, axis=-1) * np.linalg.norm(v_HO, axis=-1), 1e-12
+                )
+            pair_finite = coords_finite & np.isfinite(d_NO) & np.isfinite(cos_nho)
+            intact_f = np.where(
+                pair_finite,
+                ((d_NO < 3.5) & (cos_nho < -0.5)).astype(np.float64),  # cos(120 deg) = -0.5
+                np.nan,
+            )
+            hbond_count_reps.append(float(np.mean(np.sum(intact_f, axis=1))))
+            hbond_pair_pers_reps.append(np.mean(intact_f, axis=0))
 
         # Holo-DHFR pocket-aligned ligand heavy-atom RMSD & key active-site contact distances
         if has_holo_lig:

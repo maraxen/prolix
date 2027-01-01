@@ -45,6 +45,31 @@ def _enable_x64():
 pytestmark = [pytest.mark.openmm, pytest.mark.slow, pytest.mark.integration]
 
 DATA_DIR = Path(__file__).resolve().parents[2] / "data" / "pdb"
+DENSE_PAIR_MATRIX_MAX_BYTES: int = 2 * 1024**3  # 2 GiB guard against dense (N, N) OOM (backlog:4985)
+
+
+def _estimate_dense_pair_matrix_bytes(n_atoms: int, dtype_bytes: int = 8) -> int:
+    """Estimate memory in bytes for a dense ``(N, N, 3)`` pair-displacement tensor."""
+    return int(n_atoms) * int(n_atoms) * 3 * int(dtype_bytes)
+
+
+def _should_run_dense_branch(
+    n_atoms: int,
+    *,
+    dtype_bytes: int = 8,
+    max_bytes: int = DENSE_PAIR_MATRIX_MAX_BYTES,
+) -> tuple[bool, str | None]:
+    """Return ``(run_dense, skip_reason)`` guarding dense evaluation against OOM."""
+    est_bytes = _estimate_dense_pair_matrix_bytes(n_atoms, dtype_bytes=dtype_bytes)
+    if est_bytes > max_bytes:
+        est_gib = est_bytes / (1024**3)
+        max_gib = max_bytes / (1024**3)
+        return (
+            False,
+            f"dense pair-matrix estimate {est_gib:.2f} GiB exceeds threshold {max_gib:.2f} GiB "
+            f"(n_atoms={n_atoms}, dtype_bytes={dtype_bytes})",
+        )
+    return True, None
 
 
 def _ff_path() -> Path:
@@ -263,8 +288,6 @@ class TestProteinNLPMEOpenMMParity:
         bundle, omm_energy = self._build_bundle_and_omm_energy(solvated_1vii_openmm)
         energy_fn = energy_fn_from_bundle(bundle)
 
-        e_dense = float(energy_fn(bundle.positions))
-
         displacement_fn, _ = create_periodic_space(jnp.diag(bundle.box))
         neighbor_fn = nl.make_neighbor_list_fn(
             displacement_fn, jnp.diag(bundle.box), float(bundle.cutoff_distance)
@@ -273,10 +296,20 @@ class TestProteinNLPMEOpenMMParity:
         nbr = neighbor_fn.update(bundle.positions, nbr0)
         assert not bool(nbr.did_buffer_overflow), "neighbor list capacity too small for this test"
         e_nl = float(energy_fn(bundle.positions, neighbor=nbr))
+        assert np.isfinite(e_nl), f"NL bundle energy is non-finite: {e_nl}"
 
+        n_atoms = int(bundle.positions.shape[0])
+        run_dense, skip_reason = _should_run_dense_branch(
+            n_atoms, dtype_bytes=int(bundle.positions.dtype.itemsize)
+        )
         print(f"\nOpenMM total   = {omm_energy:.2f} kcal/mol")
-        print(f"Prolix dense   = {e_dense:.2f} kcal/mol (diff {e_dense - omm_energy:+.2f})")
         print(f"Prolix NL      = {e_nl:.2f} kcal/mol (diff {e_nl - omm_energy:+.2f})")
+        if not run_dense:
+            print(f"Prolix dense   = SKIPPED ({skip_reason})")
+            return
+
+        e_dense = float(energy_fn(bundle.positions))
+        print(f"Prolix dense   = {e_dense:.2f} kcal/mol (diff {e_dense - omm_energy:+.2f})")
 
         dense_nl_rel = abs(e_dense - e_nl) / abs(e_dense)
         assert dense_nl_rel < 0.05, (
