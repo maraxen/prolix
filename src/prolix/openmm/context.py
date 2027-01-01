@@ -75,6 +75,10 @@ from prolix.pallas_kernels import (
     pallas_nonbonded_tile_pairs,
     pallas_torsions_4body,
 )
+from prolix.physics.barostat import (
+    build_molecule_spanning_forest,
+    unwrap_positions_by_forest,
+)
 from prolix.physics.bonded_masked import _cmap_energy_masked
 from prolix.physics.constraints import ConstraintAlgorithm, make_constraint
 from prolix.physics.explicit_corrections import lj_dispersion_tail_energy
@@ -2264,6 +2268,29 @@ def _is_same_openmm_force(f1: Any, f2: Any) -> bool:
 
 
 @eqx.filter_jit
+def _compute_molecular_com_ke(
+    vel: jnp.ndarray,
+    masses: jnp.ndarray,
+    mol_of_atom: jnp.ndarray,
+    n_mols: int,
+) -> jnp.ndarray:
+    """Compute mass-weighted molecular center-of-mass kinetic energy.
+
+    K_mol = 0.5 * sum_m M_m * ||v_COM,m||^2, where v_COM,m = (sum_{i in m} m_i v_i) / M_m.
+    Pairs consistently with molecular-COM virials for rigid water (debt:4360).
+    """
+    n_seg = max(int(n_mols), 1)
+    m_1d = masses.astype(vel.dtype).reshape(-1)
+    mol_ids = mol_of_atom.astype(jnp.int32)
+    mol_mass = jnp.zeros((n_seg,), dtype=vel.dtype).at[mol_ids].add(m_1d)
+    mol_mom = jnp.zeros((n_seg, 3), dtype=vel.dtype).at[mol_ids].add(m_1d[:, None] * vel)
+    safe_mol_mass = jnp.where(mol_mass > 0.0, mol_mass, 1.0)
+    mol_v_com = mol_mom / safe_mol_mass[:, None]
+    eff_mol_mass = jnp.where(mol_mass > 0.0, mol_mass, 0.0)
+    return 0.5 * jnp.sum(eff_mol_mass[:, None] * (mol_v_com**2))
+
+
+@eqx.filter_jit
 def _unwrap_molecules_and_com_jax(
     pos: jnp.ndarray,
     box: jnp.ndarray | None,
@@ -2271,12 +2298,25 @@ def _unwrap_molecules_and_com_jax(
     mol_of_atom: jnp.ndarray,
     inv_mol_size: jnp.ndarray,
     has_pbc: bool,
+    forest_parent_idx: jnp.ndarray | None = None,
+    forest_child_idx: jnp.ndarray | None = None,
+    forest_level_offsets: jnp.ndarray | None = None,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """O(N) GPU-resident molecular PBC unwrap and per-atom molecular COM computation."""
-    anchors = pos[anchor_of_atom]
     if has_pbc and box is not None:
-        dr_intra = _minimum_image_dr(pos - anchors, box, True)
-        pos_unwrapped = anchors + dr_intra
+        if forest_parent_idx is not None and forest_child_idx is not None:
+            pos_unwrapped = unwrap_positions_by_forest(
+                pos,
+                box,
+                forest_parent_idx,
+                forest_child_idx,
+                forest_level_offsets,
+                has_pbc=True,
+            )
+        else:
+            anchors = pos[anchor_of_atom]
+            dr_intra = _minimum_image_dr(pos - anchors, box, True)
+            pos_unwrapped = anchors + dr_intra
     else:
         pos_unwrapped = pos
     n_mols = int(inv_mol_size.shape[0])
@@ -2497,6 +2537,9 @@ def _build_context_morton_runner(  # noqa: PLR0913
     cutoff_elec: float | None = None,
     split_coulomb_only_tiles: bool = False,
     predictive_skin: bool = False,
+    forest_parent_jnp: jnp.ndarray | None = None,
+    forest_child_jnp: jnp.ndarray | None = None,
+    forest_level_offsets_jnp: jnp.ndarray | None = None,
 ) -> dict[str, Any]:
     """Build a persistent B=1 GPU-resident BAOAB + Morton 32x32 tile-pair + SPME/LJPME/RF + VS/PR/CF + NPT runner."""
     validate_precision_accumulator_mode(precision, accumulator_mode)
@@ -2770,9 +2813,19 @@ def _build_context_morton_runner(  # noqa: PLR0913
     def _unwrap_whole_and_reconstruct_vs(
         pos_any: jax.Array, box_d0: jax.Array
     ) -> jax.Array:
-        anc = pos_any[anchor_jnp]
-        intra = _mic_dr(pos_any - anc, box_d0)
-        whole = anc + intra
+        if forest_parent_jnp is not None and forest_child_jnp is not None:
+            whole = unwrap_positions_by_forest(
+                pos_any,
+                box_d0,
+                forest_parent_jnp,
+                forest_child_jnp,
+                forest_level_offsets_jnp,
+                has_pbc=True,
+            )
+        else:
+            anc = pos_any[anchor_jnp]
+            intra = _mic_dr(pos_any - anc, box_d0)
+            whole = anc + intra
         if has_vs and virtual_sites is not None:
             whole = virtual_sites.reconstruct_positions(whole)
         return whole
@@ -6542,6 +6595,9 @@ class ProlixContext:
                     cutoff_elec=self._cutoff_elec,
                     split_coulomb_only_tiles=self._split_coulomb_only_tiles,
                     predictive_skin=self._predictive_skin,
+                    forest_parent_jnp=self._forest_parent_jnp,
+                    forest_child_jnp=self._forest_child_jnp,
+                    forest_level_offsets_jnp=self._forest_level_offsets_jnp,
                 )
                 if len(_MORTON_RUNNER_CACHE) >= 16:
                     _MORTON_RUNNER_CACHE.pop(next(iter(_MORTON_RUNNER_CACHE)))
@@ -7029,6 +7085,9 @@ class ProlixContext:
             self._mol_of_atom_jnp,
             self._inv_mol_size_jnp,
             bool(self._converted_system.has_pbc),
+            forest_parent_idx=self._forest_parent_jnp,
+            forest_child_idx=self._forest_child_jnp,
+            forest_level_offsets=self._forest_level_offsets_jnp,
         )
         return np.asarray(pos_u_jnp, dtype=np.float64), np.asarray(com_jnp, dtype=np.float64)
 
@@ -7141,6 +7200,9 @@ class ProlixContext:
             self._mol_of_atom_jnp,
             self._inv_mol_size_jnp,
             bool(self._converted_system.has_pbc),
+            forest_parent_idx=self._forest_parent_jnp,
+            forest_child_idx=self._forest_child_jnp,
+            forest_level_offsets=self._forest_level_offsets_jnp,
         )
         axis_scales_jnp = jnp.asarray(axis_scales, dtype=self._positions.dtype)
         new_pos_jnp = (
@@ -7316,6 +7378,9 @@ class ProlixContext:
                 self._mol_of_atom_jnp,
                 self._inv_mol_size_jnp,
                 bool(self._converted_system.has_pbc),
+                forest_parent_idx=self._forest_parent_jnp,
+                forest_child_idx=self._forest_child_jnp,
+                forest_level_offsets=self._forest_level_offsets_jnp,
             )
             box_u = self._box_vectors.astype(self._positions.dtype)
 
@@ -7467,12 +7532,15 @@ class ProlixContext:
             return
 
         target_p_akma = baro_info["pressure_akma"]
-        masses = self._bundle.masses[: self._n_particles, None]
+        masses_1d = self._bundle.masses[: self._n_particles]
         vel = self._velocities[: self._n_particles]
-        ke_total = float(0.5 * jnp.sum(masses * (vel**2)))
+        n_mols = int(self._inv_mol_size_jnp.shape[0])
+        ke_mol = float(
+            _compute_molecular_com_ke(vel, masses_1d, self._mol_of_atom_jnp, n_mols)
+        )
 
         virial = self._compute_virial()
-        inst_pressure = (2.0 * ke_total + virial) / (3.0 * volume)
+        inst_pressure = (2.0 * ke_mol + virial) / (3.0 * volume)
 
         tau = 20.0  # AKMA time (~0.98 ps; cf. barostat.py tau_p=20.0)
         compressibility_akma = 4.5e-5 * BAR_PER_AKMA_PRESSURE
@@ -7494,6 +7562,9 @@ class ProlixContext:
             self._mol_of_atom_jnp,
             self._inv_mol_size_jnp,
             bool(self._converted_system.has_pbc),
+            forest_parent_idx=self._forest_parent_jnp,
+            forest_child_idx=self._forest_child_jnp,
+            forest_level_offsets=self._forest_level_offsets_jnp,
         )
         new_box = current_box * mu
         new_box_jnp = jnp.asarray(new_box, dtype=self._box_vectors.dtype)
@@ -8948,6 +9019,24 @@ class ProlixContext:
         self._mol_of_atom_jnp = jnp.asarray(mol_of_atom, dtype=jnp.int32)
         self._anchor_of_atom_jnp = jnp.asarray(anchor_of_atom, dtype=jnp.int32)
         self._inv_mol_size_jnp = jnp.asarray(inv_mol_size, dtype=jnp.float32)
+
+        # Build host-side BFS spanning forest once for PBC-safe molecular unwrap (debt:4433).
+        forest_edges: list[tuple[int, int]] = []
+        for u_i, nbrs in adj.items():
+            for v_i in nbrs:
+                if u_i < v_i:
+                    forest_edges.append((u_i, v_i))
+        mol_roots = [int(anchor_of_atom[m[0]]) for m in molecules if m]
+        f_parent, f_child, f_offsets, _ = build_molecule_spanning_forest(
+            n_p,
+            forest_edges if forest_edges else None,
+            molecule_indices=mol_of_atom,
+            roots=mol_roots,
+            check_components=True,
+        )
+        self._forest_parent_jnp = jnp.asarray(f_parent, dtype=jnp.int32)
+        self._forest_child_jnp = jnp.asarray(f_child, dtype=jnp.int32)
+        self._forest_level_offsets_jnp = jnp.asarray(f_offsets, dtype=jnp.int32)
 
         masses_np = (
             np.asarray(bundle.masses[:n_p], dtype=np.float64)
