@@ -196,13 +196,6 @@ convention = "google"
     "T201",    # print allowed in scripts
     "INP001",  # implicit namespace package
 ]
-# Praxia Debt #4138: targeted Bucket-D per-file ignores
-"src/prolix/batched_energy.py" = ["E402"]
-"src/prolix/physics/sharding.py" = ["E402"]
-"src/prolix/physics/simulate.py" = ["E402", "E702"]
-"src/prolix/simulate.py" = ["E402"]
-"src/prolix/physics/system.py" = ["E731"]
-"src/prolix/tiling/xtrax_adapter.py" = ["PLR0911"]
 
 [tool.ty.src]
 # Praxia Debt #4139: expand include to tests/ and scripts/ in future pass
@@ -212,7 +205,6 @@ exclude = [
     "submodules/**",
     "third_party/**",
     ".agents/**",
-    "src/prolix/physics/sharding.py",  # Praxia Debt #4137
 ]
 
 [tool.ty.environment]

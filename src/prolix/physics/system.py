@@ -188,19 +188,17 @@ def make_energy_fn(
 
   bond_idx, bond_prm = _sba(getattr(system, "bonds", None), getattr(system, "bond_params", None), 2, 2)
   _bond_energy_fn = bonded.make_bond_energy_fn(displacement_fn, bond_idx)
-  bond_energy_fn_bound = (
-      lambda r, n=None: pallas_bonds_2body(r, bond_idx, bond_prm, box=pallas_box, dist_eps=0.0)
-      if (resolve_pallas_mode(use_pallas)[0] and pallas_bonds_2body is not None)
-      else _bond_energy_fn(r, bond_prm)
-  )
+  def bond_energy_fn_bound(r, n=None):
+      if resolve_pallas_mode(use_pallas)[0] and pallas_bonds_2body is not None:
+          return pallas_bonds_2body(r, bond_idx, bond_prm, box=pallas_box, dist_eps=0.0)
+      return _bond_energy_fn(r, bond_prm)
 
   angle_idx, angle_prm = _sba(getattr(system, "angles", None), getattr(system, "angle_params", None), 3, 2)
   _angle_energy_fn = bonded.make_angle_energy_fn(displacement_fn, angle_idx)
-  angle_energy_fn_bound = (
-      lambda r, n=None: pallas_angles_harmonic(r, angle_idx, angle_prm, box=pallas_box, dist_eps=0.0)
-      if (resolve_pallas_mode(use_pallas)[0] and pallas_angles_harmonic is not None)
-      else _angle_energy_fn(r, angle_prm)
-  )
+  def angle_energy_fn_bound(r, n=None):
+      if resolve_pallas_mode(use_pallas)[0] and pallas_angles_harmonic is not None:
+          return pallas_angles_harmonic(r, angle_idx, angle_prm, box=pallas_box, dist_eps=0.0)
+      return _angle_energy_fn(r, angle_prm)
 
   dih_idx = getattr(system, "dihedrals", None)
   if dih_idx is None or dih_idx.size == 0:
@@ -234,32 +232,31 @@ def make_energy_fn(
   if _dihedral_energy_fn is not None and dih_prm is not None:
       _dih_fn_nn = _dihedral_energy_fn
       _dih_prm_nn = dih_prm
-      dihedral_energy_fn_bound = lambda r, n=None: (
-          pallas_torsions_4body(r, dih_idx, _dih_prm_nn, box=pallas_box, b0_is_ji=False, is_harmonic=False)
-          if (resolve_pallas_mode(use_pallas)[0] and pallas_torsions_4body is not None)
-          else _dih_fn_nn(r, _dih_prm_nn)
-      )
+      def dihedral_energy_fn_bound(r, n=None):
+          if resolve_pallas_mode(use_pallas)[0] and pallas_torsions_4body is not None:
+              return pallas_torsions_4body(r, dih_idx, _dih_prm_nn, box=pallas_box, b0_is_ji=False, is_harmonic=False)
+          return _dih_fn_nn(r, _dih_prm_nn)
   else:
-      dihedral_energy_fn_bound = lambda r, n=None: 0.0
+      def dihedral_energy_fn_bound(r, n=None):
+          return 0.0
 
   if _improper_energy_fn is not None and imp_prm is not None:
       _imp_fn_nn = _improper_energy_fn
       _imp_prm_nn = imp_prm
-      improper_energy_fn_bound = lambda r, n=None: (
-          pallas_torsions_4body(r, imp_idx, _imp_prm_nn, box=pallas_box, b0_is_ji=False, is_harmonic=_imp_is_harmonic)
-          if (resolve_pallas_mode(use_pallas)[0] and pallas_torsions_4body is not None)
-          else _imp_fn_nn(r, _imp_prm_nn)
-      )
+      def improper_energy_fn_bound(r, n=None):
+          if resolve_pallas_mode(use_pallas)[0] and pallas_torsions_4body is not None:
+              return pallas_torsions_4body(r, imp_idx, _imp_prm_nn, box=pallas_box, b0_is_ji=False, is_harmonic=_imp_is_harmonic)
+          return _imp_fn_nn(r, _imp_prm_nn)
   else:
-      improper_energy_fn_bound = lambda r, n=None: 0.0
+      def improper_energy_fn_bound(r, n=None):
+          return 0.0
 
   ub_idx, ub_prm = _sba(getattr(system, "urey_bradley_bonds", None), getattr(system, "urey_bradley_params", None), 2, 2)
   _ub_energy_fn = bonded.make_bond_energy_fn(displacement_fn, ub_idx)
-  ub_energy_fn_bound = (
-      lambda r, n=None: pallas_bonds_2body(r, ub_idx, ub_prm, box=pallas_box, dist_eps=0.0)
-      if (resolve_pallas_mode(use_pallas)[0] and pallas_bonds_2body is not None)
-      else _ub_energy_fn(r, ub_prm)
-  )
+  def ub_energy_fn_bound(r, n=None):
+      if resolve_pallas_mode(use_pallas)[0] and pallas_bonds_2body is not None:
+          return pallas_bonds_2body(r, ub_idx, ub_prm, box=pallas_box, dist_eps=0.0)
+      return _ub_energy_fn(r, ub_prm)
 
   # CMAP
   _cmap_torsions = getattr(system, "cmap_torsions", None)
@@ -294,7 +291,8 @@ def make_energy_fn(
           return jnp.sum(e_per)
       cmap_energy_fn_bound = _cmap_fn
   else:
-      cmap_energy_fn_bound = lambda r, n=None: 0.0
+      def cmap_energy_fn_bound(r, n=None):
+          return 0.0
 
   charges_raw = sys_obj.charges
   sigmas_raw = sys_obj.sigmas
@@ -358,21 +356,21 @@ def make_energy_fn(
       )
   if _exception_energy_fn is not None:
       _exc_fn_nn = _exception_energy_fn
-      exception_energy_fn_bound = lambda r, n=None: (
-          pallas_exceptions_14(
-              r,
-              _exc_pairs,
-              _exc_sigmas,
-              _exc_epsilons,
-              _exc_qprods,
-              _exc_mask,
-              box=pallas_box,
-          )
-          if (resolve_pallas_mode(use_pallas)[0] and pallas_exceptions_14 is not None)
-          else _exc_fn_nn(r)
-      )
+      def exception_energy_fn_bound(r, n=None):
+          if resolve_pallas_mode(use_pallas)[0] and pallas_exceptions_14 is not None:
+              return pallas_exceptions_14(
+                  r,
+                  _exc_pairs,
+                  _exc_sigmas,
+                  _exc_epsilons,
+                  _exc_qprods,
+                  _exc_mask,
+                  box=pallas_box,
+              )
+          return _exc_fn_nn(r)
   else:
-      exception_energy_fn_bound = lambda r, n=None: 0.0
+      def exception_energy_fn_bound(r, n=None):
+          return 0.0
 
   if exclusion_spec is not None and (excl_idx is None or excl_idx.size == 0):
       excl_idx, excl_sv, excl_se = neighbor_list.map_exclusions_to_dense_padded(exclusion_spec, max_exclusions=32)
@@ -680,7 +678,8 @@ def make_energy_fn_pure(
   _dihedral_energy_fn = None
   if physics_system.dihedrals is not None and dih_idx.size > 0:
       _dihedral_energy_fn = bonded.make_dihedral_energy_fn(displacement_fn, dih_idx)
-  dihedral_energy_fn = lambda r, p: _dihedral_energy_fn(r, p) if _dihedral_energy_fn is not None else 0.0
+  def dihedral_energy_fn(r, p):
+      return _dihedral_energy_fn(r, p) if _dihedral_energy_fn is not None else 0.0
 
   _improper_energy_fn = None
   _imp_is_harmonic = False
@@ -691,7 +690,8 @@ def make_energy_fn_pure(
           _improper_energy_fn = bonded.make_harmonic_improper_energy_fn(displacement_fn, imp_idx)
       else:
           _improper_energy_fn = bonded.make_dihedral_energy_fn(displacement_fn, imp_idx)
-  improper_energy_fn = lambda r, p: _improper_energy_fn(r, p) if _improper_energy_fn is not None else 0.0
+  def improper_energy_fn(r, p):
+      return _improper_energy_fn(r, p) if _improper_energy_fn is not None else 0.0
 
   ub_energy_fn = bonded.make_bond_energy_fn(displacement_fn, ub_idx)
 
@@ -1036,7 +1036,8 @@ def make_energy_fn_pure(
     return e_total + e_lj + e_direct + e_recip + e_tail + e_solv
 
   params = DifferentiableParams.from_system(physics_system)
-  is_none_leaf = lambda x: x is None
+  def is_none_leaf(x):
+      return x is None
   if pme_alpha is not None:
       params = eqx.tree_at(
           lambda p: p.pme_alpha, params, jnp.asarray(pme_alpha), is_leaf=is_none_leaf

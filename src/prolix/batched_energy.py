@@ -14,6 +14,33 @@ from jax_md import space
 
 from prolix.constants import COULOMB_CONSTANT
 from prolix.padding import PaddedSystem
+from prolix.physics import explicit_corrections
+from prolix.physics.analytical_forces import (
+    coulomb_forces_dense,
+    gb_ace_forces_dense,
+    lj_forces_dense,
+)
+from prolix.physics.bonded_masked import (
+    _angle_energy_masked,
+    _bond_energy_masked,
+    _cmap_energy_masked,
+    _dihedral_energy_masked,
+    _improper_energy_masked,
+)
+from prolix.physics.cosolvent import cosolvent_repulsive_energy
+from prolix.physics.flash_explicit import flash_explicit_forces
+from prolix.physics.flash_nonbonded import flash_nonbonded_forces
+from prolix.physics.generalized_born import (
+    compute_ace_nonpolar_energy,
+    compute_gb_energy,
+    compute_gb_energy_neighbor_list,
+)
+from prolix.physics.neighbor_list import (
+    _build_dense_exclusion_scales,
+    get_neighbor_exclusion_scales,
+)
+from prolix.physics.optimization import chunked_coulomb_energy_nl, chunked_lj_energy_nl
+from prolix.physics.pme import make_spme_energy_fn, spme_background_energy
 
 if TYPE_CHECKING:
     from prolix.pallas_kernels import (
@@ -65,33 +92,6 @@ else:
 
 _ORIG_PALLAS_BONDED_ALL_FUSED = pallas_bonded_all_fused
 _ORIG_PALLAS_NONBONDED_NL = pallas_nonbonded_nl
-from prolix.physics import explicit_corrections
-from prolix.physics.analytical_forces import (
-    coulomb_forces_dense,
-    gb_ace_forces_dense,
-    lj_forces_dense,
-)
-from prolix.physics.bonded_masked import (
-    _angle_energy_masked,
-    _bond_energy_masked,
-    _cmap_energy_masked,
-    _dihedral_energy_masked,
-    _improper_energy_masked,
-)
-from prolix.physics.cosolvent import cosolvent_repulsive_energy
-from prolix.physics.flash_explicit import flash_explicit_forces
-from prolix.physics.flash_nonbonded import flash_nonbonded_forces
-from prolix.physics.generalized_born import (
-    compute_ace_nonpolar_energy,
-    compute_gb_energy,
-    compute_gb_energy_neighbor_list,
-)
-from prolix.physics.neighbor_list import (
-    _build_dense_exclusion_scales,
-    get_neighbor_exclusion_scales,
-)
-from prolix.physics.optimization import chunked_coulomb_energy_nl, chunked_lj_energy_nl
-from prolix.physics.pme import make_spme_energy_fn, spme_background_energy
 
 if TYPE_CHECKING:
     from jax_md.util import Array
